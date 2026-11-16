@@ -130,11 +130,11 @@ func TestStakeTotalsTrackerMatchesMainlineScanAcrossTombstones(t *testing.T) {
 	put(stakeAcct(t, key('B'), 1000, stakeOwner, stake, v1, 50), true)
 	put(stakeAcct(t, key('C'), 1000, stakeOwner, stake, v2, 70), true)
 	// D: a stale tombstone, zero lamports but still holding Stake data. The
-	// mainline scan reads the stored record and counts it.
+	// mainline scan reads the stored record and skips it.
 	put(stakeAcct(t, key('D'), 0, stakeOwner, stake, v3, 30), true)
 	// E: Stake-shaped data outside the index; the scan never reads it.
 	put(stakeAcct(t, key('E'), 1000, otherOwner, stake, v1, 999), false)
-	// G: in the index but not stake-owned; the scan counts its data anyway.
+	// G: in the index but not stake-owned; the scan skips its data.
 	put(stakeAcct(t, key('G'), 1000, otherOwner, stake, v2, 5), true)
 	// H: an index key with no stored account.
 	w.index[key('H')] = true

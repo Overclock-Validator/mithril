@@ -23,10 +23,11 @@ import (
 // delegated to it and (implicitly) whether anything delegates to it at all.
 // Mainline computes that by scanning: for every key in the stake pubkey index
 // (built at snapshot processing, extended by folded slots, never shrunk), read
-// the stored record and, if its data decodes as a Stake-state delegation, add
-// it to its vote account (scanDelegatedStake; scannedDelegation is the
-// per-account rule). Lamports and owner are not checked, so a closed record
-// that still holds Stake data counts, and so does a zero-stake delegation.
+// the stored record and, if it is a funded stake-owned account whose data
+// decodes as a Stake-state delegation, add it to its vote account
+// (scanDelegatedStake; scannedDelegation is the per-account rule). A closed
+// or reassigned record still in the index does not count; a zero-stake
+// delegation does.
 //
 // The tracker reproduces that result at every fold boundary without scanning.
 // For each replayed slot and each account the slot modified:
