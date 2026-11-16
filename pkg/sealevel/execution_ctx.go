@@ -396,8 +396,13 @@ func (execCtx *ExecutionCtx) ExecuteInstruction() error {
 	var builtinId solana.PublicKey
 	if ownerId == a.NativeLoaderAddr {
 		builtinId = rootAcctKey
-	} else {
+	} else if ownerId == a.BpfLoaderUpgradeableAddr ||
+		ownerId == a.BpfLoader2Addr ||
+		ownerId == a.BpfLoaderDeprecatedAddr ||
+		ownerId == a.LoaderV4Addr {
 		builtinId = ownerId
+	} else {
+		return InstrErrUnsupportedProgramId
 	}
 
 	nativeProgramFn, nativeProgramStr, err := resolveNativeProgramById(builtinId)

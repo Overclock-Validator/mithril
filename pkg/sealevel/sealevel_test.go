@@ -1947,7 +1947,7 @@ func TestInterpreter_Test_Deprecated_Loader(t *testing.T) {
 	assert.NoError(t, err)
 	acct1Pubkey := acct1PrivKey.PublicKey()
 	acct1 := accounts.Account{Key: acct1Pubkey, Lamports: 10000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
-	acct1 = accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	acct1 = accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	acct2PrivateKey, err := solana.NewRandomPrivateKey()
 	assert.NoError(t, err)

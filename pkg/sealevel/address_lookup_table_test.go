@@ -1952,7 +1952,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Success(t *testi
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var lookupTable AddressLookupTable
 	lookupTable.Meta.Authority = &authorityPubkey
@@ -2060,7 +2060,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Wrong_Authority_
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var lookupTable AddressLookupTable
 	lookupTable.Meta.Authority = &authorityPubkey
@@ -2148,7 +2148,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Authority_Didnt_
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var lookupTable AddressLookupTable
 	lookupTable.Meta.Authority = &authorityPubkey
@@ -2236,7 +2236,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Deactivated_Tabl
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var lookupTable AddressLookupTable
 	lookupTable.Meta.Authority = &authorityPubkey
@@ -2325,7 +2325,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Immutable_Failur
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var extend AddrLookupTableInstrExtendLookupTable
 	extend.NewAddresses = append(extend.NewAddresses, a.SystemProgramAddr)
@@ -2563,7 +2563,7 @@ func TestExecute_AddrLookupTable_Program_Test_ExtendLookupTable_Too_Many_Address
 	payerPubkey := payerPrivateKey.PublicKey()
 	payerAcct := accounts.Account{Key: payerPubkey, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: false, RentEpoch: 100}
 
-	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.SystemProgramAddr, Executable: true, RentEpoch: 100}
+	systemProgramAcct := accounts.Account{Key: a.SystemProgramAddr, Lamports: 10000000, Data: make([]byte, 0), Owner: a.NativeLoaderAddr, Executable: true, RentEpoch: 100}
 
 	var lookupTable AddressLookupTable
 	lookupTable.Meta.Authority = &authorityPubkey
