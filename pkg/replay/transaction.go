@@ -277,13 +277,13 @@ func recordStakeDelegation(slotCtx *sealevel.SlotCtx, acct *accounts.Account) {
 	}
 }
 
-func recordVoteTimestampAndSlot(slotCtx *sealevel.SlotCtx, acct *accounts.Account) {
+func recordVoteTimestampAndSlot(slotCtx *sealevel.SlotCtx, acct *accounts.Account) bool {
 	voteStateVersioned := new(sealevel.VoteStateVersions)
 	decoder := bin.NewBinDecoder(acct.Data)
 
 	err := voteStateVersioned.UnmarshalWithDecoder(decoder)
 	if err != nil {
-		panic(fmt.Sprintf("unable to deserialize versioned vote state - shouldn't be possible. %s", err))
+		return false
 	}
 
 	var timestamp sealevel.BlockTimestamp
@@ -305,6 +305,7 @@ func recordVoteTimestampAndSlot(slotCtx *sealevel.SlotCtx, acct *accounts.Accoun
 	slotCtx.VoteTimestampMu.Lock()
 	defer slotCtx.VoteTimestampMu.Unlock()
 	slotCtx.VoteTimestamps[acct.Key] = timestamp
+	return true
 }
 
 func recordStakeAndVoteAccount(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionCtx, acct *accounts.Account, modifiedVoteAccts bool) {
@@ -314,12 +315,18 @@ func recordStakeAndVoteAccount(slotCtx *sealevel.SlotCtx, execCtx *sealevel.Exec
 			markSlotVoteStakeDirty(slotCtx)
 		}
 	} else if modifiedVoteAccts {
-		recordVoteTimestampAndSlot(slotCtx, acct)
-		newVersionedVoteState, wasModified := execCtx.ModifiedVoteStates[acct.Key]
-		if wasModified {
-			putVoteCacheItem(slotCtx, acct.Key, newVersionedVoteState)
+		if !recordVoteTimestampAndSlot(slotCtx, acct) {
+			if voteCacheHas(slotCtx, acct.Key) {
+				deleteVoteCacheItem(slotCtx, acct.Key)
+				markSlotVoteStakeDirty(slotCtx)
+			}
+		} else {
+			newVersionedVoteState, wasModified := execCtx.ModifiedVoteStates[acct.Key]
+			if wasModified {
+				putVoteCacheItem(slotCtx, acct.Key, newVersionedVoteState)
+			}
+			markSlotVoteStakeDirty(slotCtx)
 		}
-		markSlotVoteStakeDirty(slotCtx)
 	}
 
 	if acct.Owner == a.StakeProgramAddr {
