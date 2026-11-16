@@ -159,6 +159,11 @@ var (
 	SyscallErrInvalidPointer                     = errors.New("SyscallError::InvalidPointer")
 )
 
+// transaction errors
+var (
+	TxErrInvalidLoadedAccountsDataSizeLimit = errors.New("TxErrInvalidLoadedAccountsDataSizeLimit")
+)
+
 var (
 	PubkeyErrIllegalOwner          = errors.New("PubkeyErrIllegalOwner")
 	PubkeyErrInvalidSeeds          = errors.New("PubkeyErrInvalidSeeds")

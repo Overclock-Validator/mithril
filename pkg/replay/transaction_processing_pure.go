@@ -221,12 +221,16 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 		start = metrics.StartTiming(!input.SkipTimingMetrics)
 		computeBudgetLimits, err = sealevel.ComputeBudgetLimitsForTransaction(tx, instrs, slotCtx.Features)
 		if err != nil {
+			txErr := &TransactionError{
+				ErrorType:        TransactionErrorInstructionError,
+				InstructionError: err,
+			}
+			if errors.Is(err, sealevel.TxErrInvalidLoadedAccountsDataSizeLimit) {
+				txErr = &TransactionError{ErrorType: TransactionErrorInvalidLoadedAccountsDataSizeLimit}
+			}
 			return LoadAndExecuteTransactionOutput{
 				ProcessingResult: TransactionProcessingResult{
-					TransactionError: &TransactionError{
-						ErrorType:        TransactionErrorInstructionError,
-						InstructionError: err,
-					},
+					TransactionError: txErr,
 				},
 				Instrs: instrs,
 			}
