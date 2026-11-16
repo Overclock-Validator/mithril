@@ -65,7 +65,7 @@ func TestIsTransactionAgeValid_NonceInMemAccounts_ReturnsTrue(t *testing.T) {
 	noncePk := publicKeyForTest('N', 2)
 	durable := [32]byte{0xAA}
 
-	tx := &solana.Transaction{Message: solana.Message{RecentBlockhash: durable}}
+	tx := &solana.Transaction{Message: solana.Message{RecentBlockhash: durable, AccountKeys: []solana.PublicKey{authority, noncePk}}}
 	instrs := []Instruction{makeAdvanceNonceAccountInstr(noncePk, authority)}
 
 	mem := accounts.NewMemAccounts()
@@ -82,7 +82,7 @@ func TestIsTransactionAgeValid_NonceInMemAccounts_ReturnsTrue(t *testing.T) {
 func TestIsTransactionAgeValid_NonceMissing_NilAccountsDb_ReturnsFalse(t *testing.T) {
 	defer withEmptyRecentBlockhashesSysvar(t)()
 
-	tx := &solana.Transaction{Message: solana.Message{RecentBlockhash: [32]byte{0xAA}}}
+	tx := &solana.Transaction{Message: solana.Message{RecentBlockhash: [32]byte{0xAA}, AccountKeys: []solana.PublicKey{publicKeyForTest('A', 1), publicKeyForTest('N', 2)}}}
 	instrs := []Instruction{makeAdvanceNonceAccountInstr(publicKeyForTest('N', 2), publicKeyForTest('A', 1))}
 
 	slotCtx := &SlotCtx{
