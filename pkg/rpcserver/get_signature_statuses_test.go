@@ -212,7 +212,8 @@ func TestRetainedPositiveStatusAfterDenseBankAndPruning(t *testing.T) {
 					Slot: end + 1, Blockhash: solana.Hash{99}}, Parent: old}), txstatus.ErrResultLineage)
 				refuse = true
 			case "gap-recovery":
-				server.historyRecoveryPending, refuse = true, true
+				server.historyRecoveryPending.Store(true)
+				refuse = true
 			case "gap-root-mismatch":
 				server.SetRootedBankState(end-1, 9, 1)
 				refuse = true

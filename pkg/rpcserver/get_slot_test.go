@@ -12,6 +12,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -131,4 +132,37 @@ func TestGetSlotHTTP(t *testing.T) {
 		_, err := server.GetSlot(ctx, nil)
 		require.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func TestRootedRPCMetadataDuringRecovery(t *testing.T) {
+	server := &RpcServer{epochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 512}}
+	check := func(wantSlot, wantHeight uint64, recovering bool) {
+		t.Helper()
+		for _, commitment := range []string{"confirmed", "finalized"} {
+			params := jsonrpc.RawParams(fmt.Sprintf(`[{"commitment":%q}]`, commitment))
+			slot, slotErr := server.GetSlot(t.Context(), params)
+			height, heightErr := server.GetBlockHeight(t.Context(), params)
+			epoch, epochErr := server.GetEpochInfo(t.Context(), params)
+			if recovering {
+				require.Error(t, slotErr, commitment)
+				require.Error(t, heightErr, commitment)
+				require.Error(t, epochErr, commitment)
+				continue
+			}
+			require.NoError(t, slotErr)
+			require.NoError(t, heightErr)
+			require.NoError(t, epochErr)
+			require.Equal(t, wantSlot, slot)
+			require.Equal(t, wantHeight, height)
+			require.Equal(t, wantSlot, epoch.AbsoluteSlot)
+		}
+	}
+	server.SetRootedBankState(120, 90, 200)
+	check(120, 90, false)
+	server.SetHistoryRecoveryPending(true)
+	check(0, 0, true)
+	server.SetRootedBankState(100, 80, 150)
+	check(0, 0, true)
+	server.SetHistoryRecoveryPending(false)
+	check(100, 80, false)
 }

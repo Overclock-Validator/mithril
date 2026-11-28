@@ -51,7 +51,7 @@ func (server *RpcServer) getBlocksOnce(ctx context.Context, start uint64, end *u
 			return nil, context.DeadlineExceeded
 		}
 		server.historyRecoveryMu.RLock()
-		if server.historyRecoveryPending || server.blockHistory == nil || server.acctsDb == nil {
+		if server.historyRecoveryPending.Load() || server.blockHistory == nil || server.acctsDb == nil {
 			server.historyRecoveryMu.RUnlock()
 			return nil, &BlockNotAvailableError{Slot: start}
 		}

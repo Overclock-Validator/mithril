@@ -179,7 +179,7 @@ func TestGetBlocksHTTPReselectionWaitCancellationAndRecovery(t *testing.T) {
 				require.LessOrEqual(t, ctx.checks, 6, "cancellation must stop before a fresh slot scan")
 			} else {
 				require.True(t, locked, "the recovery writer must be able to acquire the gate during the wait")
-				require.True(t, server.historyRecoveryPending)
+				require.True(t, server.historyRecoveryPending.Load())
 				requireGetBlockHistoryError(t, body, -32004, "Block not available for slot 10")
 				require.Equal(t, 5, ctx.checks, "recovery must refuse before the second range scan")
 			}

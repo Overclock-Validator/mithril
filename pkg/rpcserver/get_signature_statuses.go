@@ -160,14 +160,14 @@ type historyReadStamp struct {
 // optional storage reads must finish before the caller checks it again.
 func (server *RpcServer) historyStampValid(stamp historyReadStamp) bool {
 	version, stable := server.acctsDb.CommittedAccountVersion()
-	return !server.historyRecoveryPending && stable && stamp.version == version &&
+	return !server.historyRecoveryPending.Load() && stable && stamp.version == version &&
 		stamp.bank == server.rootedBank.Load() && stamp.durable == server.acctsDb.DurableThrough()
 }
 
 // The caller holds the recovery gate. An odd version means a write is active;
 // an even, uncertain version indicates a failed write, not a publication to wait for.
 func (server *RpcServer) historyReadChange(stamp historyReadStamp) error {
-	if server.historyRecoveryPending || server.acctsDb == nil || stamp.bank == nil {
+	if server.historyRecoveryPending.Load() || server.acctsDb == nil || stamp.bank == nil {
 		return transactionhistory.ErrUnavailable
 	}
 	version, stable := server.acctsDb.CommittedAccountVersion()
@@ -201,7 +201,7 @@ func (server *RpcServer) readSignatureStatusesOnce(ctx context.Context, signatur
 		return txstatus.ResultView{}, err
 	}
 	server.historyRecoveryMu.RLock()
-	if server.historyRecoveryPending || server.acctsDb == nil || server.resultCache == nil {
+	if server.historyRecoveryPending.Load() || server.acctsDb == nil || server.resultCache == nil {
 		server.historyRecoveryMu.RUnlock()
 		return txstatus.ResultView{}, transactionhistory.ErrUnavailable
 	}

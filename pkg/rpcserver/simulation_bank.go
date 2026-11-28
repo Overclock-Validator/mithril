@@ -147,7 +147,7 @@ func (server *RpcServer) selectSimulationBank(commitment string, minimum *uint64
 	}
 	readyGeneration := func() bool {
 		server.historyRecoveryMu.RLock()
-		pending := server.historyRecoveryPending
+		pending := server.historyRecoveryPending.Load()
 		server.historyRecoveryMu.RUnlock()
 		server.slotCtxMu.RLock()
 		defer server.slotCtxMu.RUnlock()

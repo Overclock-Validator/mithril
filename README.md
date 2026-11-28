@@ -232,8 +232,10 @@ curl http://YOUR_MITHRIL_IP:8899 -X POST -H "Content-Type: application/json" -d 
 - `getBlock` - Get retained block summaries or recorded transactions
 - `getBlocks` - List produced slots across a retained rooted range
 - `getEpochInfo` - Get current epoch info
+- `getFirstAvailableBlock` - Get the oldest retained block
 - `getInflationReward` - Get retained inflation rewards for an epoch
 - `getGenesisHash` - Get the cluster genesis hash
+- `getHealth` - Check whether the node is keeping up with the cluster
 - `getLatestBlockhash` - Get recent blockhash
 - `getLeaderSchedule` - Get the leader schedule for an epoch
 - `getMultipleAccounts` - Read up to 100 accounts from one rooted view
@@ -241,6 +243,7 @@ curl http://YOUR_MITHRIL_IP:8899 -X POST -H "Content-Type: application/json" -d 
 - `getSlot` - Get the slot at the requested commitment (defaults to finalized)
 - `getVoteAccounts` - Get current and delinquent vote accounts
 - `getTransaction` - Get a recorded transaction by its first signature
+- `minimumLedgerSlot` - Get the oldest slot covered by retained block history
 - `sendTransaction` - Forward a signed transaction to upcoming leaders. The node sends one round, even when `maxRetries` is set. A returned signature does not confirm the transaction.
 - `simulateTransaction` - Simulate a transaction
 

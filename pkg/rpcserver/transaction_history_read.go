@@ -30,7 +30,7 @@ func (server *RpcServer) waitForHistoryReadRetry(ctx context.Context) error {
 			return err
 		}
 		server.historyRecoveryMu.RLock()
-		if server.historyRecoveryPending || server.acctsDb == nil {
+		if server.historyRecoveryPending.Load() || server.acctsDb == nil {
 			server.historyRecoveryMu.RUnlock()
 			return transactionhistory.ErrUnavailable
 		}
@@ -99,7 +99,7 @@ func (server *RpcServer) acquireTransactionHistory(ctx context.Context) (*transa
 // before payload reads; an acquired view may finish after a later rewind.
 func (server *RpcServer) selectTransactionHistoryBlock(snapshot *transactionhistory.ReadSnapshot, id transactionhistory.BlockID) (blockhistory.Record, error) {
 	server.historyRecoveryMu.RLock()
-	if server.historyRecoveryPending || server.blockHistory == nil || server.acctsDb == nil {
+	if server.historyRecoveryPending.Load() || server.blockHistory == nil || server.acctsDb == nil {
 		server.historyRecoveryMu.RUnlock()
 		return blockhistory.Record{}, transactionhistory.ErrUnavailable
 	}
@@ -184,7 +184,7 @@ func (server *RpcServer) readTransactionHistoryBlockOnce(ctx context.Context, sl
 		}
 	}()
 	server.historyRecoveryMu.RLock()
-	if server.historyRecoveryPending || server.blockHistory == nil {
+	if server.historyRecoveryPending.Load() || server.blockHistory == nil {
 		err = transactionhistory.ErrUnavailable
 	} else {
 		summary, err = server.blockHistory.Get(slot)

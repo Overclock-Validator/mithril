@@ -179,7 +179,7 @@ func (server *RpcServer) readTransactionHistoryTransactionOnce(ctx context.Conte
 // The caller holds the recovery gate. Selection reads only in-memory summaries;
 // completion, bankhash and payload reads happen outside the gate.
 func (server *RpcServer) selectTransactionHistoryRef(refs []transactionhistory.Ref) (blockhistory.Record, *transactionhistory.Ref, error) {
-	if server.historyRecoveryPending || server.blockHistory == nil || server.acctsDb == nil {
+	if server.historyRecoveryPending.Load() || server.blockHistory == nil || server.acctsDb == nil {
 		return blockhistory.Record{}, nil, transactionhistory.ErrUnavailable
 	}
 	bank := server.rootedBank.Load()
