@@ -269,8 +269,15 @@ record transactions for `getTransaction` and full `getBlock` responses. Set
 off by default and require a nonzero RPC port. History does not backfill older
 transactions. Enabling either option makes the RPC listener HTTP-only.
 
+Historical `getSignatureStatuses` searches require both options. Retained
+transactions support `json` and `base64` encoding. `getBlock` supports
+`transactionDetails: "none"` for summaries and `"full"` when history is enabled;
+`"accounts"` and `"signatures"` are not supported. History responses omit
+`transactionIndex` and `costUnits`.
+
 `getBlocks` and `getMultipleAccounts` are HTTP methods. Block ranges are limited
-to retained rooted summaries. Account batches accept up to 100 addresses.
+to retained rooted summaries. Account batches accept up to 100 addresses and
+use the rooted view for `confirmed` and `finalized`; `processed` is not supported.
 
 ### Current Limitations
 

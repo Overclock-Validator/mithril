@@ -97,7 +97,7 @@ func (server *RpcServer) getBlocksOnce(ctx context.Context, start uint64, end *u
 	if last >= start && last-start > blockhistory.MaxBlocksRange {
 		return nil, &InvalidParamsError{Message: "slot range too large; max 500000"}
 	}
-	slots, unavailable, err := server.blockHistory.Blocks(ctx, start, last, bank.Slot)
+	slots, unavailable, err := server.blockHistory.Blocks(ctx, start, last, bank.Slot, owner.deadline)
 	if err != nil && err != blockhistory.ErrNotAvailable {
 		return nil, blockHistoryRPCError(unavailable, err)
 	}
