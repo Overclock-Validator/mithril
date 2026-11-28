@@ -45,7 +45,7 @@ func (s *RpcServer) readPublishedSlotHistory(ctx context.Context, schedules glob
 	s.historyRecoveryMu.RLock()
 	bank := s.rootedBank.Load()
 	cached := s.slotHistory.Load()
-	pending := s.historyRecoveryPending
+	pending := s.historyRecoveryPending.Load()
 	if !pending && cached != nil && cached.bank == bank && cached.schedules.Current() && s.acctsDb.CanServePinnedAccountVersion(cached.version, bank.Slot) {
 		s.historyRecoveryMu.RUnlock()
 		return *bank, &cached.history, nil
@@ -69,7 +69,7 @@ func (s *RpcServer) readPublishedSlotHistory(ctx context.Context, schedules glob
 	}
 	s.historyRecoveryMu.RLock()
 	defer s.historyRecoveryMu.RUnlock()
-	if s.historyRecoveryPending {
+	if s.historyRecoveryPending.Load() {
 		return rooted, nil, fmt.Errorf("rooted history recovery pending")
 	}
 	if latest, ok := s.acctsDb.CommittedAccountVersion(); stable && ok && version == latest && bank != nil && s.rootedBank.Load() == bank && schedules.Current() {

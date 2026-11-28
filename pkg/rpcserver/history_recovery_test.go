@@ -80,9 +80,9 @@ func TestHistoryMutationsWaitForReaders(t *testing.T) {
 			case <-timeout:
 				t.Fatal("history mutation remained blocked after the reader finished")
 			}
-			require.Equal(t, test.name == "recovery", server.historyRecoveryPending)
+			require.Equal(t, test.name == "recovery", server.historyRecoveryPending.Load())
 			server.SetHistoryRecoveryPending(false)
-			require.False(t, server.historyRecoveryPending)
+			require.False(t, server.historyRecoveryPending.Load())
 		})
 	}
 }

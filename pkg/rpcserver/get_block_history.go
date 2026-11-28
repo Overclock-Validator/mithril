@@ -28,7 +28,7 @@ type blockRewardResponse struct {
 func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
 	rpcServer.historyRecoveryMu.RLock()
 	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
+	if rpcServer.historyRecoveryPending.Load() {
 		return 0, errors.New("RPC history is unavailable during account recovery")
 	}
 	if err := requireNoParams(p, "minimumLedgerSlot"); err != nil {
@@ -43,7 +43,7 @@ func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.Raw
 func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
 	rpcServer.historyRecoveryMu.RLock()
 	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
+	if rpcServer.historyRecoveryPending.Load() {
 		return 0, errors.New("RPC history is unavailable during account recovery")
 	}
 	if err := requireNoParams(p, "getFirstAvailableBlock"); err != nil {
@@ -58,7 +58,7 @@ func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrp
 func (rpcServer *RpcServer) GetBlock(ctx context.Context, p jsonrpc.RawParams) (GetBlockResp, error) {
 	rpcServer.historyRecoveryMu.RLock()
 	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
+	if rpcServer.historyRecoveryPending.Load() {
 		return GetBlockResp{}, errors.New("RPC history is unavailable during account recovery")
 	}
 	params, err := jsonrpc.DecodeParams[[]json.RawMessage](p)

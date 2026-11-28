@@ -56,7 +56,7 @@ type rpcMethods interface {
 
 type RpcServer struct {
 	historyRecoveryMu      sync.RWMutex
-	historyRecoveryPending bool
+	historyRecoveryPending atomic.Bool
 
 	isReady         bool
 	rpcService      *jsonrpc.RPCServer
@@ -249,7 +249,7 @@ func (rpcServer *RpcServer) PublishEpochRewards(slot uint64) {
 	}
 	rpcServer.historyRecoveryMu.Lock()
 	defer rpcServer.historyRecoveryMu.Unlock()
-	if !rpcServer.historyRecoveryPending {
+	if !rpcServer.historyRecoveryPending.Load() {
 		rpcServer.epochRewards.Publish(slot)
 	}
 }
@@ -292,7 +292,7 @@ func (rpcServer *RpcServer) SetHistoryRecoveryPending(pending bool) {
 	}
 	rpcServer.historyRecoveryMu.Lock()
 	defer rpcServer.historyRecoveryMu.Unlock()
-	rpcServer.historyRecoveryPending = pending
+	rpcServer.historyRecoveryPending.Store(pending)
 	if pending {
 		rpcServer.slotHistory.Store(nil)
 	}
@@ -323,8 +323,11 @@ func (rpcServer *RpcServer) PublishRootedBankState(slot, blockHeight uint64, tra
 }
 
 func (rpcServer *RpcServer) getRootedBankState() (rootedBankState, bool) {
+	if rpcServer.historyRecoveryPending.Load() {
+		return rootedBankState{}, false
+	}
 	rooted := rpcServer.rootedBank.Load()
-	if rooted == nil {
+	if rooted == nil || rpcServer.historyRecoveryPending.Load() {
 		return rootedBankState{}, false
 	}
 	return *rooted, true
