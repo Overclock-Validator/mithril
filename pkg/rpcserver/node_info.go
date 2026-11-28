@@ -39,7 +39,7 @@ func (rpcServer *RpcServer) GetVersion(ctx context.Context, p jsonrpc.RawParams)
 	if err := validateNoParams(ctx, "getVersion", p); err != nil {
 		return GetVersionResp{}, err
 	}
-	return GetVersionResp{SolanaCore: version.Version}, nil
+	return GetVersionResp{SolanaCore: version.Semver()}, nil
 }
 
 // GetIdentity returns the node's current public identity.

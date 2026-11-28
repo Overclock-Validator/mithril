@@ -25,7 +25,7 @@ func TestNodeMetadataHTTP(t *testing.T) {
 		code                 jsonrpc.ErrorCode
 	}{
 		{method: "getIdentity", params: `[]`, want: `{"identity":"test-public-identity"}`},
-		{method: "getVersion", params: `[]`, want: fmt.Sprintf(`{"feature-set":null,"solana-core":%q}`, version.Version)},
+		{method: "getVersion", params: `[]`, want: fmt.Sprintf(`{"feature-set":null,"solana-core":%q}`, version.Semver())},
 		{method: "getIdentity", params: `[true]`, code: -32602},
 		{method: "getVersion", params: `[true]`, code: -32602},
 	} {
@@ -64,6 +64,23 @@ func TestNodeMetadataCancellation(t *testing.T) {
 	got, err := server.GetIdentity(t.Context(), nil)
 	require.Error(t, err)
 	require.Empty(t, got.Identity)
+}
+
+func TestGetVersionNormalizesBuildLabel(t *testing.T) {
+	oldVersion := version.Version
+	t.Cleanup(func() { version.Version = oldVersion })
+	server := &RpcServer{}
+	for _, tc := range []struct{ build, want string }{
+		{"dev", "0.0.0-dev"},
+		{"v1.2.3", "1.2.3"},
+	} {
+		t.Run(tc.build, func(t *testing.T) {
+			version.Version = tc.build
+			got, err := server.GetVersion(t.Context(), nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.SolanaCore)
+		})
+	}
 }
 
 func TestNodeIdentitySettersAreNotRPC(t *testing.T) {
