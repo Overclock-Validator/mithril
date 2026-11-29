@@ -6,7 +6,6 @@ replace github.com/gagliardetto/binary => github.com/palmerlao/binary v0.0.0-202
 
 require (
 	filippo.io/edwards25519 v1.2.0
-	github.com/DataDog/zstd v1.5.7
 	github.com/Overclock-Validator/bgls v0.0.0-20250309141600-b7db1bfbf3fa
 	github.com/Overclock-Validator/gnark-crypto v0.0.0-20250309203346-2a67ed08a105
 	github.com/Overclock-Validator/narya-ed25519 v0.0.0-20260730051143-c265ee966713
@@ -68,6 +67,7 @@ require (
 )
 
 require (
+	github.com/DataDog/zstd v1.5.7 // indirect
 	github.com/Overclock-Validator/crypto v0.0.0-20250307094320-aaf52fac5261 // indirect
 	github.com/RaduBerinde/axisds v0.1.0 // indirect
 	github.com/RaduBerinde/btreemap v0.0.0-20250419174037-3d62b7205d54 // indirect

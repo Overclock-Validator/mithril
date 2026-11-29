@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/DataDog/zstd"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
+	"github.com/klauspost/compress/zstd"
 	"github.com/mr-tron/base58"
 )
 
@@ -257,8 +257,7 @@ func encodeAcctDataWithConfig(data []byte, config *GetAccountInfoConfig) (interf
 			{
 				encodingTypeStr = "base64+zstd"
 				acctData := extractRequestedAcctData(data, length, offset)
-				compressedBytes, _ := zstd.Compress(nil, acctData)
-				dataStr = base64.StdEncoding.EncodeToString(compressedBytes)
+				dataStr = base64.StdEncoding.EncodeToString(accountDataZstd.EncodeAll(acctData, nil))
 			}
 		}
 
@@ -285,3 +284,16 @@ func extractRequestedAcctData(data []byte, length uint64, offset uint64) []byte 
 
 	return data[offset : offset+length]
 }
+
+// accountDataZstd compresses account data for the base64+zstd encoding: the
+// pure-Go zstd the rest of the node uses, at its default level. One encoder
+// serves every request; EncodeAll may be called concurrently. Empty data is
+// written as a whole frame, as the reference zstd does: a client's decoder
+// fails on an empty input.
+var accountDataZstd = func() *zstd.Encoder {
+	encoder, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true))
+	if err != nil {
+		panic(fmt.Sprintf("zstd encoder: %v", err)) // only for invalid options
+	}
+	return encoder
+}()
