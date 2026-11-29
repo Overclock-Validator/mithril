@@ -22,7 +22,10 @@ func TestSimulateTransactionRejectsSanitizeFailureWithoutSigVerify(t *testing.T)
 		context.Background(),
 		mustRawParams(t, []interface{}{
 			base64.StdEncoding.EncodeToString(wire),
-			map[string]interface{}{"encoding": "base64"},
+			map[string]interface{}{
+				"encoding": "base64",
+				"accounts": map[string]interface{}{"addresses": []string{"first", "second"}},
+			},
 		}),
 	)
 	require.Error(t, err)

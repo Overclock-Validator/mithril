@@ -66,27 +66,29 @@ type RpcServer struct {
 	historyRecoveryMu      sync.RWMutex
 	historyRecoveryPending atomic.Bool
 
-	isReady              bool
-	rpcService           *jsonrpc.RPCServer
-	serv                 *httptest.Server
-	listener             net.Listener
-	acctsDb              *accountsdb.AccountsDb
-	epochSchedule        *sealevel.SysvarEpochSchedule
-	slotCtx              *sealevel.SlotCtx
-	processedHeight      uint64
-	processedCount       *uint64
-	slotCtxMu            sync.RWMutex
-	healthSlot           func() (uint64, bool)
-	healthReady          bool
-	executionGeneration  uint64
-	executionInvalidated bool
-	simulationOnce       sync.Once
-	simulationCalls      chan struct{}
-	genesisHash          string
-	epochRewards         *epochrewards.Store
-	blockHistory         *blockhistory.Store
-	rootedBank           atomic.Pointer[rootedBankState]
-	slotHistory          atomic.Pointer[publishedSlotHistory]
+	isReady                  bool
+	rpcService               *jsonrpc.RPCServer
+	serv                     *httptest.Server
+	listener                 net.Listener
+	acctsDb                  *accountsdb.AccountsDb
+	epochSchedule            *sealevel.SysvarEpochSchedule
+	slotCtx                  *sealevel.SlotCtx
+	processedHeight          uint64
+	processedCount           *uint64
+	slotCtxMu                sync.RWMutex
+	healthSlot               func() (uint64, bool)
+	healthReady              bool
+	executionGeneration      uint64
+	executionInvalidated     bool
+	recoveryGeneration       uint64
+	transactionAdmissionOnce sync.Once
+	simulationCalls          chan struct{}
+	forwardingCalls          chan struct{}
+	genesisHash              string
+	epochRewards             *epochrewards.Store
+	blockHistory             *blockhistory.Store
+	rootedBank               atomic.Pointer[rootedBankState]
+	slotHistory              atomic.Pointer[publishedSlotHistory]
 
 	stakeCacheOnce              sync.Once
 	stakeCache                  rootedStakeCache
@@ -321,6 +323,7 @@ func (rpcServer *RpcServer) SetHistoryRecoveryPending(pending bool) {
 	rpcServer.historyRecoveryPending.Store(pending)
 	if pending {
 		rpcServer.slotHistory.Store(nil)
+		rpcServer.InvalidateHealth()
 	}
 	if pending && rpcServer.epochRewards != nil {
 		rpcServer.epochRewards.ResetPublished()
@@ -419,9 +422,15 @@ func (rpcServer *RpcServer) readRootedAccounts(ctx context.Context, pubkeys []so
 	return rpcServer.readRootedAccountsWithBudget(ctx, pubkeys, 0, nil)
 }
 
+var errRootedAccountsRecovering = errors.New("rooted accounts unavailable during recovery")
+
 func (rpcServer *RpcServer) readRootedAccountsWithBudget(ctx context.Context, pubkeys []solana.PublicKey, minContextSlot uint64, remaining *uint64) (rootedBankState, []*accounts.Account, error) {
 	var retry accountPublicationWait
 	for {
+		// Rewind closes the RPC view before AccountsDB changes its version.
+		if rpcServer.historyRecoveryPending.Load() {
+			return rootedBankState{}, nil, errRootedAccountsRecovering
+		}
 		bank := rpcServer.rootedBank.Load()
 		if bank == nil {
 			return rootedBankState{}, nil, fmt.Errorf("node has no rooted bank available")
@@ -444,6 +453,9 @@ func (rpcServer *RpcServer) readRootedAccountsWithBudget(ctx context.Context, pu
 				}
 				continue
 			}
+			if rpcServer.historyRecoveryPending.Load() {
+				return rootedBankState{}, nil, errRootedAccountsRecovering
+			}
 			return rooted, nil, &MinContextSlotNotReachedError{ContextSlot: rooted.Slot}
 		}
 		var accountSet []*accounts.Account
@@ -455,6 +467,9 @@ func (rpcServer *RpcServer) readRootedAccountsWithBudget(ctx context.Context, pu
 			accountSet, stats, err = rpcServer.acctsDb.GetAccountsBatchSharedWithDataLimit(ctx, rooted.Slot, pubkeys, *remaining)
 			*remaining -= stats.DataBytesCharged
 			if errors.Is(err, accountsdb.ErrAccountDataLimit) {
+				if rpcServer.historyRecoveryPending.Load() {
+					return rootedBankState{}, nil, errRootedAccountsRecovering
+				}
 				return rooted, nil, err
 			}
 		}
@@ -466,7 +481,10 @@ func (rpcServer *RpcServer) readRootedAccountsWithBudget(ctx context.Context, pu
 			}
 			continue
 		}
-		return rooted, accountSet, err
+		if rpcServer.historyRecoveryPending.Load() {
+			return rootedBankState{}, nil, errRootedAccountsRecovering
+		}
+		return rooted, accountSet, rpcStorageReadError(err, accountsdb.ErrNoAccount)
 	}
 }
 

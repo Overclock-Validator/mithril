@@ -123,6 +123,27 @@ func TestSimulationToken2022MintDoesNotReadBogusMint(t *testing.T) {
 	require.NoError(t, view.err, "mint authority bytes must not be interpreted as another mint address")
 }
 
+func TestSimulationRejectsExcessOutputAddressesBeforeAccountReads(t *testing.T) {
+	server := transactionBankServer(t)
+	reader := &simulationTestReader{}
+	publishSimulationTestTip(t, server, reader)
+	tx, wire := testLegacyTransaction(t)
+	requested := make([]string, len(tx.Message.AccountKeys)+1)
+	for i := range requested {
+		requested[i] = (solana.PublicKey{byte(i + 1)}).String()
+	}
+	_, err := server.SimulateTransaction(t.Context(), mustRawParams(t, []any{
+		base64.StdEncoding.EncodeToString(wire), map[string]any{
+			"encoding": "base64", "commitment": "processed",
+			"accounts": map[string]any{"addresses": requested, "encoding": "base64"},
+		},
+	}))
+	var invalid *InvalidParamsError
+	require.ErrorAs(t, err, &invalid)
+	require.ErrorContains(t, err, "Too many accounts provided")
+	require.Zero(t, reader.reads, "invalid output count must not read execution or response accounts")
+}
+
 func TestSimulationAccountFenceRejectsUnpublishedReplacement(t *testing.T) {
 	server := transactionBankServer(t)
 	tx, _ := testLegacyTransaction(t)

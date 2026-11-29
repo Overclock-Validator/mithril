@@ -235,7 +235,8 @@ func TestSimulationAddressTablesFollowSelectedBankWithoutMutatingWire(t *testing
 		commitment string
 		address    solana.PublicKey
 	}{{"finalized", rootAddress}, {"processed", tipAddress}} {
-		_, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, check.commitment, nil, nil, true)
+		requested := []string{tx.Message.AccountKeys[0].String(), check.address.String()}
+		_, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, check.commitment, nil, requested, true)
 		require.NoError(t, err)
 		require.Nil(t, lookupErr)
 		require.Equal(t, check.address, resolved.Message.AccountKeys[1])

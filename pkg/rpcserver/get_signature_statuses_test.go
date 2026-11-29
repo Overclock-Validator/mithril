@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/gagliardetto/solana-go"
@@ -19,6 +20,34 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSignatureStatusesWaitForFirstDurableCheckpoint(t *testing.T) {
+	db := newRPCAccountsDB(t)
+	server := NewRpcServer(db, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100}, solana.Hash{1})
+	require.NoError(t, server.listener.Close())
+	server.SetRootedBankState(20, 20, 0)
+	var err error
+	server.resultCache, err = txstatus.NewResultCache(txstatus.ResultBankID{Slot: 20, Blockhash: solana.Hash{20}})
+	require.NoError(t, err)
+	signature := solana.Signature{1}
+	root := statusPublish(t, server, 21, true, txstatus.SignatureResult{Signature: signature})
+	_, stable := db.CommittedAccountVersion()
+	require.True(t, stable)
+	require.Zero(t, db.DurableThrough())
+	view, err := server.readSignatureStatuses(t.Context(), []solana.Signature{signature}, signatureStatusConfig{commitment: "processed"})
+	require.ErrorIs(t, err, transactionhistory.ErrUnavailable)
+	require.Empty(t, view.Results)
+
+	_, err = db.CommitBatch([]accounts.SlotDelta{{Slot: 21, Delta: []*accounts.Account{{Key: solana.PublicKey{1}, Lamports: 1}}}}, 21, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, server.resultCache.Root(root))
+	server.SetRootedBankState(21, 21, 0)
+	view, err = server.readSignatureStatuses(t.Context(), []solana.Signature{signature}, signatureStatusConfig{commitment: "processed"})
+	require.NoError(t, err)
+	require.Len(t, view.Results, 1)
+	require.True(t, view.Results[0].Found)
+	require.Equal(t, uint64(21), view.Results[0].Slot)
+}
 
 func TestSignatureStatusesForwardCacheReselection(t *testing.T) {
 	for _, mode := range []string{"stable", "once", "once-direct", "twice", "cancel", "invalidate", "reset", "unwind", "lineage", "recovery"} {

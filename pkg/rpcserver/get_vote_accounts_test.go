@@ -153,6 +153,27 @@ func TestGetVoteAccountsUsesRootedVoteState(t *testing.T) {
 	require.Len(t, filtered.Current, 1)
 	require.Empty(t, filtered.Delinquent)
 
+	t.Run("warm vote read overlaps recovery", func(t *testing.T) {
+		checks := 0
+		ctx := accountRecoveryContext{
+			Context: t.Context(),
+			begin: func() {
+				checks++
+				// Entry and bank selection each check cancellation first.
+				// The next check is in the warm stake cache, after selection.
+				if checks == 3 {
+					server.SetHistoryRecoveryPending(true)
+				}
+			},
+		}
+		defer server.SetHistoryRecoveryPending(false)
+		got, err := server.GetVoteAccounts(ctx, mustRawParams(t, []any{
+			map[string]any{"votePubkey": currentVote.String()},
+		}))
+		require.ErrorIs(t, err, errRootedAccountsRecovering)
+		require.Equal(t, GetVoteAccountsResp{}, got)
+	})
+
 	db.VoteAcctCache.Clear()
 	cold, err := server.GetVoteAccounts(t.Context(), mustRawParams(t, []interface{}{}))
 	require.NoError(t, err)

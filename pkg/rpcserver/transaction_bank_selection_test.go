@@ -1,7 +1,9 @@
 package rpcserver
 
 import (
+	"context"
 	"encoding/base64"
+	"sync"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -9,6 +11,16 @@ import (
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
+
+type simulationHandoffContext struct {
+	context.Context
+	publish func()
+}
+
+func (c simulationHandoffContext) Done() <-chan struct{} {
+	c.publish()
+	return c.Context.Done()
+}
 
 func transactionBankServer(t *testing.T) *RpcServer {
 	t.Helper()
@@ -62,6 +74,53 @@ func TestTransactionBankCommitmentMinimum(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSimulationMinimumRequiresUsableBank(t *testing.T) {
+	for _, state := range []struct {
+		name       string
+		invalidate func(*testing.T, *RpcServer)
+	}{
+		{"recovering", func(t *testing.T, server *RpcServer) {
+			server.SetHistoryRecoveryPending(true)
+		}},
+		{"fold ahead of RPC publication", func(t *testing.T, server *RpcServer) {
+			commitTransactionBankAccount(t, server, 101, &accounts.Account{Key: solana.PublicKey{21}, Lamports: 1})
+		}},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			server := transactionBankServer(t)
+			state.invalidate(t, server)
+			minimum := uint64(151)
+			for _, commitment := range []string{"processed", "confirmed", "finalized", ""} {
+				t.Run(commitment, func(t *testing.T) {
+					bank, _, _, err := server.selectSimulationBank(commitment, &minimum)
+					require.Error(t, err)
+					var floorError *MinContextSlotNotReachedError
+					require.NotErrorAs(t, err, &floorError)
+					require.Nil(t, bank)
+				})
+			}
+		})
+	}
+}
+
+func TestPrepareSimulationWaitsForProcessedHandoff(t *testing.T) {
+	server := transactionBankServer(t)
+	bank := simulationBankFixtureAt(t, 151, solana.Hash{13}, 6000)
+	completed, err := newSimulationBankContext(bank, server.acctsDb, server.acctsDb)
+	require.NoError(t, err)
+	completed.UnrootedRead = nil
+	replay.UpdateChainTipFromSlotCtxWithBankMetadata(completed, completed.Features, nil, replay.ChainTipIdentity{}, replay.ChainTipBankMetadata{BlockHeight: 121})
+	ctx := simulationHandoffContext{
+		Context: t.Context(),
+		publish: sync.OnceFunc(func() { server.SetSlotCtx(completed) }),
+	}
+	tx, _ := testLegacyTransaction(t)
+	slot, _, _, _, lookupErr, err := server.prepareSimulation(ctx, tx, "processed", nil, nil, false)
+	require.NoError(t, err)
+	require.Nil(t, lookupErr)
+	require.Equal(t, bank.Slot, slot.Slot)
 }
 
 func TestTransactionBankReplacementUsesRootedBank(t *testing.T) {

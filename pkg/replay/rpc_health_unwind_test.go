@@ -17,6 +17,56 @@ type unwindHealthCheck struct {
 
 func (h *unwindHealthCheck) InvalidateHealth() { h.onInvalidate() }
 
+type switchHistoryGate struct {
+	SlotCtxSetter
+	pending bool
+	onClose func()
+}
+
+func (g *switchHistoryGate) SetHistoryRecoveryPending(pending bool) {
+	g.pending = pending
+	if pending && g.onClose != nil {
+		g.onClose()
+	}
+}
+
+func TestSettleSwitchFoldGatesContradictedRoot(t *testing.T) {
+	for _, check := range []struct {
+		name          string
+		root, through uint64
+		pending       bool
+	}{
+		{"already rooted", 10, 0, true},
+		{"settled fold overlaps", 9, 10, true},
+		{"settled fold stays below", 8, 9, false},
+		{"no in-flight fold", 9, 0, false},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			p := &asyncPromoter{jobs: make(chan *foldJob, 1), results: make(chan foldResult, 1)}
+			gate := &switchHistoryGate{onClose: func() {
+				if check.through != 0 {
+					require.True(t, p.inFlight, "gate must close before draining the worker")
+				}
+			}}
+			if check.through != 0 {
+				require.NoError(t, p.enqueue(&foldJob{through: check.through}))
+				p.results <- foldResult{job: <-p.jobs}
+			}
+			applied := false
+			settleSwitchFold(p, gate, 10, check.root, func(res *foldResult) {
+				applied = true
+				require.Equal(t, check.pending, gate.pending, "gate must close before applying a contradicted root")
+				if check.through != 0 {
+					require.NotNil(t, res)
+					require.Equal(t, check.through, res.job.through)
+				}
+			})
+			require.True(t, applied, "recovery still needs settled fold bookkeeping")
+			require.Equal(t, check.pending, gate.pending)
+		})
+	}
+}
+
 func TestTryInLoopUnwindInvalidatesHealthBeforeMutation(t *testing.T) {
 	resetVoteStakeDirty()
 	t.Cleanup(resetVoteStakeDirty)

@@ -188,6 +188,10 @@ func (server *RpcServer) readTransactionHistoryBlockOnce(ctx context.Context, sl
 		err = transactionhistory.ErrUnavailable
 	} else {
 		summary, err = server.blockHistory.Get(slot)
+		// A skip has no payload, so it bypasses the bank checks below.
+		if errors.Is(err, blockhistory.ErrSlotSkipped) && !server.hasPublishedHistorySlot(slot) {
+			err = blockhistory.ErrNotAvailable
+		}
 	}
 	server.historyRecoveryMu.RUnlock()
 	var id transactionhistory.BlockID

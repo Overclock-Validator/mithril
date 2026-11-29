@@ -334,15 +334,51 @@ func ChainTipBankSysvars() *sealevel.BankSysvars {
 	return chainTipBankSysvars
 }
 
+// refreshChainTipAccountVersionsAfterFold is called by replay after applying a
+// successful forward fold, before another fold is queued. Moving a prefix from
+// the tail to disk changes both storage versions, but not the surviving tip.
+func refreshChainTipAccountVersionsAfterFold(completed *sealevel.SlotCtx, tail *unrootedTail, through uint64) {
+	if completed == nil || completed.AccountsDb == nil || tail == nil || tail.rootContext == nil || tail.rootContext.Slot != through || completed.Slot <= through {
+		return
+	}
+	db, sysvars := completed.AccountsDb, completed.BankSysvars()
+	if tail.durable != db || sysvars == nil || tail.bankSysvars[completed.Slot] != sysvars {
+		return
+	}
+	chainTipMu.Lock()
+	defer chainTipMu.Unlock()
+	if chainTipUnrootedRead != tail || !chainTipMatchesCompletedLocked(completed, sysvars) {
+		return
+	}
+	version, stable := db.CommittedAccountVersion()
+	if !stable || db.DurableThrough() != through || db.CommittedAccountSlot() != through {
+		return
+	}
+	revision := tail.AccountReadVersion()
+	if latest, stable := db.CommittedAccountVersion(); !stable || latest != version {
+		return
+	}
+	chainTipAccountVersion, chainTipUnrootedVersion = version, revision
+	chainTipAccountVersionsReady = true
+}
+
+func chainTipMatchesCompletedLocked(completed *sealevel.SlotCtx, sysvars *sealevel.BankSysvars) bool {
+	return chainTipSlot == completed.Slot && chainTipBankSysvars == sysvars && chainTipLastBlockhash == solana.Hash(completed.Blockhash)
+}
+
 // rpcExecutionBankContext retains only execution parameters from the completed
 // bank. Accounts, producer state and transaction-status lineage are not retained.
 func rpcExecutionBankContext(completed *sealevel.SlotCtx) *ChainTipSnapshot {
-	if completed == nil || completed.BankSysvars() == nil {
+	if completed == nil {
+		return nil
+	}
+	sysvars := completed.BankSysvars()
+	if sysvars == nil {
 		return nil
 	}
 	chainTipMu.RLock()
 	defer chainTipMu.RUnlock()
-	if chainTipSlot != completed.Slot || chainTipBankSysvars != completed.BankSysvars() || chainTipLastBlockhash != solana.Hash(completed.Blockhash) {
+	if !chainTipMatchesCompletedLocked(completed, sysvars) {
 		return nil
 	}
 	// These parameter objects are immutable after chain-tip publication; later

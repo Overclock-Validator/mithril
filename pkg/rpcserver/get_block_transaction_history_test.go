@@ -241,7 +241,7 @@ func TestGetBlockTransactionHistoryOptionErrors(t *testing.T) {
 }
 
 func TestGetBlockTransactionHistoryUnavailableHTTP(t *testing.T) {
-	for _, state := range []string{"pruned", "root-behind", "durable-rewind", "bankhash-mismatch", "different-selected-fork", "pending", "skipped"} {
+	for _, state := range []string{"pruned", "root-behind", "durable-rewind", "bankhash-mismatch", "different-selected-fork", "pending", "skipped-unpublished", "skipped"} {
 		t.Run(state, func(t *testing.T) {
 			server, block, endpoint := getBlockHistoryHTTPFixture(t)
 			require.NoError(t, server.transactionHistory.WriteBlock(block))
@@ -262,6 +262,9 @@ func TestGetBlockTransactionHistoryUnavailableHTTP(t *testing.T) {
 				publishTransactionHistorySummary(t, server, block)
 			case "pending":
 				server.SetHistoryRecoveryPending(true)
+			case "skipped-unpublished":
+				server.SetRootedBankState(19, 6, 0)
+				fallthrough
 			case "skipped":
 				require.NoError(t, server.RecordSkippedBlockHistory(20))
 				require.NoError(t, server.PrepareBlockHistory(20))
@@ -271,6 +274,9 @@ func TestGetBlockTransactionHistoryUnavailableHTTP(t *testing.T) {
 				code, message = -32007, "Slot 20 was skipped"
 			}
 			requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[20]`), code, message)
+			if state == "skipped-unpublished" || state == "skipped" {
+				requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[20,{"transactionDetails":"none"}]`), code, message)
+			}
 			require.Zero(t, len(server.transactionHistoryReads))
 		})
 	}

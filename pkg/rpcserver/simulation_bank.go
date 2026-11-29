@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -18,9 +19,13 @@ import (
 const (
 	maxSimulationAccountBytes = 80 << 20
 	maxSimulationAccountKeys  = 2048
+	simulationHandoffWait     = 25 * time.Millisecond
 )
 
-var errSimulationViewChanged = errors.New("simulation account view changed")
+var (
+	errSimulationViewChanged   = errors.New("simulation account view changed")
+	errProcessedBankPublishing = errors.New("processed execution bank publication is pending")
+)
 
 type simulationAccountSource interface {
 	GetAccountWithDataLimit(uint64, solana.PublicKey, uint64) (*accounts.Account, error)
@@ -113,7 +118,10 @@ func (server *RpcServer) acquireSimulation(ctx context.Context) (func(), error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	server.simulationOnce.Do(func() { server.simulationCalls = make(chan struct{}, 2) })
+	server.transactionAdmissionOnce.Do(func() {
+		server.simulationCalls = make(chan struct{}, 2)
+		server.forwardingCalls = make(chan struct{}, 2)
+	})
 	select {
 	case server.simulationCalls <- struct{}{}:
 		return func() { <-server.simulationCalls }, nil
@@ -160,8 +168,15 @@ func (server *RpcServer) selectSimulationBank(commitment string, minimum *uint64
 	var valid func() bool
 	if commitment == "processed" {
 		tip := replay.ChainTipParentContext()
-		if !ready || completed == nil || tip.Generation == 0 || tip.BankSysvars == nil || tip.Slot != completed.Slot || tip.BankSysvars != completed.BankSysvars() || tip.LastBlockhash != solana.Hash(completed.Blockhash) {
+		if !ready || completed == nil || tip.Generation == 0 || tip.BankSysvars == nil {
 			return nil, nil, nil, fmt.Errorf("node has no processed execution bank")
+		}
+		if tip.Slot > completed.Slot {
+			// Replay exposes the candidate tip before accepting it for RPC.
+			return nil, nil, nil, errProcessedBankPublishing
+		}
+		if tip.Slot != completed.Slot || tip.BankSysvars != completed.BankSysvars() || tip.LastBlockhash != solana.Hash(completed.Blockhash) {
+			return nil, nil, nil, errSimulationViewChanged
 		}
 		bank = &tip
 		// Promotion can prune the overlay after publishing this tip. The exact
@@ -198,9 +213,6 @@ func (server *RpcServer) selectSimulationBank(commitment string, minimum *uint64
 	if bank == nil {
 		return nil, nil, nil, fmt.Errorf("node has no rooted execution bank")
 	}
-	if minimum != nil && bank.Slot < *minimum {
-		return nil, nil, nil, &MinContextSlotNotReachedError{ContextSlot: bank.Slot}
-	}
 	if valid == nil {
 		version = root.executionVersion
 		if !root.executionReady || server.rootedPublicationPending(bank.Slot) {
@@ -214,15 +226,28 @@ func (server *RpcServer) selectSimulationBank(commitment string, minimum *uint64
 	if !valid() {
 		return nil, nil, nil, errSimulationViewChanged
 	}
+	if minimum != nil && bank.Slot < *minimum {
+		return nil, nil, nil, &MinContextSlotNotReachedError{ContextSlot: bank.Slot}
+	}
 	return bank, source, valid, nil
 }
 
-func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseKeys []solana.PublicKey, captureExecution bool) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
+func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseAddresses []string, captureExecution bool) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
+	var handoffDeadline time.Time
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, nil, nil, err
 		}
 		bank, source, valid, err := server.selectSimulationBank(commitment, minimum)
+		if err == errProcessedBankPublishing && handoffDeadline.IsZero() {
+			handoffDeadline = time.Now().Add(simulationHandoffWait)
+		}
+		for err == errProcessedBankPublishing && !server.historyRecoveryPending.Load() && time.Now().Before(handoffDeadline) {
+			if err := waitForRootedPublication(ctx); err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
+			bank, source, valid, err = server.selectSimulationBank(commitment, minimum)
+		}
 		if err == errSimulationViewChanged {
 			continue
 		}
@@ -239,9 +264,17 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 			view.capture(ctx, lookup.AccountKey)
 		}
 		resolved, txErr := replay.ResolveAddressTableLookups(slotCtx, tx)
-		if txErr == nil && captureExecution {
-			for _, key := range append(append([]solana.PublicKey(nil), resolved.Message.AccountKeys...), responseKeys...) {
+		// Count against the resolved keys so versioned transactions can use
+		// lookup-table addresses, but reject excess output before account reads.
+		tooManyAddresses := txErr == nil && len(responseAddresses) > len(resolved.Message.AccountKeys)
+		if txErr == nil && !tooManyAddresses && captureExecution {
+			for _, key := range resolved.Message.AccountKeys {
 				view.capture(ctx, key)
+			}
+			for _, address := range responseAddresses {
+				if key, err := solana.PublicKeyFromBase58(address); err == nil {
+					view.capture(ctx, key)
+				}
 			}
 			for _, key := range resolved.Message.AccountKeys {
 				acct := view.accounts[key]
@@ -271,7 +304,7 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		if view.err != nil {
 			return nil, nil, nil, nil, nil, view.err
 		}
-		if txErr == nil && captureExecution {
+		if txErr == nil && !tooManyAddresses && captureExecution {
 			// Legacy account loading reads the slot's preloaded account set.
 			// Match replay's absent-account representation without consulting live
 			// state again; the reader still retains absence for response lookups.

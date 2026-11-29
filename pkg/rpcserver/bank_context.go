@@ -45,11 +45,14 @@ func parseBankReadConfig(ctx context.Context, method string, p jsonrpc.RawParams
 func (rpcServer *RpcServer) processedBankContext() (replay.ChainTipSnapshot, error) {
 	rpcServer.slotCtxMu.RLock()
 	defer rpcServer.slotCtxMu.RUnlock()
-	if !rpcServer.healthReady {
+	completed := rpcServer.slotCtx
+	if !rpcServer.healthReady || completed == nil || rpcServer.historyRecoveryPending.Load() {
 		return replay.ChainTipSnapshot{}, fmt.Errorf("node has no processed bank available")
 	}
 	bank := replay.ChainTipParentContext()
-	if bank.Generation == 0 || bank.BankSysvars == nil || bank.BankSysvars.Slot() != bank.Slot || bank.LastBlockhash == (solana.Hash{}) {
+	if bank.Generation == 0 || bank.BankSysvars == nil || bank.BankSysvars.Slot() != bank.Slot ||
+		bank.Slot != completed.Slot || bank.BankSysvars != completed.BankSysvars() ||
+		bank.LastBlockhash != solana.Hash(completed.Blockhash) || bank.LastBlockhash == (solana.Hash{}) {
 		return replay.ChainTipSnapshot{}, fmt.Errorf("node has no processed bank available")
 	}
 	return bank, nil

@@ -218,15 +218,11 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		return SimulateTransactionResp{}, err
 	}
 	defer release()
-	var responseKeys []solana.PublicKey
+	var responseAddresses []string
 	if conf.accounts != nil {
-		for _, address := range conf.accounts.addresses {
-			if key, err := solana.PublicKeyFromBase58(address); err == nil {
-				responseKeys = append(responseKeys, key)
-			}
-		}
+		responseAddresses = conf.accounts.addresses
 	}
-	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true)
+	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseAddresses, true)
 	if err != nil {
 		return SimulateTransactionResp{}, err
 	}
@@ -273,9 +269,8 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		return SimulateTransactionResp{}, errInvalidSanitizedTransaction
 	}
 
-	// Cap uses post-ALT-resolve key count; pre-resolve would reject valid
-	// requests for versioned txs.
-	if conf.accounts != nil && len(conf.accounts.addresses) > len(tx.Message.AccountKeys) {
+	// The bank capture has already skipped account reads for an excess list.
+	if len(responseAddresses) > len(tx.Message.AccountKeys) {
 		return SimulateTransactionResp{}, &InvalidParamsError{
 			Message: fmt.Sprintf("Too many accounts provided; max %d", len(tx.Message.AccountKeys)),
 		}

@@ -263,11 +263,22 @@ On Alpenglow, `processed` uses the live replay slot; `confirmed` and `finalized`
 use the published rooted slot. If that slot is below `minContextSlot`, the request
 returns error `-32016` with the available slot in `data.contextSlot`.
 
+`getAccountInfo`, `getBalance`, `getVoteAccounts`, `getLeaderSchedule`, and
+`getBlockProduction` use the rooted view and do not support `processed`.
+
 On an Alpenglow verifying node, set `[rpc].transaction_history = true` to
 record transactions for `getTransaction` and full `getBlock` responses. Set
 `[rpc].signature_statuses = true` to serve recent signature statuses. Both are
-off by default and require a nonzero RPC port. History does not backfill older
-transactions. Enabling either option makes the RPC listener HTTP-only.
+off by default and require a nonzero RPC port. Enabling either option makes the
+RPC listener HTTP-only.
+After starting from a fresh snapshot, recent signature statuses are unavailable
+until the first durable checkpoint.
+
+History does not backfill and may miss blocks even while enabled. Historical
+lookups require both a retained receipt and its matching block summary.
+Block summaries use a separate rolling window of two epochs' worth of slots,
+pruned at batch boundaries. A `null` lookup means no verified result was found
+locally, not that the transaction never landed.
 
 Historical `getSignatureStatuses` searches require both options. Retained
 transactions support `json` and `base64` encoding. `getBlock` supports
@@ -278,6 +289,8 @@ transactions support `json` and `base64` encoding. `getBlock` supports
 `getBlocks` and `getMultipleAccounts` are HTTP methods. Block ranges are limited
 to retained rooted summaries. Account batches accept up to 100 addresses and
 use the rooted view for `confirmed` and `finalized`; `processed` is not supported.
+Account batches have a 16 MiB raw account-data limit before `dataSlice` is
+applied and a 32 MiB limit on the JSON-encoded values for `jsonParsed` requests.
 
 ### Current Limitations
 

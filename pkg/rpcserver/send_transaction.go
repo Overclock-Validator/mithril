@@ -73,6 +73,14 @@ var errInvalidSanitizedTransaction = &InvalidParamsError{
 	Message: "invalid transaction: Transaction failed to sanitize accounts offsets correctly",
 }
 
+var errTransactionBankUnavailable = errors.New("transaction execution bank unavailable during recovery")
+
+func (rpcServer *RpcServer) transactionBankInvalidated(generation uint64) bool {
+	rpcServer.slotCtxMu.RLock()
+	defer rpcServer.slotCtxMu.RUnlock()
+	return rpcServer.historyRecoveryPending.Load() || rpcServer.recoveryGeneration != generation
+}
+
 func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawParams) (string, error) {
 	params, err := jsonrpc.DecodeParams[[]json.RawMessage](p)
 	if err != nil {
@@ -104,11 +112,18 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 	if err != nil {
 		return "", err
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	commitment := conf.preflightCommitment
 	if conf.skipPreflight {
 		commitment = "processed"
 	}
+	rpcServer.slotCtxMu.RLock()
+	generation := rpcServer.recoveryGeneration
+	rpcServer.slotCtxMu.RUnlock()
 	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, commitment, conf.minContextSlot, nil, !conf.skipPreflight)
 	if err != nil {
 		return "", err
@@ -132,6 +147,9 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 	if view.err != nil {
 		return "", view.err
 	}
+	if rpcServer.transactionBankInvalidated(generation) {
+		return "", errTransactionBankUnavailable
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -141,7 +159,16 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 		return "", err
 	}
 
-	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire); err != nil {
+	// Keep network work bounded without holding a local simulation slot.
+	select {
+	case rpcServer.forwardingCalls <- struct{}{}:
+		defer func() { <-rpcServer.forwardingCalls }()
+	default:
+		return "", fmt.Errorf("transaction forwarding capacity is exhausted")
+	}
+	release()
+	release = nil
+	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire, generation); err != nil {
 		return "", err
 	}
 
@@ -432,7 +459,7 @@ func normalizeSendTransactionErrorName(name string) string {
 	}
 }
 
-func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte) error {
+func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte, generation uint64) error {
 	targetCount := int(rpcServer.sendTransactionLeaderForwardCount) + 1
 	if targetCount <= 1 {
 		targetCount = sendTransactionTargetCount
@@ -441,6 +468,10 @@ func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Cont
 	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(ctx, targetCount)
 	if err != nil {
 		return err
+	}
+	// Discovery can outlast a recovery transition. Admit fanout only afterwards.
+	if rpcServer.transactionBankInvalidated(generation) {
+		return errTransactionBankUnavailable
 	}
 
 	send := rpcServer.transactionSender

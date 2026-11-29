@@ -1,11 +1,34 @@
 package rpcserver
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/filecoin-project/go-jsonrpc"
 )
+
+// rpcStorageReadError keeps backend details out of RPC replies. Return
+// canonical public errors, not wrappers that may also carry storage details.
+func rpcStorageReadError(err error, known ...error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	}
+	for _, status := range known {
+		if errors.Is(err, status) {
+			return status
+		}
+	}
+	mlog.Log.Errorf("RPC storage read failed: %v", err)
+	return errors.New("storage read failed")
+}
 
 // JSON-RPC error codes that match Agave's solana_rpc_client_types.
 const (
