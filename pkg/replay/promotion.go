@@ -748,12 +748,13 @@ func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 // asyncPromoter runs fold jobs on a worker goroutine, one in flight at a time.
 // inFlight is loop-thread-owned; jobs/results carry the handoff.
 type asyncPromoter struct {
-	committer batchCommitter
-	jobs      chan *foldJob
-	results   chan foldResult
-	inFlight  bool
-	failure   error // latched until reopen/recovery; never retry a failed durable write in place
-	done      chan struct{}
+	committer       batchCommitter
+	jobs            chan *foldJob
+	results         chan foldResult
+	inFlight        bool
+	inFlightThrough uint64 // loop-owned; valid only while inFlight
+	failure         error  // latched until reopen/recovery; never retry a failed durable write in place
+	done            chan struct{}
 
 	// Worker busy time, for measuring overlap with replay.
 	busyMu    sync.Mutex
@@ -823,6 +824,7 @@ func (p *asyncPromoter) enqueue(job *foldJob) error {
 	}
 	p.jobs <- job
 	p.inFlight = true
+	p.inFlightThrough = job.through
 	return nil
 }
 
@@ -853,6 +855,22 @@ func (p *asyncPromoter) drain() *foldResult {
 	p.inFlight = false
 	p.failure = res.err
 	return &res
+}
+
+// settleSwitchFold keeps durable bookkeeping intact without making a
+// contradicted root visible before the outer recovery verifies a replacement.
+func settleSwitchFold(p *asyncPromoter, publisher SlotCtxSetter, switchSlot, rootedSlot uint64, apply func(*foldResult)) {
+	// The worker can update durable history before it reports the result.
+	if switchSlot <= rootedSlot || (p.inFlight && switchSlot <= p.inFlightThrough) {
+		closeReplayHistory(publisher)
+	}
+	apply(p.drain())
+}
+
+func closeReplayHistory(publisher SlotCtxSetter) {
+	if gate, ok := publisher.(interface{ SetHistoryRecoveryPending(bool) }); ok {
+		gate.SetHistoryRecoveryPending(true)
+	}
 }
 
 // stop drains any in-flight job and terminates the worker. The result of a

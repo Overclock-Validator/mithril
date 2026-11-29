@@ -17,12 +17,11 @@ func TestSimulateTransactionRejectsSanitizeFailureWithoutSigVerify(t *testing.T)
 	wire, err := tx.MarshalBinary()
 	require.NoError(t, err)
 
-	rpcServer := &RpcServer{
-		slotCtx: &sealevel.SlotCtx{
-			Slot:     123,
-			Features: features.NewFeaturesDefault(),
-		},
-	}
+	rpcServer := &RpcServer{}
+	rpcServer.SetSlotCtx(&sealevel.SlotCtx{
+		Slot:     123,
+		Features: features.NewFeaturesDefault(),
+	})
 
 	_, err = rpcServer.SimulateTransaction(
 		context.Background(),
@@ -46,12 +45,11 @@ func TestSimulateTransactionSanitizesBeforeV1FeatureGate(t *testing.T) {
 
 	featureSet := features.NewFeaturesDefault()
 	require.False(t, featureSet.IsActive(features.EnableTxV1))
-	rpcServer := &RpcServer{
-		slotCtx: &sealevel.SlotCtx{
-			Slot:     123,
-			Features: featureSet,
-		},
-	}
+	rpcServer := &RpcServer{}
+	rpcServer.SetSlotCtx(&sealevel.SlotCtx{
+		Slot:     123,
+		Features: featureSet,
+	})
 
 	_, err = rpcServer.SimulateTransaction(
 		context.Background(),

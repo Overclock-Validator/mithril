@@ -3,6 +3,7 @@ package rpcserver
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -73,42 +74,57 @@ var errInvalidSanitizedTransaction = &InvalidParamsError{
 }
 
 func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawParams) (string, error) {
-	params, err := jsonrpc.DecodeParams[[]interface{}](p)
+	params, err := jsonrpc.DecodeParams[[]json.RawMessage](p)
 	if err != nil {
 		return "", &InvalidParamsError{Message: fmt.Sprintf("decoding params: %v", err)}
 	}
-	if len(params) < 1 {
+	if len(params) < 1 || len(params) > 2 {
 		return "", &InvalidParamsError{Message: "sendTransaction requires a transaction string as first parameter"}
 	}
 
-	txStr, ok := params[0].(string)
-	if !ok {
+	var txStr *string
+	if err := json.Unmarshal(params[0], &txStr); err != nil || txStr == nil {
 		return "", &InvalidParamsError{Message: "sendTransaction requires a transaction string as first parameter"}
 	}
 
-	conf := parseSendTransactionConfig(params)
-
-	tx, wire, err := decodeSendTransaction(txStr, conf.encoding)
+	conf, err := parseSendTransactionConfig(params)
 	if err != nil {
 		return "", err
 	}
 
-	if err := validateSendTransactionSanitize(tx, featuresForSendValidation(rpcServer.getSlotCtx())); err != nil {
+	tx, wire, err := decodeSendTransaction(*txStr, conf.encoding)
+	if err != nil {
 		return "", err
 	}
 
-	if conf.minContextSlot != nil && global.Slot() < *conf.minContextSlot {
-		return "", &MinContextSlotNotReachedError{ContextSlot: *conf.minContextSlot}
+	slotCtx, generation, err := rpcServer.transactionBank()
+	if err != nil {
+		return "", err
+	}
+	if err := validateSendTransactionSanitize(tx, featuresForSendValidation(slotCtx)); err != nil {
+		return "", err
 	}
 
-	if !conf.skipPreflight {
-		slotCtx := rpcServer.getSlotCtx()
+	if conf.minContextSlot != nil {
 		if slotCtx == nil {
 			return "", fmt.Errorf("node is not ready for transaction preflight")
 		}
-		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx); err != nil {
-			return "", err
+		if slotCtx.Slot < *conf.minContextSlot {
+			return "", &MinContextSlotNotReachedError{ContextSlot: slotCtx.Slot}
 		}
+	}
+
+	if !conf.skipPreflight {
+		if slotCtx == nil {
+			return "", fmt.Errorf("node is not ready for transaction preflight")
+		}
+		err = rpcServer.preflightSendTransaction(ctx, tx, slotCtx)
+	}
+	if rpcServer.transactionBankInvalidated(generation) {
+		return "", errTransactionBankUnavailable
+	}
+	if err != nil {
+		return "", err
 	}
 
 	signature, err := firstSignature(tx)
@@ -116,45 +132,44 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 		return "", err
 	}
 
-	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire); err != nil {
+	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire, generation); err != nil {
 		return "", err
 	}
 
 	return signature.String(), nil
 }
 
-func parseSendTransactionConfig(params []interface{}) sendTransactionConfig {
+func parseSendTransactionConfig(params []json.RawMessage) (sendTransactionConfig, error) {
 	conf := sendTransactionConfig{
 		encoding: "base58",
 	}
 	if len(params) < 2 {
-		return conf
+		return conf, nil
 	}
 
-	confMap, ok := params[1].(map[string]interface{})
-	if !ok {
-		return conf
+	var options struct {
+		Encoding            *string `json:"encoding"`
+		SkipPreflight       *bool   `json:"skipPreflight"`
+		PreflightCommitment *string `json:"preflightCommitment"`
+		MaxRetries          *uint   `json:"maxRetries"`
+		MinContextSlot      *uint64 `json:"minContextSlot"`
+	}
+	if err := json.Unmarshal(params[1], &options); err != nil {
+		return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid sendTransaction config: %v", err)}
 	}
 
-	if encoding, ok := confMap["encoding"].(string); ok {
-		conf.encoding = encoding
+	if options.Encoding != nil {
+		conf.encoding = *options.Encoding
 	}
-	if skipPreflight, ok := confMap["skipPreflight"].(bool); ok {
-		conf.skipPreflight = skipPreflight
+	if options.SkipPreflight != nil {
+		conf.skipPreflight = *options.SkipPreflight
 	}
-	if preflightCommitment, ok := confMap["preflightCommitment"].(string); ok {
-		conf.preflightCommitment = preflightCommitment
+	if options.PreflightCommitment != nil {
+		conf.preflightCommitment = *options.PreflightCommitment
 	}
-	if maxRetries, ok := confMap["maxRetries"].(float64); ok && maxRetries >= 0 {
-		v := uint(maxRetries)
-		conf.maxRetries = &v
-	}
-	if minContextSlot, ok := confMap["minContextSlot"].(float64); ok && minContextSlot >= 0 {
-		v := uint64(minContextSlot)
-		conf.minContextSlot = &v
-	}
-
-	return conf
+	conf.maxRetries = options.MaxRetries
+	conf.minContextSlot = options.MinContextSlot
+	return conf, nil
 }
 
 func decodeSendTransaction(txStr string, encoding string) (*solana.Transaction, []byte, error) {
@@ -422,7 +437,7 @@ func normalizeSendTransactionErrorName(name string) string {
 	}
 }
 
-func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte) error {
+func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte, generation uint64) error {
 	targetCount := int(rpcServer.sendTransactionLeaderForwardCount) + 1
 	if targetCount <= 1 {
 		targetCount = sendTransactionTargetCount
@@ -431,6 +446,10 @@ func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Cont
 	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(ctx, targetCount)
 	if err != nil {
 		return err
+	}
+	// Discovery can outlast a recovery transition. Admit fanout only afterwards.
+	if rpcServer.transactionBankInvalidated(generation) {
+		return errTransactionBankUnavailable
 	}
 
 	send := rpcServer.transactionSender
