@@ -65,7 +65,6 @@ var agaveGates = []pinnedGate{
 	{RemoveAccountsExecutableFlagChecks, "remove_accounts_executable_flag_checks", "FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM"},
 	{AccountsLtHash, "accounts_lt_hash", "LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq"},
 	{RemoveAccountsDeltaHash, "remove_accounts_delta_hash", "LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz"},
-	{EnableLoaderV4, "enable_loader_v4", "LoaderV4WasAbandoned11111111111111111111111"},
 	{EnableSbpfV1DeploymentAndExecution, "enable_sbpf_v1_deployment_and_execution", "JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG"},
 	{EnableSbpfV2DeploymentAndExecution, "enable_sbpf_v2_deployment_and_execution", "F6UVKh1ujTEFK3en2SyAL3cdVnqko1FVEXWhmdLRu6WP"},
 	{EnableSbpfV3DeploymentAndExecution, "enable_sbpf_v3_deployment_and_execution", "5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC"},

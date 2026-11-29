@@ -30,7 +30,6 @@ func TestEveryNativeProgramResolves(t *testing.T) {
 		{"bpf loader v2", a.BpfLoader2Addr, a.BpfLoader2AddrStr},
 		{"bpf loader deprecated", a.BpfLoaderDeprecatedAddr, a.BpfLoaderDeprecatedAddrStr},
 		{"bpf loader upgradeable", a.BpfLoaderUpgradeableAddr, a.BpfLoaderUpgradeableAddrStr},
-		{"loader v4", a.LoaderV4Addr, a.LoaderV4AddrStr},
 		{"zk elgamal proof", a.ZkElgamalProofProgramAddr, a.ZkElgamalProofProgramAddrStr},
 		{"ed25519 precompile", a.Ed25519PrecompileAddr, a.Ed25519PrecompileAddrStr},
 		{"secp256k1 precompile", a.Secp256kPrecompileAddr, a.Secp256kPrecompileAddrStr},
@@ -43,6 +42,12 @@ func TestEveryNativeProgramResolves(t *testing.T) {
 			require.Equal(t, tc.want, name)
 		})
 	}
+}
+
+// Loader v4 was abandoned before it was activated on any public cluster.
+func TestLoaderV4DoesNotResolve(t *testing.T) {
+	_, _, err := resolveNativeProgramById(a.LoaderV4Addr)
+	require.ErrorIs(t, err, InstrErrUnsupportedProgramId)
 }
 
 // The resolver must not claim an address it has no implementation for, or a
