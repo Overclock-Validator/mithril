@@ -125,7 +125,7 @@ type simulateAccountsConfig struct {
 	encoding  string
 }
 
-func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.RawParams) (SimulateTransactionResp, error) {
+func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.RawParams) (response SimulateTransactionResp, responseErr error) {
 	metrics.GlobalSimulate.TotalCalls.Inc()
 	defer metrics.GlobalSimulate.HandlerLatency.AddTimingSince(time.Now())
 
@@ -213,10 +213,18 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		}
 	}
 
-	slotCtx := rpcServer.getSlotCtx()
+	slotCtx, generation, err := rpcServer.transactionBank()
+	if err != nil {
+		return SimulateTransactionResp{}, err
+	}
 	if slotCtx == nil {
 		return SimulateTransactionResp{}, fmt.Errorf("node is not ready for simulation")
 	}
+	defer func() {
+		if rpcServer.transactionBankInvalidated(generation) {
+			response, responseErr = SimulateTransactionResp{}, errTransactionBankUnavailable
+		}
+	}()
 	if conf.minContextSlot != nil && slotCtx.Slot < *conf.minContextSlot {
 		return SimulateTransactionResp{}, &MinContextSlotNotReachedError{
 			ContextSlot: slotCtx.Slot,

@@ -259,6 +259,9 @@ On Alpenglow, `processed` uses the live replay slot; `confirmed` and `finalized`
 use the published rooted slot. If that slot is below `minContextSlot`, the request
 returns error `-32016` with the available slot in `data.contextSlot`.
 
+`getAccountInfo`, `getBalance`, `getVoteAccounts`, `getLeaderSchedule`, and
+`getBlockProduction` use the rooted view and do not support `processed`.
+
 ### Current Limitations
 
 - **RPC still required**: live near-tip blocks stream from turbine shreds, but RPC `getBlock` is still used for catchup and by the trailing execution verifier (Alpenglow certificates attest block *data*, not execution results, so an external oracle cross-checks execution until peer bankhash cross-checking lands).

@@ -49,7 +49,7 @@ func TestGetHealthHTTPRecoveryPublication(t *testing.T) {
 
 	check(true, nil)
 	server.InvalidateHealth()
-	require.Same(t, bank, server.getSlotCtx(), "health invalidation must not clear bank RPC state")
+	require.Same(t, bank, server.slotCtx, "health invalidation must not clear bank RPC state")
 	check(false, nil)
 	// A replacement block source in the checkpoint-recovery loop can observe
 	// the network before replay publishes any replacement bank.
@@ -59,6 +59,22 @@ func TestGetHealthHTTPRecoveryPublication(t *testing.T) {
 	check(false, uint64Ptr(129))
 	server.SetSlotCtx(&sealevel.SlotCtx{Slot: 1000})
 	check(true, nil)
+	processed := jsonrpc.RawParams(`[{"commitment":"processed"}]`)
+	server.SetHistoryRecoveryPending(true)
+	check(false, nil)
+	_, err := server.GetSlot(t.Context(), processed)
+	require.Error(t, err)
+	_, err = server.GetEpochInfo(t.Context(), processed)
+	require.Error(t, err)
+	server.SetHistoryRecoveryPending(false)
+	check(false, nil)
+	_, err = server.GetSlot(t.Context(), processed)
+	require.Error(t, err)
+	server.SetSlotCtx(bank)
+	check(true, nil)
+	slot, err := server.GetSlot(t.Context(), processed)
+	require.NoError(t, err)
+	require.Equal(t, bank.Slot, slot)
 	server.InvalidateHealth()
 	check(false, nil)
 }

@@ -2421,6 +2421,7 @@ func ReplayBlocks(
 		}
 		if safety, ok := consensusEngine.(consensusengine.AlpenglowSafetyStatus); ok {
 			if err := safety.AlpenglowSafetyError(); err != nil {
+				closeReplayHistory(rpcServer)
 				if result.Error == nil {
 					result.Error = fmt.Errorf("ALPENGLOW SAFETY: %w; durable state remains at slot %d", err, mithrilState.LastRootedSlot)
 				}
@@ -2480,6 +2481,7 @@ func ReplayBlocks(
 			if gerr != nil {
 				var mismatch *AlpenglowFinalityMismatch
 				if errors.As(gerr, &mismatch) {
+					closeReplayHistory(rpcServer)
 					recordAlpenglowEvidence(mithrilState, mismatch)
 				}
 				if result.Error == nil {
@@ -2802,7 +2804,7 @@ func ReplayBlocks(
 		// before rewinding the block source: if the applied fold moved the
 		// durable frontier past the switch slot, mutating source ancestry first
 		// would leave the source on a branch AccountsDB can no longer adopt.
-		applyFoldOutcome(promoter.drain())
+		settleSwitchFold(promoter, rpcServer, sw.Slot, mithrilState.LastRootedSlot, applyFoldOutcome)
 		if promoter.failure != nil {
 			return false
 		}
@@ -3235,6 +3237,7 @@ func ReplayBlocks(
 					Source: blockStream.GetFetchStats().CurrentSource,
 					At:     time.Now(),
 				}); err != nil {
+					closeReplayHistory(rpcServer)
 					result.Error = fmt.Errorf("consensus engine rejected block %d: %w", block.Slot, err)
 					mlog.Log.Errorf("%v", result.Error)
 					break
@@ -3719,6 +3722,7 @@ func ReplayBlocks(
 				Source:   blockStream.GetFetchStats().CurrentSource,
 				At:       time.Now(),
 			}); err != nil {
+				closeReplayHistory(rpcServer)
 				result.Error = fmt.Errorf("consensus engine rejected replay result %d: %w", block.Slot, err)
 				mlog.Log.Errorf("%v", result.Error)
 				break

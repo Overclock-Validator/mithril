@@ -19,6 +19,7 @@ func TestRPCBlockHistoryRetention(t *testing.T) {
 		if slot%10 == 0 {
 			require.NoError(t, server.PrepareBlockHistory(slot))
 			require.NoError(t, server.SetRootedBlockHistorySlot(slot))
+			server.PublishRootedBankState(slot, slot, nil)
 		}
 	}
 	first, err := server.GetFirstAvailableBlock(context.Background(), nil)

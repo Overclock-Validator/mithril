@@ -119,12 +119,11 @@ func TestSendTransaction_RejectsSanitizeFailure(t *testing.T) {
 }
 
 func TestSendTransaction_PreflightSignatureFailure(t *testing.T) {
-	rpcServer := &RpcServer{
-		slotCtx: &sealevel.SlotCtx{
-			Slot:     123,
-			Features: features.NewFeaturesDefault(),
-		},
-	}
+	rpcServer := &RpcServer{}
+	rpcServer.SetSlotCtx(&sealevel.SlotCtx{
+		Slot:     123,
+		Features: features.NewFeaturesDefault(),
+	})
 	forwarded := 0
 	rpcServer.transactionSender = func(context.Context, []byte, tpuEndpoint) error {
 		forwarded++
@@ -246,6 +245,33 @@ func TestSendTransaction_SkipPreflight_FansOutToUpcomingLeaders(t *testing.T) {
 	assert.Equal(t, wire, mustReadUDP(t, listenerD))
 	assert.Equal(t, wire, mustReadUDP(t, listenerE))
 	assert.Equal(t, wire, mustReadUDP(t, listenerF))
+}
+
+func TestSendTransactionDoesNotDispatchAcrossRecovery(t *testing.T) {
+	server := transactionOptionsServer(t)
+	leader := solana.PublicKey{0xA1}
+	previousSlot := global.Slot()
+	global.SetSlot(100)
+	global.SetLeaderSchedule(leaderschedule.NewLeaderScheduleFromKeyedSlots(
+		map[solana.PublicKey][]uint64{leader: {0, 1, 2, 3}}, 100))
+	t.Cleanup(func() {
+		global.SetSlot(previousSlot)
+		global.SetLeaderSchedule(nil)
+	})
+	server.clusterNodesFetcher = func(context.Context) ([]*solanarpc.GetClusterNodesResult, error) {
+		// Close and reopen recovery during target discovery, before dispatch.
+		server.SetHistoryRecoveryPending(true)
+		server.SetHistoryRecoveryPending(false)
+		return []*solanarpc.GetClusterNodesResult{{Pubkey: leader, TPU: stringPtr("127.0.0.1:1")}}, nil
+	}
+	server.transactionSender = func(context.Context, []byte, tpuEndpoint) error {
+		t.Error("a send admitted before recovery must not start dispatch afterwards")
+		return nil
+	}
+	_, wire := testLegacyTransaction(t)
+	p := mustRawParams(t, []any{base64.StdEncoding.EncodeToString(wire), map[string]any{"encoding": "base64", "skipPreflight": true}})
+	_, err := server.SendTransaction(t.Context(), p)
+	require.ErrorContains(t, err, "transaction execution bank unavailable during recovery")
 }
 
 func TestResolveUpcomingLeaderTPUEndpoints_UsesFreshCacheWithoutRefetch(t *testing.T) {

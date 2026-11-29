@@ -34,6 +34,15 @@ func TestBlockHistoryRPCServesExporterContract(t *testing.T) {
 	require.NoError(t, store.Prepare(41))
 	require.NoError(t, store.SetRooted(41))
 	server := &RpcServer{blockHistory: store}
+	server.PublishRootedBankState(39, 29, nil)
+	_, err = server.MinimumLedgerSlot(t.Context(), jsonrpc.RawParams(`[]`))
+	require.ErrorIs(t, err, blockhistory.ErrNotAvailable)
+	_, err = server.GetFirstAvailableBlock(t.Context(), jsonrpc.RawParams(`[]`))
+	require.ErrorIs(t, err, blockhistory.ErrNotAvailable)
+	_, err = server.GetBlock(t.Context(), jsonrpc.RawParams(`[41,{"transactionDetails":"none"}]`))
+	var pending *BlockNotAvailableError
+	require.ErrorAs(t, err, &pending)
+	server.PublishRootedBankState(41, 30, nil)
 
 	minimum, err := server.MinimumLedgerSlot(t.Context(), jsonrpc.RawParams(`[]`))
 	require.NoError(t, err)
@@ -97,6 +106,7 @@ func TestGetBlockRewardsHTTP(t *testing.T) {
 	server := NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32}, solana.Hash{})
 	require.NoError(t, server.listener.Close())
 	server.blockHistory = store
+	server.PublishRootedBankState(2, 30, nil)
 	httpServer := httptest.NewServer(server)
 	t.Cleanup(httpServer.Close)
 

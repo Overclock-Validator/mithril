@@ -155,6 +155,28 @@ func TestBlockHeightBankContract(t *testing.T) {
 		_, err := server.GetBlockHeight(t.Context(), jsonrpc.RawParams(`[{"commitment":"processed"}]`))
 		require.Error(t, err)
 	})
+	t.Run("tip before RPC acceptance", func(t *testing.T) {
+		defer publish(150, 90)
+		sysvars, err := sealevel.NewBankSysvars(151)
+		require.NoError(t, err)
+		bank := &sealevel.SlotCtx{Slot: 151, Blockhash: [32]byte{3}}
+		require.NoError(t, bank.PublishBankSysvars(sysvars))
+		replay.UpdateChainTipFromSlotCtxWithBankMetadata(bank, nil, nil, replay.ChainTipIdentity{}, replay.ChainTipBankMetadata{BlockHeight: 91})
+		params := jsonrpc.RawParams(`[{"commitment":"processed"}]`)
+		_, err = server.GetBlockHeight(t.Context(), params)
+		require.ErrorContains(t, err, "no processed bank")
+		_, err = server.GetLatestBlockhash(t.Context(), params)
+		require.ErrorContains(t, err, "no processed bank")
+
+		server.SetSlotCtx(bank)
+		height, err := server.GetBlockHeight(t.Context(), params)
+		require.NoError(t, err)
+		require.Equal(t, uint64(91), height)
+		hash, err := server.GetLatestBlockhash(t.Context(), params)
+		require.NoError(t, err)
+		require.Equal(t, uint64(151), hash.Context.Slot)
+		require.Equal(t, (solana.Hash{3}).String(), hash.Value.Blockhash)
+	})
 	t.Run("reset and replacement generation", func(t *testing.T) {
 		params := jsonrpc.RawParams(`[{"commitment":"processed"}]`)
 		replay.ResetChainTip()

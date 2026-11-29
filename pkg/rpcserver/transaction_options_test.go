@@ -25,10 +25,12 @@ func transactionOptionsServer(t *testing.T) *RpcServer {
 	global.SetSlot(150)
 	empty := sealevel.SysvarRecentBlockhashes{}
 	sealevel.SysvarCache.RecentBlockHashes.Sysvar = &empty
-	return &RpcServer{slotCtx: &sealevel.SlotCtx{
+	server := &RpcServer{}
+	server.SetSlotCtx(&sealevel.SlotCtx{
 		Slot: 150, Features: features.NewFeaturesDefault(), Accounts: accounts.NewMemAccounts(),
 		FeeRateGovernor: &sealevel.FeeRateGovernor{},
-	}}
+	})
+	return server
 }
 
 func TestTransactionOptionsSimulationEncoding(t *testing.T) {
@@ -104,6 +106,40 @@ func TestTransactionOptionsUseSelectedBank(t *testing.T) {
 		require.Equal(t, uint64(150), response.Context.Slot)
 		require.Equal(t, "SignatureFailure", response.Value.Err)
 	}
+}
+
+func TestTransactionOptionsRefuseRecovery(t *testing.T) {
+	s := transactionOptionsServer(t)
+	_, wire := testLegacyTransaction(t)
+	encoded := base58.Encode(wire)
+	completed, generation, err := s.transactionBank()
+	require.NoError(t, err)
+	check := func() {
+		t.Helper()
+		p := mustRawParams(t, []any{encoded, map[string]any{"minContextSlot": 151}})
+		_, err := s.SimulateTransaction(t.Context(), p)
+		require.ErrorIs(t, err, errTransactionBankUnavailable)
+		_, err = s.SendTransaction(t.Context(), p)
+		require.ErrorIs(t, err, errTransactionBankUnavailable)
+		p = mustRawParams(t, []any{encoded, map[string]any{"skipPreflight": true}})
+		_, err = s.SendTransaction(t.Context(), p)
+		require.ErrorIs(t, err, errTransactionBankUnavailable)
+	}
+
+	s.SetSlotCtx(completed)
+	require.False(t, s.transactionBankInvalidated(generation), "new completed-bank publication is not recovery")
+	s.SetHistoryRecoveryPending(true)
+	check()
+	s.SetHistoryRecoveryPending(false)
+	check()
+
+	s.SetSlotCtx(completed)
+	require.True(t, s.transactionBankInvalidated(generation))
+	response, err := s.SimulateTransaction(t.Context(), mustRawParams(t, []any{encoded}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(150), response.Context.Slot)
+	s.InvalidateHealth()
+	check()
 }
 
 func TestTransactionOptionsExactMinimum(t *testing.T) {

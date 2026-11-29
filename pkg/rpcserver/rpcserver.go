@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -58,23 +59,24 @@ type RpcServer struct {
 	historyRecoveryMu      sync.RWMutex
 	historyRecoveryPending atomic.Bool
 
-	isReady         bool
-	rpcService      *jsonrpc.RPCServer
-	serv            *httptest.Server
-	listener        net.Listener
-	acctsDb         *accountsdb.AccountsDb
-	epochSchedule   *sealevel.SysvarEpochSchedule
-	slotCtx         *sealevel.SlotCtx
-	processedHeight uint64
-	processedCount  *uint64
-	slotCtxMu       sync.RWMutex
-	healthSlot      func() (uint64, bool)
-	healthReady     bool
-	genesisHash     string
-	epochRewards    *epochrewards.Store
-	blockHistory    *blockhistory.Store
-	rootedBank      atomic.Pointer[rootedBankState]
-	slotHistory     atomic.Pointer[publishedSlotHistory]
+	isReady            bool
+	rpcService         *jsonrpc.RPCServer
+	serv               *httptest.Server
+	listener           net.Listener
+	acctsDb            *accountsdb.AccountsDb
+	epochSchedule      *sealevel.SysvarEpochSchedule
+	slotCtx            *sealevel.SlotCtx
+	processedHeight    uint64
+	processedCount     *uint64
+	slotCtxMu          sync.RWMutex
+	healthSlot         func() (uint64, bool)
+	healthReady        bool
+	recoveryGeneration uint64
+	genesisHash        string
+	epochRewards       *epochrewards.Store
+	blockHistory       *blockhistory.Store
+	rootedBank         atomic.Pointer[rootedBankState]
+	slotHistory        atomic.Pointer[publishedSlotHistory]
 
 	stakeCacheOnce  sync.Once
 	stakeCache      rootedStakeCache
@@ -295,6 +297,7 @@ func (rpcServer *RpcServer) SetHistoryRecoveryPending(pending bool) {
 	rpcServer.historyRecoveryPending.Store(pending)
 	if pending {
 		rpcServer.slotHistory.Store(nil)
+		rpcServer.InvalidateHealth()
 	}
 	if pending && rpcServer.epochRewards != nil {
 		rpcServer.epochRewards.ResetPublished()
@@ -354,9 +357,15 @@ func (rpcServer *RpcServer) readRootedAccounts(ctx context.Context, pubkeys []so
 	return rpcServer.readRootedAccountsAtLeast(ctx, pubkeys, 0)
 }
 
+var errRootedAccountsRecovering = errors.New("rooted accounts unavailable during recovery")
+
 func (rpcServer *RpcServer) readRootedAccountsAtLeast(ctx context.Context, pubkeys []solana.PublicKey, minContextSlot uint64) (rootedBankState, []*accounts.Account, error) {
 	var retry accountPublicationWait
 	for {
+		// Rewind closes the RPC view before AccountsDB changes its version.
+		if rpcServer.historyRecoveryPending.Load() {
+			return rootedBankState{}, nil, errRootedAccountsRecovering
+		}
 		bank := rpcServer.rootedBank.Load()
 		if bank == nil {
 			return rootedBankState{}, nil, fmt.Errorf("node has no rooted bank available")
@@ -379,6 +388,9 @@ func (rpcServer *RpcServer) readRootedAccountsAtLeast(ctx context.Context, pubke
 				}
 				continue
 			}
+			if rpcServer.historyRecoveryPending.Load() {
+				return rootedBankState{}, nil, errRootedAccountsRecovering
+			}
 			return rooted, nil, &MinContextSlotNotReachedError{ContextSlot: rooted.Slot}
 		}
 		accounts, stats, err := rpcServer.acctsDb.GetAccountsBatchSharedWithStats(ctx, rooted.Slot, pubkeys)
@@ -390,7 +402,10 @@ func (rpcServer *RpcServer) readRootedAccountsAtLeast(ctx context.Context, pubke
 			}
 			continue
 		}
-		return rooted, accounts, err
+		if rpcServer.historyRecoveryPending.Load() {
+			return rootedBankState{}, nil, errRootedAccountsRecovering
+		}
+		return rooted, accounts, rpcStorageReadError(err, accountsdb.ErrNoAccount)
 	}
 }
 
@@ -500,10 +515,23 @@ func (rpcServer *RpcServer) SetSlotCtx(slotCtx *sealevel.SlotCtx) {
 	rpcServer.slotCtxMu.Unlock()
 }
 
-func (rpcServer *RpcServer) getSlotCtx() *sealevel.SlotCtx {
+var errTransactionBankUnavailable = errors.New("transaction execution bank unavailable during recovery")
+
+// transactionBank preserves the empty startup view for sends without preflight,
+// but never lets a previously invalidated bank be used again.
+func (rpcServer *RpcServer) transactionBank() (*sealevel.SlotCtx, uint64, error) {
 	rpcServer.slotCtxMu.RLock()
 	defer rpcServer.slotCtxMu.RUnlock()
-	return rpcServer.slotCtx
+	if rpcServer.historyRecoveryPending.Load() || (!rpcServer.healthReady && rpcServer.slotCtx != nil) {
+		return nil, 0, errTransactionBankUnavailable
+	}
+	return rpcServer.slotCtx, rpcServer.recoveryGeneration, nil
+}
+
+func (rpcServer *RpcServer) transactionBankInvalidated(generation uint64) bool {
+	rpcServer.slotCtxMu.RLock()
+	defer rpcServer.slotCtxMu.RUnlock()
+	return rpcServer.historyRecoveryPending.Load() || rpcServer.recoveryGeneration != generation
 }
 
 func (rpcServer *RpcServer) Start() {

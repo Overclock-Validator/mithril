@@ -25,6 +25,12 @@ type blockRewardResponse struct {
 	Commission *uint8 `json:"commission"`
 }
 
+// Fold workers can persist history before replay publishes the rooted bank.
+func (rpcServer *RpcServer) hasPublishedHistorySlot(slot uint64) bool {
+	root, ok := rpcServer.getRootedBankState()
+	return ok && slot <= root.Slot
+}
+
 func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
 	rpcServer.historyRecoveryMu.RLock()
 	defer rpcServer.historyRecoveryMu.RUnlock()
@@ -37,7 +43,11 @@ func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.Raw
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
 	}
-	return rpcServer.blockHistory.MinimumLedgerSlot()
+	slot, err := rpcServer.blockHistory.MinimumLedgerSlot()
+	if err == nil && !rpcServer.hasPublishedHistorySlot(slot) {
+		return 0, blockhistory.ErrNotAvailable
+	}
+	return slot, err
 }
 
 func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
@@ -52,7 +62,11 @@ func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrp
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
 	}
-	return rpcServer.blockHistory.FirstAvailableBlock()
+	slot, err := rpcServer.blockHistory.FirstAvailableBlock()
+	if err == nil && !rpcServer.hasPublishedHistorySlot(slot) {
+		return 0, blockhistory.ErrNotAvailable
+	}
+	return slot, err
 }
 
 func (rpcServer *RpcServer) GetBlock(ctx context.Context, p jsonrpc.RawParams) (GetBlockResp, error) {
@@ -81,6 +95,9 @@ func (rpcServer *RpcServer) GetBlock(ctx context.Context, p jsonrpc.RawParams) (
 	}
 	if details != "none" {
 		return GetBlockResp{}, &InvalidParamsError{Message: fmt.Sprintf("getBlock transactionDetails: %s is not supported because transactions are not retained", details)}
+	}
+	if !rpcServer.hasPublishedHistorySlot(*slot) {
+		return GetBlockResp{}, &BlockNotAvailableError{Slot: *slot}
 	}
 	record, err := rpcServer.blockHistory.Get(*slot)
 	if errors.Is(err, blockhistory.ErrSlotSkipped) {

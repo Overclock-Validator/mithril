@@ -54,7 +54,7 @@ func (rpcServer *RpcServer) GetEpochInfo(ctx context.Context, p jsonrpc.RawParam
 	if commitment == "processed" {
 		rpcServer.slotCtxMu.RLock()
 		defer rpcServer.slotCtxMu.RUnlock()
-		if !rpcServer.healthReady || rpcServer.slotCtx == nil {
+		if rpcServer.historyRecoveryPending.Load() || !rpcServer.healthReady || rpcServer.slotCtx == nil {
 			return GetEpochInfoResp{}, fmt.Errorf("node has no processed bank available")
 		}
 		slot, blockHeight, transactionCount = rpcServer.slotCtx.Slot, rpcServer.processedHeight, rpcServer.processedCount

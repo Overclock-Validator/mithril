@@ -97,7 +97,7 @@ func (rpcServer *RpcServer) GetVoteAccounts(ctx context.Context, p jsonrpc.RawPa
 		} else {
 			votePubkeys, err = rpcServer.acctsDb.VoteAccountPubkeys(ctx)
 			if err != nil {
-				return GetVoteAccountsResp{}, fmt.Errorf("list vote accounts: %w", err)
+				return GetVoteAccountsResp{}, fmt.Errorf("list vote accounts: %w", rpcStorageReadError(err))
 			}
 			// Epoch stakes also cover stores created before the durable index was built.
 			for key := range stakes.Stakes {
@@ -143,6 +143,9 @@ func (rpcServer *RpcServer) GetVoteAccounts(ctx context.Context, p jsonrpc.RawPa
 		latest, stable := rpcServer.acctsDb.CommittedAccountVersion()
 		if !stable || latest != version || rpcServer.rootedBank.Load() != bank || rpcServer.rootedPublicationPending(rooted.Slot) {
 			continue
+		}
+		if rpcServer.historyRecoveryPending.Load() {
+			return GetVoteAccountsResp{}, errRootedAccountsRecovering
 		}
 		return response, nil
 	}

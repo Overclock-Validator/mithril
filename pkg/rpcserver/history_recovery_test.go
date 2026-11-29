@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/filecoin-project/go-jsonrpc"
@@ -114,12 +115,33 @@ func TestEpochRewardHistoryRecoveryGate(t *testing.T) {
 	}
 }
 
+func TestBankHashRecoveryGate(t *testing.T) {
+	server := &RpcServer{acctsDb: newRPCAccountsDB(t)}
+	const slot uint64 = 20
+	hash := [32]byte{15}
+	_, err := server.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: slot}}, slot, map[uint64][32]byte{slot: hash}, nil)
+	require.NoError(t, err)
+	params := mustRawParams(t, []any{slot})
+	for _, pending := range []bool{false, true, false} {
+		server.SetHistoryRecoveryPending(pending)
+		value, err := server.GetBankHash(t.Context(), params)
+		if pending {
+			require.Empty(t, value)
+			require.ErrorContains(t, err, "history is unavailable during account recovery")
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, solana.Hash(hash).String(), value)
+		}
+	}
+}
+
 func TestBlockHistoryRecoveryGate(t *testing.T) {
 	server := &RpcServer{}
 	require.NoError(t, server.EnableBlockHistory(t.TempDir(), 100, 0))
 	require.NoError(t, server.RecordBlockHistory(&b.Block{Slot: 2, ParentSlot: 1, BlockHeight: 2}))
 	require.NoError(t, server.PrepareBlockHistory(2))
 	require.NoError(t, server.SetRootedBlockHistorySlot(2))
+	server.PublishRootedBankState(2, 2, nil)
 
 	for _, pending := range []bool{false, true, false} {
 		server.SetHistoryRecoveryPending(pending)

@@ -97,7 +97,10 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 		return "", err
 	}
 
-	slotCtx := rpcServer.getSlotCtx()
+	slotCtx, generation, err := rpcServer.transactionBank()
+	if err != nil {
+		return "", err
+	}
 	if err := validateSendTransactionSanitize(tx, featuresForSendValidation(slotCtx)); err != nil {
 		return "", err
 	}
@@ -115,9 +118,13 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 		if slotCtx == nil {
 			return "", fmt.Errorf("node is not ready for transaction preflight")
 		}
-		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx); err != nil {
-			return "", err
-		}
+		err = rpcServer.preflightSendTransaction(ctx, tx, slotCtx)
+	}
+	if rpcServer.transactionBankInvalidated(generation) {
+		return "", errTransactionBankUnavailable
+	}
+	if err != nil {
+		return "", err
 	}
 
 	signature, err := firstSignature(tx)
@@ -125,7 +132,7 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 		return "", err
 	}
 
-	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire); err != nil {
+	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire, generation); err != nil {
 		return "", err
 	}
 
@@ -430,7 +437,7 @@ func normalizeSendTransactionErrorName(name string) string {
 	}
 }
 
-func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte) error {
+func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte, generation uint64) error {
 	targetCount := int(rpcServer.sendTransactionLeaderForwardCount) + 1
 	if targetCount <= 1 {
 		targetCount = sendTransactionTargetCount
@@ -439,6 +446,10 @@ func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Cont
 	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(ctx, targetCount)
 	if err != nil {
 		return err
+	}
+	// Discovery can outlast a recovery transition. Admit fanout only afterwards.
+	if rpcServer.transactionBankInvalidated(generation) {
+		return errTransactionBankUnavailable
 	}
 
 	send := rpcServer.transactionSender

@@ -17,7 +17,7 @@ func (rpcServer *RpcServer) GetSlot(ctx context.Context, p jsonrpc.RawParams) (u
 	if config.Commitment != nil && *config.Commitment == "processed" {
 		rpcServer.slotCtxMu.RLock()
 		defer rpcServer.slotCtxMu.RUnlock()
-		if !rpcServer.healthReady || rpcServer.slotCtx == nil {
+		if rpcServer.historyRecoveryPending.Load() || !rpcServer.healthReady || rpcServer.slotCtx == nil {
 			return 0, fmt.Errorf("node has no processed bank available")
 		}
 		slot = rpcServer.slotCtx.Slot

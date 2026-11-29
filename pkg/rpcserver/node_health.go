@@ -21,7 +21,7 @@ func (rpcServer *RpcServer) GetHealth(ctx context.Context, p jsonrpc.RawParams) 
 	rpcServer.slotCtxMu.RLock()
 	slotCtx, healthSlot, ready := rpcServer.slotCtx, rpcServer.healthSlot, rpcServer.healthReady
 	rpcServer.slotCtxMu.RUnlock()
-	if !ready || slotCtx == nil || healthSlot == nil {
+	if rpcServer.historyRecoveryPending.Load() || !ready || slotCtx == nil || healthSlot == nil {
 		return nodeHealth(false, 0, 0)
 	}
 	clusterSlot, fresh := healthSlot()
@@ -39,6 +39,7 @@ func (rpcServer *RpcServer) SetHealthSlotSource(source func() (uint64, bool)) {
 func (rpcServer *RpcServer) InvalidateHealth() {
 	rpcServer.slotCtxMu.Lock()
 	rpcServer.healthReady = false
+	rpcServer.recoveryGeneration++
 	rpcServer.slotCtxMu.Unlock()
 }
 

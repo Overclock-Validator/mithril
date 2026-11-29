@@ -267,7 +267,7 @@ func (s *RpcServer) bootstrapStakeCache(ctx context.Context, generation uint64) 
 	pending := global.PendingStakeEntriesSnapshot()
 	entries, err := global.LoadStakePubkeyIndex(filepath.Join(s.acctsDb.AcctsDir, ".."))
 	if err != nil {
-		return fmt.Errorf("load stake account index: %w", err)
+		return fmt.Errorf("load stake account index: %w", rpcStorageReadError(err))
 	}
 	for _, list := range [][]accountsdb.StakeIndexEntry{entries, pending} {
 		for start := 0; start < len(list); start += stakeCacheBatchSize {

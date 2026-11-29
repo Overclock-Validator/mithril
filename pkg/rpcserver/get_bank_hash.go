@@ -23,6 +23,11 @@ func (rpcServer *RpcServer) GetBankHash(ctx context.Context, p jsonrpc.RawParams
 		return "", fmt.Errorf("getBankHash requires a slot number as first parameter")
 	}
 
+	rpcServer.historyRecoveryMu.RLock()
+	defer rpcServer.historyRecoveryMu.RUnlock()
+	if rpcServer.historyRecoveryPending.Load() {
+		return "", fmt.Errorf("RPC history is unavailable during account recovery")
+	}
 	slot := uint64(slotFloat)
 	bankHash, err := rpcServer.acctsDb.GetBankHashForSlot(slot)
 	if err != nil {
