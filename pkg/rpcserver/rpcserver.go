@@ -56,6 +56,10 @@ type RpcServer struct {
 	genesisHash   string
 	epochRewards  *epochrewards.Store
 
+	// maxRequestMiB and maxBatchCalls are the operator's request limits
+	// (see SetRequestLimits).
+	maxRequestMiB, maxBatchCalls int
+
 	leaderTPUCacheMu         sync.RWMutex
 	leaderTPUByIdentity      map[solana.PublicKey]tpuEndpoint
 	leaderTPUCacheUpdatedAt  time.Time
@@ -279,7 +283,7 @@ func (rpcServer *RpcServer) Start() {
 }
 
 func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if quietNonRPCProbe(w, r) || writeQuietRPCProbeError(w, r) {
+	if quietNonRPCProbe(w, r) || rpcServer.limitRequest(w, r) || writeQuietRPCProbeError(w, r) {
 		return
 	}
 	rpcServer.rpcService.ServeHTTP(w, r)
