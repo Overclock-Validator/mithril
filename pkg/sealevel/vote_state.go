@@ -340,6 +340,25 @@ func (epochCredits *EpochCredits) MarshalWithEncoder(encoder *bin.Encoder) error
 	return err
 }
 
+// Serialized sizes of the vector elements decoded below.
+const (
+	voteLockoutSize  = 8 + 4     // slot + confirmation_count
+	landedVoteSize   = 1 + 8 + 4 // latency + lockout
+	epochCreditsSize = 8 + 8 + 8 // epoch + credits + prev_credits
+)
+
+// checkCountFitsRemaining rejects an element count that cannot possibly be
+// satisfied by the bytes left in the decoder. It must run before the count is
+// used to size an allocation: a count read straight from account data can be
+// arbitrarily large, and passing it to SetBaseCap or slices.Grow would panic or
+// stall instead of failing the decode. Agave returns InvalidAccountData here.
+func checkCountFitsRemaining(count uint64, elemSize int, decoder *bin.Decoder) error {
+	if count > uint64(decoder.Remaining()/elemSize) {
+		return InstrErrInvalidAccountData
+	}
+	return nil
+}
+
 func (landedVote *LandedVote) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	var err error
 	landedVote.Latency, err = decoder.ReadByte()
@@ -386,6 +405,17 @@ func (blockTimestamp *BlockTimestamp) MarshalWithEncoder(encoder *bin.Encoder) e
 	return err
 }
 
+// lockoutCapacityHint is the deque capacity to reserve for a lockout count read
+// from account data. The count is untrusted: a crafted account can claim up to
+// 2^64-1 entries, and passing that to SetBaseCap either loops forever or makes
+// the first PushBack request an impossible allocation. Agave reserves
+// min(count, MAX_LOCKOUT_HISTORY) and lets the read loop fail at the end of the
+// data (solana-vote-interface vote_state_deserialize.rs); do the same, so the
+// decode result is unchanged and only the reservation is bounded.
+func lockoutCapacityHint(numLockouts uint64) int {
+	return int(min(numLockouts, MaxLockoutHistory))
+}
+
 func (voteState *VoteState0_23_5) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	nodePk, err := decoder.ReadBytes(solana.PublicKeyLength)
 	if err != nil {
@@ -425,8 +455,11 @@ func (voteState *VoteState0_23_5) UnmarshalWithDecoder(decoder *bin.Decoder) err
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numLockouts, voteLockoutSize, decoder); err != nil {
+		return err
+	}
 	voteState.Votes.Clear()
-	voteState.Votes.SetBaseCap(int(numLockouts))
+	voteState.Votes.SetBaseCap(lockoutCapacityHint(numLockouts))
 	for count := uint64(0); count < numLockouts; count++ {
 		var lockout VoteLockout
 		err = lockout.UnmarshalWithDecoder(decoder)
@@ -748,8 +781,11 @@ func (voteState *VoteState1_14_11) UnmarshalWithDecoder(decoder *bin.Decoder) er
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numLockouts, voteLockoutSize, decoder); err != nil {
+		return err
+	}
 	voteState.Votes.Clear()
-	voteState.Votes.SetBaseCap(int(numLockouts))
+	voteState.Votes.SetBaseCap(lockoutCapacityHint(numLockouts))
 	for count := uint64(0); count < numLockouts; count++ {
 		var lockout VoteLockout
 		err = lockout.UnmarshalWithDecoder(decoder)
@@ -895,8 +931,11 @@ func (voteState *VoteState) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numLockouts, landedVoteSize, decoder); err != nil {
+		return err
+	}
 	voteState.Votes.Clear()
-	voteState.Votes.SetBaseCap(int(numLockouts))
+	voteState.Votes.SetBaseCap(lockoutCapacityHint(numLockouts))
 	for count := uint64(0); count < numLockouts; count++ {
 		var landedVote LandedVote
 		err = landedVote.UnmarshalWithDecoder(decoder)
@@ -934,6 +973,9 @@ func (voteState *VoteState) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numEpochCredits, epochCreditsSize, decoder); err != nil {
+		return err
+	}
 	voteState.EpochCredits = slices.Grow(voteState.EpochCredits, int(numEpochCredits))
 	for count := uint64(0); count < numEpochCredits; count++ {
 		var epochCredits EpochCredits
@@ -1082,8 +1124,11 @@ func (voteState *VoteState4) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numLockouts, landedVoteSize, decoder); err != nil {
+		return err
+	}
 	voteState.Votes.Clear()
-	voteState.Votes.SetBaseCap(int(numLockouts))
+	voteState.Votes.SetBaseCap(lockoutCapacityHint(numLockouts))
 	for count := uint64(0); count < numLockouts; count++ {
 		var landedVote LandedVote
 		err = landedVote.UnmarshalWithDecoder(decoder)
@@ -1116,6 +1161,9 @@ func (voteState *VoteState4) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
+	if err = checkCountFitsRemaining(numEpochCredits, epochCreditsSize, decoder); err != nil {
+		return err
+	}
 	voteState.EpochCredits = slices.Grow(voteState.EpochCredits, int(numEpochCredits))
 	for count := uint64(0); count < numEpochCredits; count++ {
 		var epochCredits EpochCredits
