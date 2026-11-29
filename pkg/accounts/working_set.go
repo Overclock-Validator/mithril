@@ -66,34 +66,77 @@ func NewWorkingSet() *WorkingSet {
 // first-written key. Slots must arrive in ascending order (one confirmed
 // chain), so an added slot is always >= every held slot.
 func (w *WorkingSet) Add(slot uint64, delta []*Account) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	layer, ok := w.bySlot[slot]
-	if !ok {
-		layer = &slotLayer{slot: slot, writes: make(map[[32]byte]*Account, len(delta))}
-		w.bySlot[slot] = layer
-		w.order = append(w.order, slot)
-	}
+	// The slot's own map and byte total need nothing of the working set, so
+	// they are built before the write lock is taken: lookups by other
+	// goroutines wait only for the flat map to be updated.
+	writes := make(map[[32]byte]*Account, len(delta))
+	var layerBytes uint64
+	duplicates := false
 	for _, a := range delta {
 		if a == nil {
 			continue
 		}
 		key := [32]byte(a.Key)
-		// Each map is read once per key: flat holds every retained key, so
-		// a second lookup of the same key is a second walk of a large table.
-		previous, again := layer.writes[key]
-		if again {
-			cost := RetainedAccountBytes(previous)
-			layer.retainedBytes -= cost
-			w.retainedBytes -= cost
+		if prev, exists := writes[key]; exists {
+			layerBytes -= RetainedAccountBytes(prev)
+			duplicates = true
 		}
+		writes[key] = a
+		layerBytes += RetainedAccountBytes(a)
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	layer, held := w.bySlot[slot]
+	if held {
+		w.addToHeldSlotLocked(layer, writes)
+		return
+	}
+	layer = &slotLayer{slot: slot, writes: writes, undo: make([]undoPtr, 0, len(writes)), retainedBytes: layerBytes}
+	w.bySlot[slot] = layer
+	w.order = append(w.order, slot)
+	w.retainedBytes += layerBytes
+	// Walk the delta, not the map: a slice is cheaper to iterate, and flat
+	// holds every retained key, so it is read once per key.
+	for _, a := range delta {
+		if a == nil {
+			continue
+		}
+		key := [32]byte(a.Key)
+		if duplicates && writes[key] != a {
+			continue // a later write of the key in this delta replaced it
+		}
+		previous, inFlat := w.flat[key]
+		switch {
+		case !inFlat:
+			layer.undo = append(layer.undo, undoPtr{key: key})
+		case previous.slot != slot:
+			// First write of this key in this slot: journal what flat held.
+			layer.undo = append(layer.undo, undoPtr{key: key, prevSlot: previous.slot, existed: true})
+		}
+		// Newest wins. Guard on owner slot so an out-of-order add can never
+		// install an older value over a newer one.
+		if !inFlat || slot >= previous.slot {
+			w.flat[key] = flatEntry{slot: slot, acct: a}
+		}
+	}
+}
+
+// addToHeldSlotLocked merges further writes into a slot the working set
+// already holds.
+func (w *WorkingSet) addToHeldSlotLocked(layer *slotLayer, writes map[[32]byte]*Account) {
+	slot := layer.slot
+	for key, a := range writes {
+		previous, again := layer.writes[key]
 		cost := RetainedAccountBytes(a)
+		if again {
+			cost -= RetainedAccountBytes(previous) // may wrap; the sums below still come out right
+		}
 		layer.retainedBytes += cost
 		w.retainedBytes += cost
 		held, inFlat := w.flat[key]
 		if !again {
-			// First write of this key in this slot: journal what flat held.
 			if inFlat && held.slot != slot {
 				layer.undo = append(layer.undo, undoPtr{key: key, prevSlot: held.slot, existed: true})
 			} else if !inFlat {
@@ -101,8 +144,6 @@ func (w *WorkingSet) Add(slot uint64, delta []*Account) {
 			}
 		}
 		layer.writes[key] = a
-		// Newest wins. Guard on owner slot so an out-of-order add can never
-		// install an older value over a newer one.
 		if !inFlat || slot >= held.slot {
 			w.flat[key] = flatEntry{slot: slot, acct: a}
 		}
