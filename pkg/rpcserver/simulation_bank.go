@@ -13,6 +13,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/txverify"
 	"github.com/gagliardetto/solana-go"
 )
 
@@ -41,7 +42,8 @@ type simulationAccounts struct {
 	sealed    bool
 	err       error
 
-	tokenIndices tokenBalanceIndices
+	tokenIndices    tokenBalanceIndices
+	signatureFailed bool
 }
 
 func (view *simulationAccounts) capture(ctx context.Context, key solana.PublicKey) {
@@ -75,7 +77,7 @@ func (view *simulationAccounts) capture(ctx context.Context, key solana.PublicKe
 		return
 	}
 	if err != nil {
-		view.err = fmt.Errorf("capture simulation account %s: %w", key, err)
+		view.err = rpcStorageReadError(err, accountsdb.ErrAccountDataLimit)
 		return
 	}
 	if acct == nil && !sealevel.IsBankSysvarAccount(key) {
@@ -232,7 +234,7 @@ func (server *RpcServer) selectSimulationBank(commitment string, minimum *uint64
 	return bank, source, valid, nil
 }
 
-func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseAddresses []string, captureExecution bool) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
+func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseAddresses []string, captureExecution, verifySignature bool) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
 	var handoffDeadline time.Time
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -267,7 +269,11 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		// Count against the resolved keys so versioned transactions can use
 		// lookup-table addresses, but reject excess output before account reads.
 		tooManyAddresses := txErr == nil && len(responseAddresses) > len(resolved.Message.AccountKeys)
-		if txErr == nil && !tooManyAddresses && captureExecution {
+		if txErr == nil && !tooManyAddresses && verifySignature {
+			view.signatureFailed = txverify.VerifyTransaction(resolved) != nil
+		}
+		capture := txErr == nil && !tooManyAddresses && !view.signatureFailed && captureExecution
+		if capture {
 			for _, key := range resolved.Message.AccountKeys {
 				view.capture(ctx, key)
 			}
@@ -304,7 +310,7 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		if view.err != nil {
 			return nil, nil, nil, nil, nil, view.err
 		}
-		if txErr == nil && !tooManyAddresses && captureExecution {
+		if capture {
 			// Legacy account loading reads the slot's preloaded account set.
 			// Match replay's absent-account representation without consulting live
 			// state again; the reader still retains absence for response lookups.

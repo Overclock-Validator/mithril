@@ -43,8 +43,15 @@ func (server *RpcServer) GetTransaction(ctx context.Context, p jsonrpc.RawParams
 		return nil, err
 	}
 	summary, record, found, err := server.readTransactionHistoryTransaction(ctx, signature, config.minContextSlot)
-	if err != nil || !found {
-		return nil, err
+	if err != nil {
+		var floor *MinContextSlotNotReachedError
+		if errors.As(err, &floor) {
+			return nil, floor
+		}
+		return nil, rpcStorageReadError(err, transactionhistory.ErrUnavailable, transactionhistory.ErrLimit, transactionhistory.ErrClosed)
+	}
+	if !found {
+		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

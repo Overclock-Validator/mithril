@@ -102,6 +102,8 @@ func (rpcServer *RpcServer) GetBlock(ctx context.Context, p jsonrpc.RawParams) (
 		}
 		record, block, err := rpcServer.readTransactionHistoryBlock(ctx, *slot)
 		if err != nil {
+			err = rpcStorageReadError(err, blockhistory.ErrSlotSkipped, blockhistory.ErrNotAvailable,
+				transactionhistory.ErrUnavailable, transactionhistory.ErrLimit, transactionhistory.ErrClosed)
 			return GetBlockResp{}, blockHistoryRPCError(*slot, err)
 		}
 		response := blockHistoryResponse(record, config.rewards)

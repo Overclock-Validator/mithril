@@ -222,7 +222,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	if conf.accounts != nil {
 		responseAddresses = conf.accounts.addresses
 	}
-	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseAddresses, true)
+	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseAddresses, true, conf.sigVerify)
 	if err != nil {
 		return SimulateTransactionResp{}, err
 	}
@@ -276,14 +276,8 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		}
 	}
 
-	// Verify signatures if requested. Runs AFTER ALT resolve (matches
-	// Agave's order: sanitize → verify) so the failure response reports
-	// the fully-resolved loadedAddresses, not empty arrays.
-	if conf.sigVerify {
-		err = txverify.VerifyTransaction(tx)
-		if err != nil {
-			return earlyFailResponse("SignatureFailure", replacementBlockhash, conf, tx, slotCtx.Slot), nil
-		}
+	if view.signatureFailed {
+		return earlyFailResponse("SignatureFailure", replacementBlockhash, conf, tx, slotCtx.Slot), nil
 	}
 
 	output := replay.LoadAndExecuteTransaction(replay.LoadAndExecuteTransactionInput{

@@ -117,7 +117,7 @@ func TestPrepareSimulationWaitsForProcessedHandoff(t *testing.T) {
 		publish: sync.OnceFunc(func() { server.SetSlotCtx(completed) }),
 	}
 	tx, _ := testLegacyTransaction(t)
-	slot, _, _, _, lookupErr, err := server.prepareSimulation(ctx, tx, "processed", nil, nil, false)
+	slot, _, _, _, lookupErr, err := server.prepareSimulation(ctx, tx, "processed", nil, nil, false, false)
 	require.NoError(t, err)
 	require.Nil(t, lookupErr)
 	require.Equal(t, bank.Slot, slot.Slot)

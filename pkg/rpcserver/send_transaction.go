@@ -124,7 +124,7 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 	rpcServer.slotCtxMu.RLock()
 	generation := rpcServer.recoveryGeneration
 	rpcServer.slotCtxMu.RUnlock()
-	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, commitment, conf.minContextSlot, nil, !conf.skipPreflight)
+	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, commitment, conf.minContextSlot, nil, !conf.skipPreflight, !conf.skipPreflight)
 	if err != nil {
 		return "", err
 	}
@@ -137,7 +137,7 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 	}
 
 	if !conf.skipPreflight {
-		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx); err != nil {
+		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx, view); err != nil {
 			if view.err != nil {
 				return "", view.err
 			}
@@ -308,7 +308,7 @@ func firstSignature(tx *solana.Transaction) (solana.Signature, error) {
 	return tx.Signatures[0], nil
 }
 
-func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *solana.Transaction, slotCtx *sealevel.SlotCtx) error {
+func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *solana.Transaction, slotCtx *sealevel.SlotCtx, view *simulationAccounts) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -316,8 +316,7 @@ func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *so
 	if err := validateSendTransactionSanitize(tx, slotCtx.Features); err != nil {
 		return err
 	}
-
-	if err := txverify.VerifyTransaction(tx); err != nil {
+	if view.signatureFailed {
 		return signaturePreflightFailure()
 	}
 
