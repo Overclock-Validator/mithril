@@ -123,6 +123,26 @@ func TestSimulationToken2022MintDoesNotReadBogusMint(t *testing.T) {
 	require.NoError(t, view.err, "mint authority bytes must not be interpreted as another mint address")
 }
 
+func TestSignatureFailurePrecedesExecutionAccountReads(t *testing.T) {
+	server := transactionBankServer(t)
+	reader := &simulationTestReader{err: errors.New("fixture account read failed")}
+	publishSimulationTestTip(t, server, reader)
+	_, wire := testLegacyTransaction(t)
+	encoded := base64.StdEncoding.EncodeToString(wire)
+	response, err := server.SimulateTransaction(t.Context(), mustRawParams(t, []any{encoded, map[string]any{
+		"encoding": "base64", "commitment": "processed", "sigVerify": true,
+	}}))
+	require.NoError(t, err)
+	require.Equal(t, "SignatureFailure", response.Value.Err)
+	_, err = server.SendTransaction(t.Context(), mustRawParams(t, []any{encoded, map[string]any{
+		"encoding": "base64", "preflightCommitment": "processed",
+	}}))
+	var preflight *SendTransactionPreflightFailureError
+	require.ErrorAs(t, err, &preflight)
+	require.Equal(t, "SignatureFailure", preflight.Result.Err)
+	require.Zero(t, reader.reads)
+}
+
 func TestSimulationRejectsExcessOutputAddressesBeforeAccountReads(t *testing.T) {
 	server := transactionBankServer(t)
 	reader := &simulationTestReader{}
