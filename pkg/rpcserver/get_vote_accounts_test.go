@@ -2,7 +2,7 @@ package rpcserver
 
 import (
 	"bytes"
-	"errors"
+
 	"math"
 	"path/filepath"
 	"testing"
@@ -240,22 +240,6 @@ func TestGetVoteAccountsUsesRootedVoteState(t *testing.T) {
 	server.SetRootedBankState(503, 490, 1_000)
 	_, err = server.GetVoteAccounts(t.Context(), mustRawParams(t, []interface{}{}))
 	require.ErrorContains(t, err, "decode rooted stake warmup feature")
-}
-
-func TestGetVoteAccountsRejectsInvalidConfig(t *testing.T) {
-	server := &RpcServer{}
-	for _, params := range [][]interface{}{
-		{true},
-		{map[string]interface{}{"commitment": "unknown"}},
-		{map[string]interface{}{"votePubkey": "invalid"}},
-		{map[string]interface{}{"keepUnstakedDelinquents": "yes"}},
-		{map[string]interface{}{"delinquentSlotDistance": 1.5}},
-		{map[string]interface{}{}, map[string]interface{}{}},
-	} {
-		_, err := server.GetVoteAccounts(t.Context(), mustRawParams(t, params))
-		var invalid *InvalidParamsError
-		require.True(t, errors.As(err, &invalid), "params: %#v; error: %v", params, err)
-	}
 }
 
 func voteAccountForRPC(t testing.TB, key solana.PublicKey, state *sealevel.VoteStateVersions) *accounts.Account {

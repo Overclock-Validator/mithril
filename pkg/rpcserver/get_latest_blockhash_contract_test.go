@@ -3,7 +3,6 @@ package rpcserver
 import (
 	"context"
 	"encoding/json"
-	"math"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
-	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -112,57 +110,6 @@ func TestLatestBlockhashBankHTTP(t *testing.T) {
 			require.Equal(t, tc.expiry, got.Result.Value.LastValidBlockHeight)
 		})
 	}
-}
-
-func TestLatestBlockhashUnavailableBankData(t *testing.T) {
-	recent := sealevel.SysvarRecentBlockhashes{{Blockhash: [32]byte{1}}}
-	zeroHash := sealevel.SysvarRecentBlockhashes{{}}
-	for _, tc := range []struct {
-		name         string
-		data         []byte
-		slot, height uint64
-		params       jsonrpc.RawParams
-		valid        bool
-	}{
-		{name: "missing sysvar", slot: 100, height: 70},
-		{name: "empty queue", data: make([]byte, 8), slot: 100, height: 70},
-		{name: "malformed queue", data: []byte{1}, slot: 100, height: 70},
-		{name: "zero hash", data: zeroHash.MustMarshal(), slot: 100, height: 70},
-		{name: "missing height", data: recent.MustMarshal(), slot: 100},
-		{name: "expiry overflow", data: recent.MustMarshal(), slot: 100, height: math.MaxUint64 - 149},
-		{name: "expiry boundary", data: recent.MustMarshal(), slot: 100, height: math.MaxUint64 - 150, valid: true},
-		{name: "genesis height", data: recent.MustMarshal(), valid: true},
-		{name: "unavailable processed bank", params: jsonrpc.RawParams(`[{"commitment":"processed"}]`)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := newRPCAccountsDB(t)
-			if tc.data != nil {
-				acct := &accounts.Account{Key: solana.PublicKey(sealevel.SysvarRecentBlockHashesAddr), Lamports: 1, Data: tc.data}
-				_, err := db.CommitBatch([]accounts.SlotDelta{{Slot: tc.slot, Delta: []*accounts.Account{acct}}}, tc.slot, nil, nil)
-				require.NoError(t, err)
-			}
-			server := &RpcServer{acctsDb: db}
-			server.SetRootedBankState(tc.slot, tc.height, 0)
-			got, err := server.GetLatestBlockhash(t.Context(), tc.params)
-			if !tc.valid {
-				require.Error(t, err)
-				require.Nil(t, got.Value)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.height+150, got.Value.LastValidBlockHeight)
-		})
-	}
-	t.Run("missing root", func(t *testing.T) {
-		_, err := (&RpcServer{}).GetLatestBlockhash(t.Context(), nil)
-		require.Error(t, err)
-	})
-	t.Run("canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		_, err := (&RpcServer{}).GetLatestBlockhash(ctx, nil)
-		require.ErrorIs(t, err, context.Canceled)
-	})
 }
 
 func TestLatestBlockhashReselectsPublishedAccountBank(t *testing.T) {

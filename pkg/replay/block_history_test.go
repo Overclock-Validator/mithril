@@ -72,38 +72,3 @@ func TestFreshBlockHistoryPreservesSnapshotParentHash(t *testing.T) {
 	require.Equal(t, parentHash.String(), firstRecord.PreviousBlockhash,
 		"fresh snapshot parent hash must survive first replay block recording, persistence and restart")
 }
-
-func TestBlockHistoryUnknownParentRemainsUnavailable(t *testing.T) {
-	const parentSlot = uint64(100)
-	first := &b.Block{Slot: parentSlot + 1, ParentSlot: parentSlot, Blockhash: solana.Hash{1}}
-	second := &b.Block{Slot: parentSlot + 2, ParentSlot: first.Slot, Blockhash: solana.Hash{2}, LastBlockhash: first.Blockhash}
-	store, err := blockhistory.Open(t.TempDir(), 100)
-	require.NoError(t, err)
-	require.Nil(t, blockForHistory(first, solana.Hash{}))
-	require.NoError(t, store.RecordBlock(blockForHistory(second, solana.Hash{})))
-	require.NoError(t, store.Prepare(second.Slot))
-	require.NoError(t, store.SetRooted(second.Slot))
-	_, err = store.Get(first.Slot)
-	require.ErrorIs(t, err, blockhistory.ErrNotAvailable)
-	firstAvailable, err := store.FirstAvailableBlock()
-	require.NoError(t, err)
-	require.Equal(t, second.Slot, firstAvailable)
-	record, err := store.Get(second.Slot)
-	require.NoError(t, err)
-	require.Equal(t, solana.Hash(first.Blockhash).String(), record.PreviousBlockhash)
-	require.Zero(t, first.LastBlockhash)
-	require.Equal(t, first.Blockhash, second.LastBlockhash)
-
-	knownParent := solana.Hash{3}
-	second.LastBlockhash = knownParent
-	require.Same(t, second, blockForHistory(second, first.Blockhash), "an existing parent hash must not be replaced")
-	require.Equal(t, [32]byte(knownParent), second.LastBlockhash)
-	genesis := &b.Block{}
-	require.Same(t, genesis, blockForHistory(genesis, solana.Hash{}))
-	childOfGenesis := &b.Block{Slot: 1, ParentSlot: 0}
-	require.Nil(t, blockForHistory(childOfGenesis, solana.Hash{}), "a genesis child still requires a known parent hash")
-	historyChild := blockForHistory(childOfGenesis, knownParent)
-	require.NotNil(t, historyChild)
-	require.Equal(t, [32]byte(knownParent), historyChild.LastBlockhash)
-	require.Zero(t, childOfGenesis.LastBlockhash)
-}

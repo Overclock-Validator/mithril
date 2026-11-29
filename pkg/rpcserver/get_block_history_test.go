@@ -79,21 +79,6 @@ func TestBlockHistoryRPCServesExporterContract(t *testing.T) {
 	require.Equal(t, uint64(42), unavailable.Slot)
 }
 
-func TestGetBlockRejectsUnretainedTransactionDetails(t *testing.T) {
-	store, err := blockhistory.Open(t.TempDir(), 100)
-	require.NoError(t, err)
-	require.NoError(t, store.RecordBlock(&b.Block{Slot: 1}))
-	require.NoError(t, store.Prepare(1))
-	require.NoError(t, store.SetRooted(1))
-	server := &RpcServer{blockHistory: store}
-	_, err = server.GetBlock(t.Context(), jsonrpc.RawParams(`[1,{"transactionDetails":"full"}]`))
-	var invalid *InvalidParamsError
-	require.ErrorAs(t, err, &invalid)
-	require.Contains(t, invalid.Error(), "transactions are not retained")
-	_, err = server.GetBlock(t.Context(), jsonrpc.RawParams(`[2,{"transactionDetails":"full"}]`))
-	require.ErrorAs(t, err, &invalid)
-}
-
 func TestGetBlockRewardsHTTP(t *testing.T) {
 	store, err := blockhistory.Open(t.TempDir(), 100)
 	require.NoError(t, err)

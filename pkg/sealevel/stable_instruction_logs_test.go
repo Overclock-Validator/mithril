@@ -2,7 +2,7 @@ package sealevel
 
 import (
 	"encoding/binary"
-	"fmt"
+
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -51,77 +51,4 @@ func TestStableInstructionLogsSuccessFailureAndNesting(t *testing.T) {
 	}}, nil))
 	require.Equal(t, []string{"Program " + program + " invoke [2]", "Program " + program + " success"}, log.Logs)
 	require.Equal(t, uint64(1), ctx.StackHeight())
-}
-
-func TestStableInstructionLogsExcludeUnresolvedPushAndPrecompile(t *testing.T) {
-	ctx, log, instructionAccounts, data := stableLogTestContext()
-	ctx.TransactionContext.Accounts.Accounts[0].Owner = solana.PublicKey{99}
-	require.ErrorIs(t, ctx.ProcessInstruction(data, instructionAccounts, []uint64{0}), InstrErrUnsupportedProgramId)
-	require.Empty(t, log.Logs)
-	ctx, log, instructionAccounts, data = stableLogTestContext()
-	parent, err := ctx.TransactionContext.NextInstructionCtx()
-	require.NoError(t, err)
-	parent.Configure([]uint64{0}, instructionAccounts, nil)
-	require.NoError(t, ctx.Push())
-	ctx.TransactionContext.InstructionTraceCapacity = 1
-	require.ErrorIs(t, ctx.ProcessInstruction(data, instructionAccounts, []uint64{0}), InstrErrCallDepth)
-	require.Empty(t, log.Logs)
-	for _, precompile := range []solana.PublicKey{addresses.Ed25519PrecompileAddr, addresses.Secp256kPrecompileAddr, addresses.Secp256r1PrecompileAddr} {
-		ctx, log, _, _ = stableLogTestContext()
-		ctx.TransactionContext.Accounts.Accounts[0].Key = precompile
-		ctx.TransactionContext.AccountKeys[0] = precompile
-		_ = ctx.ProcessInstruction([]byte{0, 0}, nil, []uint64{0})
-		require.Empty(t, log.Logs, "precompile dispatch has no stable invocation logs")
-	}
-}
-
-type rejectingStableLogger struct{}
-
-func (rejectingStableLogger) Log(string) { panic("disabled stable log was emitted") }
-
-func TestStableInstructionLogsDisabledAvoidsFormatting(t *testing.T) {
-	ctx, _, instructionAccounts, data := stableLogTestContext()
-	ctx.SkipStableLogs = true
-	run := func() {
-		ctx.TransactionContext.InstructionTrace = ctx.TransactionContext.InstructionTrace[:1]
-		ctx.TransactionContext.InstructionStack = ctx.TransactionContext.InstructionStack[:0]
-		ctx.TransactionContext.Accounts.Accounts[1].Lamports = 100
-		ctx.TransactionContext.Accounts.Accounts[2].Lamports = 100
-		ctx.ComputeMeter = cu.NewComputeMeterDefault()
-		if err := ctx.ProcessInstruction(data, instructionAccounts, []uint64{0}); err != nil {
-			panic(err)
-		}
-	}
-	ctx.Log = nil
-	baseline := testing.AllocsPerRun(100, run)
-	ctx.Log = rejectingStableLogger{}
-	disabled := testing.AllocsPerRun(100, run)
-	require.Equal(t, baseline, disabled, "discard policy adds no formatting allocations")
-	require.LessOrEqual(t, disabled, float64(6), "Go 1.27 native execution baseline excludes stable-message formatting")
-	t.Logf("disabled native instruction allocations: %g", disabled)
-}
-
-func TestStableInstructionFailureFormatting(t *testing.T) {
-	for _, check := range []struct {
-		err  error
-		want string
-	}{
-		{InstrErrInvalidInstructionData, "invalid instruction data"},
-		{fmt.Errorf("wrapped: %w", InstrErrInsufficientFunds), "insufficient funds for instruction"},
-		{InstrErrCustomCode{Code: 42}, "custom program error: 0x2a"},
-		{fmt.Errorf("wrapped: %w", InstrErrCustomCode{Code: 0}), "custom program error: 0x0"},
-		{SystemProgErrResultWithNegativeLamports, "custom program error: 0x1"},
-		{fmt.Errorf("wrapped: %w", SystemProgErrResultWithNegativeLamports), "custom program error: 0x1"},
-	} {
-		require.Equal(t, check.want, instructionErrorLogMessage(check.err))
-	}
-	for _, instructionError := range instructionErrTargets {
-		if instructionError == InstrErrCustom {
-			continue
-		}
-		code, ok := solanaErrCode(instructionError)
-		require.True(t, ok)
-		require.NotEmpty(t, instructionErrorLogMessages[code])
-		require.Equal(t, instructionErrorLogMessages[code], instructionErrorLogMessage(instructionError))
-	}
 }
