@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/features"
-	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -17,17 +16,16 @@ func TestSimulateTransactionRejectsSanitizeFailureWithoutSigVerify(t *testing.T)
 	wire, err := tx.MarshalBinary()
 	require.NoError(t, err)
 
-	rpcServer := &RpcServer{}
-	rpcServer.SetSlotCtx(&sealevel.SlotCtx{
-		Slot:     123,
-		Features: features.NewFeaturesDefault(),
-	})
+	rpcServer := transactionOptionsServer(t)
 
 	_, err = rpcServer.SimulateTransaction(
 		context.Background(),
 		mustRawParams(t, []interface{}{
 			base64.StdEncoding.EncodeToString(wire),
-			map[string]interface{}{"encoding": "base64"},
+			map[string]interface{}{
+				"encoding": "base64",
+				"accounts": map[string]interface{}{"addresses": []string{"first", "second"}},
+			},
 		}),
 	)
 	require.Error(t, err)
@@ -43,13 +41,8 @@ func TestSimulateTransactionSanitizesBeforeV1FeatureGate(t *testing.T) {
 	wire, err := tx.MarshalBinary()
 	require.NoError(t, err)
 
-	featureSet := features.NewFeaturesDefault()
-	require.False(t, featureSet.IsActive(features.EnableTxV1))
-	rpcServer := &RpcServer{}
-	rpcServer.SetSlotCtx(&sealevel.SlotCtx{
-		Slot:     123,
-		Features: featureSet,
-	})
+	rpcServer := transactionOptionsServer(t)
+	require.False(t, rpcServer.rootedBank.Load().executionBank.Features.IsActive(features.EnableTxV1))
 
 	_, err = rpcServer.SimulateTransaction(
 		context.Background(),

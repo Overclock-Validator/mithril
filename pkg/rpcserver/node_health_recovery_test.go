@@ -49,7 +49,7 @@ func TestGetHealthHTTPRecoveryPublication(t *testing.T) {
 
 	check(true, nil)
 	server.InvalidateHealth()
-	require.Same(t, bank, server.slotCtx, "health invalidation must not clear bank RPC state")
+	require.Same(t, bank, server.getSlotCtx(), "health invalidation must not clear bank RPC state")
 	check(false, nil)
 	// A replacement block source in the checkpoint-recovery loop can observe
 	// the network before replay publishes any replacement bank.

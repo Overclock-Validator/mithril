@@ -117,6 +117,9 @@ func TestRPCOptionalConfigAndDecoderContract(t *testing.T) {
 		_, err := decodeOptionalParams(jsonrpc.RawParams(raw))
 		require.Error(t, err, raw)
 	}
-	_, err = decodeOptionalParams(jsonrpc.RawParams("[] \n\t"))
-	require.NoError(t, err)
+	for _, raw := range []string{"", "null", "[] \n\t"} {
+		args, err := decodeOptionalParams(jsonrpc.RawParams(raw))
+		require.NoError(t, err)
+		require.Empty(t, args)
+	}
 }

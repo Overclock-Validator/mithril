@@ -52,6 +52,7 @@ func TestRootedAccountRPCsDuringRecovery(t *testing.T) {
 			{"getBalance", fmt.Sprintf("%q,", key.String())},
 			{"getAccountInfo", fmt.Sprintf("%q,", key.String())},
 			{"getLatestBlockhash", ""},
+			{"getMultipleAccounts", fmt.Sprintf("[%q],", key.String())},
 		} {
 			t.Run(test.method, func(t *testing.T) {
 				for _, floor := range []uint64{0, 21} {
@@ -89,6 +90,17 @@ func TestRootedAccountRPCsDuringRecovery(t *testing.T) {
 		_, account, err := server.readRootedAccount(ctx, key, nil)
 		require.ErrorIs(t, err, errRootedAccountsRecovering)
 		require.Nil(t, account)
+	})
+	t.Run("batch limit overlaps recovery", func(t *testing.T) {
+		ctx := accountRecoveryContext{
+			Context: t.Context(),
+			begin:   sync.OnceFunc(func() { server.SetHistoryRecoveryPending(true) }),
+		}
+		defer server.SetHistoryRecoveryPending(false)
+		var remaining uint64
+		_, accountSet, err := server.readRootedAccountsWithBudget(ctx, []solana.PublicKey{sealevel.SysvarRecentBlockHashesAddr}, 0, &remaining)
+		require.ErrorIs(t, err, errRootedAccountsRecovering)
+		require.Nil(t, accountSet)
 	})
 	server.SetHistoryRecoveryPending(true)
 	version, stable := db.CommittedAccountVersion()

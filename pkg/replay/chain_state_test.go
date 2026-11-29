@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -44,6 +46,7 @@ func TestChainTipTracksReplayedSlot(t *testing.T) {
 		LatestEvictedBlockhash: [32]byte{6},
 		VoteAccts:              map[solana.PublicKey]uint64{epochStakeKey: 55},
 		TotalEpochStake:        99,
+		FeeRateGovernor:        &sealevel.FeeRateGovernor{LamportsPerSignature: 6000, PrevLamportsPerSignature: 5000},
 	}
 	require.NoError(t, slotCtx.PublishBankSysvars(bankSysvars))
 	require.NoError(t, slotCtx.SetAccount(nanoClock.Key, nanoClock))
@@ -83,6 +86,30 @@ func TestChainTipTracksReplayedSlot(t *testing.T) {
 	require.True(t, tip.AcctsLtHash.Equals(updated))
 	require.True(t, tip.Features.IsActive(features.AccountsLtHash))
 	require.Same(t, statuses, tip.TransactionStatuses)
+
+	rpcBank := rpcExecutionBankContext(slotCtx)
+	require.NotNil(t, rpcBank)
+	require.Equal(t, tip.Slot, rpcBank.Slot)
+	require.Equal(t, tip.LastBlockhash, rpcBank.LastBlockhash)
+	require.Equal(t, tip.LatestEvictedBlockhash, rpcBank.LatestEvictedBlockhash)
+	require.Equal(t, tip.BlockHeight, rpcBank.BlockHeight)
+	require.Equal(t, tip.TotalEpochStake, rpcBank.TotalEpochStake)
+	require.Same(t, bankSysvars, rpcBank.BankSysvars)
+	require.Nil(t, rpcBank.UnrootedRead)
+	require.Nil(t, rpcBank.AcctsLtHash)
+	require.Nil(t, rpcBank.TransactionStatuses)
+	require.Nil(t, rpcBank.NanosecondClockAccount)
+	slotCtx.Features.DisableFeature(features.AccountsLtHash)
+	slotCtx.FeeRateGovernor.PrevLamportsPerSignature = 9999
+	require.True(t, rpcBank.Features.IsActive(features.AccountsLtHash))
+	require.Equal(t, uint64(5000), rpcBank.PrevFeeGovernor.PrevLamportsPerSignature)
+	require.Equal(t, uint64(6000), rpcBank.PrevFeeGovernor.LamportsPerSignature)
+
+	otherBank, err := sealevel.NewBankSysvars(slotCtx.Slot)
+	require.NoError(t, err)
+	require.NoError(t, slotCtx.PublishBankSysvars(otherBank))
+	require.Nil(t, rpcExecutionBankContext(slotCtx), "same-slot snapshots from different banks cannot be paired")
+	require.Nil(t, rpcExecutionBankContext(nil))
 }
 
 func TestResetChainTipClearsTransactionStatuses(t *testing.T) {
@@ -110,6 +137,76 @@ func TestResetChainTipClearsTransactionStatuses(t *testing.T) {
 	require.Zero(t, after.LatestEvictedBlockhash)
 	require.False(t, after.HasNanosecondClockAccount)
 	require.Nil(t, after.NanosecondClockAccount)
+}
+
+func TestChainTipBindsAccountVersionsBeforeSameSlotReplacement(t *testing.T) {
+	t.Cleanup(ResetChainTip)
+	fc := &fakeCommitter{durable: accounts.NewMemAccounts()}
+	tail := asyncTestTail(fc, 5)
+	db := &accountsdb.AccountsDb{}
+	ctx := &sealevel.SlotCtx{Slot: 5, AccountsDb: db, UnrootedRead: tail}
+	UpdateChainTipFromSlotCtx(ctx, nil, nil, ChainTipIdentity{})
+	published := ChainTipParentContext()
+	require.True(t, published.AccountVersionsReady)
+	require.Equal(t, tail.AccountReadVersion(), published.UnrootedVersion)
+	version, stable := db.CommittedAccountVersion()
+	require.True(t, stable)
+	require.Equal(t, version, published.AccountVersion)
+	tail.Add(5, []*accounts.Account{{Key: solana.PublicKey{1}, Lamports: 77}}, nil)
+	require.Greater(t, tail.AccountReadVersion(), published.UnrootedVersion)
+	require.Equal(t, published.UnrootedVersion, ChainTipParentContext().UnrootedVersion,
+		"reading the publication must not substitute the new fork's current revision")
+	ResetChainTip()
+	require.False(t, ChainTipParentContext().AccountVersionsReady)
+}
+
+func TestChainTipRefreshesOnlyAppliedForwardFold(t *testing.T) {
+	t.Cleanup(ResetChainTip)
+	db, _ := rpcRootedBankFixture(t)
+	tail := newUnrootedTail(db, db, 4, 1, "")
+	prefix := &accounts.Account{Key: solana.PublicKey{1}, Lamports: 20}
+	tip := &accounts.Account{Key: solana.PublicKey{2}, Lamports: 21}
+	tail.Add(200, []*accounts.Account{prefix}, nil)
+	tail.Add(201, []*accounts.Account{tip}, nil)
+	root := &state.ResumeContext{Slot: 200}
+	tail.SetContext(200, root)
+	ctx := &sealevel.SlotCtx{Slot: 201, Blockhash: solana.Hash{9}, AccountsDb: db}
+	sysvars := testUnwindBankSysvars(t, ctx.Slot, 0)
+	require.NoError(t, ctx.PublishBankSysvars(sysvars))
+	tail.SetContext(ctx.Slot, &state.ResumeContext{Slot: ctx.Slot}, sysvars)
+	UpdateChainTipFromSlotCtx(ctx, nil, nil, ChainTipIdentity{}, tail)
+	published := ChainTipParentContext()
+	require.True(t, published.AccountVersionsReady)
+
+	storeRPCRootedAccounts(t, db, 200, []*accounts.Account{prefix})
+	refreshChainTipAccountVersionsAfterFold(ctx, tail, 200)
+	require.Equal(t, published.AccountVersion, ChainTipParentContext().AccountVersion, "commit without prefix application must not refresh")
+	tail.applyFoldJob(&foldJob{through: 200, ctx: root})
+	other := &sealevel.SlotCtx{Slot: ctx.Slot, Blockhash: solana.Hash{8}, AccountsDb: db}
+	require.NoError(t, other.PublishBankSysvars(sysvars))
+	refreshChainTipAccountVersionsAfterFold(other, tail, 200)
+	require.Equal(t, published.AccountVersion, ChainTipParentContext().AccountVersion, "a different bank at the same slot must not refresh")
+
+	refreshChainTipAccountVersionsAfterFold(ctx, tail, 200)
+	refreshed := ChainTipParentContext()
+	version, stable := db.CommittedAccountVersion()
+	require.True(t, stable)
+	require.Greater(t, version, published.AccountVersion)
+	require.True(t, refreshed.AccountVersionsReady)
+	require.Equal(t, version, refreshed.AccountVersion)
+	require.Equal(t, tail.AccountReadVersion(), refreshed.UnrootedVersion)
+	require.Greater(t, refreshed.UnrootedVersion, published.UnrootedVersion)
+	require.Equal(t, published.Generation, refreshed.Generation, "unchanged processed bank must keep its producer generation")
+	require.Same(t, published.BankSysvars, refreshed.BankSysvars)
+	for _, want := range []*accounts.Account{prefix, tip} {
+		got, err := refreshed.UnrootedRead.GetAccount(ctx.Slot, want.Key)
+		require.NoError(t, err)
+		require.Equal(t, want.Lamports, got.Lamports)
+	}
+
+	ResetChainTip()
+	refreshChainTipAccountVersionsAfterFold(ctx, tail, 200)
+	require.False(t, ChainTipParentContext().AccountVersionsReady, "an invalidated bank must not be resurrected by a fold")
 }
 
 func TestChainTipPreservesPrefundedNanosecondClockAccount(t *testing.T) {

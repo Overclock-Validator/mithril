@@ -229,7 +229,8 @@ curl http://YOUR_MITHRIL_IP:8899 -X POST -H "Content-Type: application/json" -d 
 - `getBankHash` - Get bankhash for a slot (Mithril extension, not standard Solana RPC)
 - `getBlockHeight` - Get current block height
 - `getBlockProduction` - Get produced and assigned block counts by validator
-- `getBlock` - Get retained block summaries
+- `getBlock` - Get retained block summaries or recorded transactions
+- `getBlocks` - List produced slots across a retained rooted range
 - `getEpochInfo` - Get current epoch info
 - `getFirstAvailableBlock` - Get the oldest retained block
 - `getInflationReward` - Get retained inflation rewards for an epoch
@@ -237,8 +238,11 @@ curl http://YOUR_MITHRIL_IP:8899 -X POST -H "Content-Type: application/json" -d 
 - `getHealth` - Check whether the node is keeping up with the cluster
 - `getLatestBlockhash` - Get recent blockhash
 - `getLeaderSchedule` - Get the leader schedule for an epoch
+- `getMultipleAccounts` - Read up to 100 accounts from one rooted view
+- `getSignatureStatuses` - Look up recent signature outcomes or retained receipts
 - `getSlot` - Get the slot at the requested commitment (defaults to finalized)
 - `getVoteAccounts` - Get current and delinquent vote accounts
+- `getTransaction` - Get a recorded transaction by its first signature
 - `minimumLedgerSlot` - Get the oldest slot covered by retained block history
 - `sendTransaction` - Forward a signed transaction to upcoming leaders. The node sends one round, even when `maxRetries` is set. A returned signature does not confirm the transaction.
 - `simulateTransaction` - Simulate a transaction
@@ -261,6 +265,32 @@ returns error `-32016` with the available slot in `data.contextSlot`.
 
 `getAccountInfo`, `getBalance`, `getVoteAccounts`, `getLeaderSchedule`, and
 `getBlockProduction` use the rooted view and do not support `processed`.
+
+On an Alpenglow verifying node, set `[rpc].transaction_history = true` to
+record transactions for `getTransaction` and full `getBlock` responses. Set
+`[rpc].signature_statuses = true` to serve recent signature statuses. Both are
+off by default and require a nonzero RPC port. Enabling either option makes the
+RPC listener HTTP-only.
+After starting from a fresh snapshot, recent signature statuses are unavailable
+until the first durable checkpoint.
+
+History does not backfill and may miss blocks even while enabled. Historical
+lookups require both a retained receipt and its matching block summary.
+Block summaries use a separate rolling window of two epochs' worth of slots,
+pruned at batch boundaries. A `null` lookup means no verified result was found
+locally, not that the transaction never landed.
+
+Historical `getSignatureStatuses` searches require both options. Retained
+transactions support `json` and `base64` encoding. `getBlock` supports
+`transactionDetails: "none"` for summaries and `"full"` when history is enabled;
+`"accounts"` and `"signatures"` are not supported. History responses omit
+`transactionIndex` and `costUnits`.
+
+`getBlocks` and `getMultipleAccounts` are HTTP methods. Block ranges are limited
+to retained rooted summaries. Account batches accept up to 100 addresses and
+use the rooted view for `confirmed` and `finalized`; `processed` is not supported.
+Account batches have a 16 MiB raw account-data limit before `dataSlice` is
+applied and a 32 MiB limit on the JSON-encoded values for `jsonParsed` requests.
 
 ### Current Limitations
 
