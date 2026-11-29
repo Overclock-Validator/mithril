@@ -477,6 +477,22 @@ func (r *UDPReceiver) SetHydrationWindow(lo, hi uint64) {
 	}
 }
 
+// SpoolTipKeepSlots is how many slots behind replay the spool holds at tip.
+// It covers the unrooted slots replay may return to, with room to spare.
+const SpoolTipKeepSlots = 512
+
+// AdvanceSpoolBehindReplay drops (or, with an archive, moves out) the spooled
+// slots more than SpoolTipKeepSlots behind executed, the newest slot replay
+// has consumed. Catch-up moves the spool's floor with its hydration window;
+// at tip nothing else does, and a spool left to fill stops accepting new
+// slots, so neither a restart nor an archive would see them.
+func (r *UDPReceiver) AdvanceSpoolBehindReplay(executed uint64) {
+	if r == nil || r.spool == nil || executed <= SpoolTipKeepSlots {
+		return
+	}
+	r.spool.SetFloor(executed - SpoolTipKeepSlots)
+}
+
 // SetRetentionFloor pins the assembler's age cutoff for repair catchup: slots
 // >= floor stay accepted however far they trail the live edge. 0 restores the
 // normal lag-based retention.
