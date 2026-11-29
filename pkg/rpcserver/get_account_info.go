@@ -209,59 +209,32 @@ func encodeAcctDataWithConfig(data []byte, config *GetAccountInfoConfig) (interf
 		return nil, &accountEncodingError{}
 	}
 
-	var encodingTypeStr string
-	var dataStr string
-	var dataObj interface{}
-
-	if config.EncodingType != nil {
-		switch *config.EncodingType {
-		case GetAccountEncodingBinary:
-			return base58.Encode(selected), nil
-		case GetAccountEncodingBase58:
-			{
-				encodingTypeStr = "base58"
-				acctData := extractRequestedAcctData(data, length, offset)
-				if len(acctData) != 0 {
-					dataStr = base58.Encode(acctData)
-				}
-			}
-
-		case GetAccountEncodingJson:
-			{
-				if config.DataSlice != nil {
-					return nil, fmt.Errorf("cannot use jsonParsed with dataSlice")
-				}
-			}
-
-			fallthrough
-		case GetAccountEncodingBase64:
-			{
-				encodingTypeStr = "base64"
-				acctData := extractRequestedAcctData(data, length, offset)
-				if len(acctData) != 0 {
-					dataStr = base64.StdEncoding.EncodeToString(acctData)
-				}
-			}
-
-		case GetAccountEncodingBase64Zstd:
-			{
-				encodingTypeStr = "base64+zstd"
-				acctData := extractRequestedAcctData(data, length, offset)
-				compressedBytes, err := zstd.Compress(nil, acctData)
-				if err != nil {
-					encodingTypeStr = "base64"
-					compressedBytes = acctData
-				}
-				dataStr = base64.StdEncoding.EncodeToString(compressedBytes)
-			}
-		}
-
-		dataObj = []string{dataStr, encodingTypeStr}
-	} else {
-		dataObj = base58.Encode(selected)
+	if config.EncodingType == nil {
+		return base58.Encode(selected), nil
 	}
-
-	return dataObj, nil
+	switch *config.EncodingType {
+	case GetAccountEncodingBinary:
+		return base58.Encode(selected), nil
+	case GetAccountEncodingBase58:
+		if len(selected) == 0 {
+			return []string{"", "base58"}, nil
+		}
+		return []string{base58.Encode(selected), "base58"}, nil
+	case GetAccountEncodingJson:
+		if config.DataSlice != nil {
+			return nil, fmt.Errorf("cannot use jsonParsed with dataSlice")
+		}
+		fallthrough
+	case GetAccountEncodingBase64:
+		return []string{base64.StdEncoding.EncodeToString(selected), "base64"}, nil
+	case GetAccountEncodingBase64Zstd:
+		if compressed, err := zstd.Compress(nil, selected); err == nil {
+			return []string{base64.StdEncoding.EncodeToString(compressed), "base64+zstd"}, nil
+		}
+		return []string{base64.StdEncoding.EncodeToString(selected), "base64"}, nil
+	default:
+		return []string{"", ""}, nil
+	}
 }
 
 type accountEncodingError struct{}
