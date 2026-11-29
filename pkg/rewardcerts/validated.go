@@ -2,6 +2,7 @@ package rewardcerts
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	bls12381 "github.com/Overclock-Validator/gnark-crypto/ecc/bls12-381"
@@ -112,30 +113,71 @@ func validateRewardCertificates(
 	}
 	validators := make(map[solana.PublicKey]struct{})
 
-	if skipCert != nil {
-		var start time.Time
+	if skipCert != nil && notarCert != nil {
+		notarValidators := make(map[solana.PublicKey]struct{})
+		var skipErr, notarErr error
+		var skipDur, notarDur time.Duration
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var start time.Time
+			if measureTimings {
+				start = time.Now()
+			}
+			notarErr = verifyAndCollectRewardCert(verifier, validatorSet, notarCertToCertificate(*notarCert), notarValidators)
+			if measureTimings {
+				notarDur = time.Since(start)
+			}
+		}()
+		var skipStart time.Time
 		if measureTimings {
-			start = time.Now()
+			skipStart = time.Now()
 		}
-		err := verifyAndCollectRewardCert(verifier, validatorSet, skipCertToCertificate(*skipCert), validators)
+		skipErr = verifyAndCollectRewardCert(verifier, validatorSet, skipCertToCertificate(*skipCert), validators)
 		if measureTimings {
-			timings.Skip += time.Since(start)
+			skipDur = time.Since(skipStart)
 		}
-		if err != nil {
-			return nil, timings, fmt.Errorf("verify skip reward cert: %w", err)
-		}
-	}
-	if notarCert != nil {
-		var start time.Time
+		wg.Wait()
 		if measureTimings {
-			start = time.Now()
+			timings.Skip += skipDur
+			timings.Notar += notarDur
 		}
-		err := verifyAndCollectRewardCert(verifier, validatorSet, notarCertToCertificate(*notarCert), validators)
-		if measureTimings {
-			timings.Notar += time.Since(start)
+		if skipErr != nil {
+			return nil, timings, fmt.Errorf("verify skip reward cert: %w", skipErr)
 		}
-		if err != nil {
-			return nil, timings, fmt.Errorf("verify notar reward cert: %w", err)
+		if notarErr != nil {
+			return nil, timings, fmt.Errorf("verify notar reward cert: %w", notarErr)
+		}
+		for v := range notarValidators {
+			validators[v] = struct{}{}
+		}
+	} else {
+		if skipCert != nil {
+			var start time.Time
+			if measureTimings {
+				start = time.Now()
+			}
+			err := verifyAndCollectRewardCert(verifier, validatorSet, skipCertToCertificate(*skipCert), validators)
+			if measureTimings {
+				timings.Skip += time.Since(start)
+			}
+			if err != nil {
+				return nil, timings, fmt.Errorf("verify skip reward cert: %w", err)
+			}
+		}
+		if notarCert != nil {
+			var start time.Time
+			if measureTimings {
+				start = time.Now()
+			}
+			err := verifyAndCollectRewardCert(verifier, validatorSet, notarCertToCertificate(*notarCert), validators)
+			if measureTimings {
+				timings.Notar += time.Since(start)
+			}
+			if err != nil {
+				return nil, timings, fmt.Errorf("verify notar reward cert: %w", err)
+			}
 		}
 	}
 	if len(validators) == 0 {
