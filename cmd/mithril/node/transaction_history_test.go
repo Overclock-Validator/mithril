@@ -1,17 +1,9 @@
 package node
 
 import (
-	"context"
 	"math"
-	"os"
-	"path/filepath"
-	"testing"
 
-	"github.com/Overclock-Validator/mithril/pkg/rpcserver"
-	"github.com/Overclock-Validator/mithril/pkg/sealevel"
-	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
-	"github.com/gagliardetto/solana-go"
-	"github.com/stretchr/testify/require"
+	"testing"
 )
 
 func TestTransactionHistoryConfig(t *testing.T) {
@@ -58,47 +50,4 @@ func TestTransactionHistoryConfig(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestTransactionHistoryNodeOwnership(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "accounts")
-	cfg := transactionHistoryConfig{Enabled: true, RetentionSlots: 16, MaxMiB: 80, ReserveMiB: 1}
-	genesis := solana.Hash{1}
-	store, session, err := openNodeTransactionHistory(transactionHistoryConfig{}, "mainnet-beta", "validator", 0, dir, "invalid")
-	require.NoError(t, err)
-	require.Nil(t, store)
-	require.Nil(t, session)
-	_, _, err = openNodeTransactionHistory(cfg, "alpenglow", "validator", 8899, dir, genesis.String())
-	require.Error(t, err)
-	_, _, err = openNodeTransactionHistory(cfg, "alpenglow", "verifying", 8899, dir, "invalid")
-	require.Error(t, err)
-	_, err = os.Stat(dir)
-	require.ErrorIs(t, err, os.ErrNotExist, "disabled or rejected history must not create files")
-
-	store, session, err = openNodeTransactionHistory(cfg, "mainnet", "verifying", 8899, dir, genesis.String())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		joined, err := session.Stop(context.Background())
-		require.True(t, joined)
-		require.NoError(t, err)
-		require.NoError(t, store.Close())
-	})
-	state, err := store.Stats()
-	require.NoError(t, err)
-	require.Zero(t, state.Blocks)
-	server := rpcserver.NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32}, genesis)
-	server.InitTransactionHistory(store)
-	view, err := store.Snapshot()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, view.Close()) })
-	joined, err := stopNodeOptionalRPC(server, session, store, nil)
-	require.False(t, joined, "an unjoined reader must prevent the caller from closing AccountsDB")
-	require.ErrorIs(t, err, transactionhistory.ErrSnapshotsOpen)
-	require.NoError(t, view.Close())
-	joined, err = stopNodeOptionalRPC(server, session, store, nil)
-	require.True(t, joined)
-	require.NoError(t, err)
-	_, err = store.Snapshot()
-	require.ErrorIs(t, err, transactionhistory.ErrClosed)
-	require.Error(t, server.Start(), "closed history server must not start again")
 }

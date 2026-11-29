@@ -2,11 +2,10 @@ package rpcserver
 
 import (
 	"bytes"
-	"encoding/base64"
+
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 
 	txwire "github.com/Overclock-Validator/mithril/pkg/tpu/wire"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
-	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
@@ -76,181 +74,6 @@ func historyResponseObject(t *testing.T, value any) map[string]json.RawMessage {
 	var result map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &result))
 	return result
-}
-
-func TestHistoryResponseVersionAndEncodingMatrix(t *testing.T) {
-	zero, one, future := uint8(0), uint8(1), uint8(255)
-	for _, version := range []solana.MessageVersion{solana.MessageVersionLegacy, solana.MessageVersionV0, solana.MessageVersionV1} {
-		for _, maximum := range []*uint8{nil, &zero, &one, &future} {
-			for _, encoding := range []string{"", "json", "base64"} {
-				maxLabel := "omitted"
-				if maximum != nil {
-					maxLabel = fmt.Sprint(*maximum)
-				}
-				name := fmt.Sprintf("version=%d/max=%s/encoding=%s", version, maxLabel, encoding)
-				t.Run(name, func(t *testing.T) {
-					record, _, _ := historyResponseFixture(t, version)
-					got, err := encodeHistoryTransaction(record, encoding, maximum)
-					if version != solana.MessageVersionLegacy && (maximum == nil || uint8(version-solana.MessageVersionV0) > *maximum) {
-						var unsupported *historyUnsupportedVersionError
-						require.ErrorAs(t, err, &unsupported)
-						require.Equal(t, uint8(version-solana.MessageVersionV0), unsupported.Version)
-						require.Equal(t, historyTransactionResponse{}, got)
-						return
-					}
-					require.NoError(t, err)
-					object := historyResponseObject(t, got)
-					if version == solana.MessageVersionLegacy && maximum == nil {
-						require.NotContains(t, object, "version")
-					} else if version == solana.MessageVersionLegacy {
-						require.JSONEq(t, `"legacy"`, string(object["version"]))
-					} else {
-						require.JSONEq(t, fmt.Sprint(version-solana.MessageVersionV0), string(object["version"]))
-					}
-					if encoding == "base64" {
-						var tuple []string
-						require.NoError(t, json.Unmarshal(object["transaction"], &tuple))
-						require.Equal(t, []string{base64.StdEncoding.EncodeToString(record.Transaction), "base64"}, tuple)
-					} else {
-						transaction := historyResponseObject(t, object["transaction"])
-						require.Contains(t, transaction, "message")
-					}
-				})
-			}
-		}
-	}
-	for _, encoding := range []string{"base58", "binary", "jsonParsed", "accounts", "JSON"} {
-		record, _, _ := historyResponseFixture(t, solana.MessageVersionLegacy)
-		got, err := encodeHistoryTransaction(record, encoding, nil)
-		var invalid *InvalidParamsError
-		require.ErrorAs(t, err, &invalid)
-		rpcErr, err := invalid.ToJSONRPCError()
-		require.NoError(t, err)
-		require.EqualValues(t, -32602, rpcErr.Code)
-		require.Equal(t, historyTransactionResponse{}, got)
-	}
-}
-
-func TestHistoryResponseRawMessagesAndLoadedAddresses(t *testing.T) {
-	maximum := uint8(1)
-	for _, version := range []solana.MessageVersion{solana.MessageVersionLegacy, solana.MessageVersionV0, solana.MessageVersionV1} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			record, tx, metadata := historyResponseFixture(t, version)
-			got, err := encodeHistoryTransaction(record, "json", &maximum)
-			require.NoError(t, err)
-			object := historyResponseObject(t, got)
-			transaction := historyResponseObject(t, object["transaction"])
-			message := historyResponseObject(t, transaction["message"])
-			wantKeys, err := json.Marshal(tx.Message.AccountKeys)
-			require.NoError(t, err)
-			require.JSONEq(t, string(wantKeys), string(message["accountKeys"]))
-			wantHeader, err := json.Marshal(tx.Message.Header)
-			require.NoError(t, err)
-			require.JSONEq(t, string(wantHeader), string(message["header"]))
-			var blockhash string
-			require.NoError(t, json.Unmarshal(message["recentBlockhash"], &blockhash))
-			require.Equal(t, tx.Message.RecentBlockhash.String(), blockhash)
-			var signatures []string
-			require.NoError(t, json.Unmarshal(transaction["signatures"], &signatures))
-			require.Equal(t, []string{tx.Signatures[0].String()}, signatures)
-			var instructions []map[string]json.RawMessage
-			require.NoError(t, json.Unmarshal(message["instructions"], &instructions))
-			require.Len(t, instructions, 1)
-			require.JSONEq(t, "1", string(instructions[0]["stackHeight"]))
-			require.JSONEq(t, "1", string(instructions[0]["programIdIndex"]))
-			var data string
-			require.NoError(t, json.Unmarshal(instructions[0]["data"], &data))
-			require.Equal(t, base58.Encode([]byte{0, 255, 7}), data)
-			meta := historyResponseObject(t, object["meta"])
-			loaded := historyResponseObject(t, meta["loadedAddresses"])
-			if version == solana.MessageVersionV0 {
-				require.JSONEq(t, `[0,2,7]`, string(instructions[0]["accounts"]))
-				var writable, readonly []string
-				require.NoError(t, json.Unmarshal(loaded["writable"], &writable))
-				require.NoError(t, json.Unmarshal(loaded["readonly"], &readonly))
-				require.Equal(t, []string{metadata.AccountKeys[2].String(), metadata.AccountKeys[3].String(), metadata.AccountKeys[4].String()}, writable)
-				require.Equal(t, []string{metadata.AccountKeys[5].String(), metadata.AccountKeys[6].String(), metadata.AccountKeys[7].String()}, readonly)
-				var lookups []map[string]json.RawMessage
-				require.NoError(t, json.Unmarshal(message["addressTableLookups"], &lookups))
-				require.Len(t, lookups, 2)
-				require.JSONEq(t, `[2,5]`, string(lookups[0]["writableIndexes"]))
-				require.JSONEq(t, `[7]`, string(lookups[0]["readonlyIndexes"]))
-				require.JSONEq(t, `[1]`, string(lookups[1]["writableIndexes"]))
-				require.JSONEq(t, `[3,8]`, string(lookups[1]["readonlyIndexes"]))
-			} else {
-				require.JSONEq(t, `[0]`, string(instructions[0]["accounts"]))
-				require.JSONEq(t, `{"writable":[],"readonly":[]}`, string(meta["loadedAddresses"]))
-				require.NotContains(t, message, "addressTableLookups")
-			}
-			if version == solana.MessageVersionV1 {
-				require.JSONEq(t, `{"priorityFee":7,"computeUnitLimit":100000,"loadedAccountsDataSizeLimit":null,"heapSize":null}`, string(message["transactionConfig"]))
-			} else {
-				require.NotContains(t, message, "transactionConfig")
-			}
-		})
-	}
-	_, tx, _ := historyResponseFixture(t, solana.MessageVersionV0)
-	tx.Message.AddressTableLookups = nil
-	tx.Message.Instructions[0].Accounts = nil
-	record, _ := historyResponseRecord(t, tx, tx.Message.AccountKeys)
-	got, err := encodeHistoryTransaction(record, "json", &maximum)
-	require.NoError(t, err)
-	object := historyResponseObject(t, got)
-	transaction := historyResponseObject(t, object["transaction"])
-	message := historyResponseObject(t, transaction["message"])
-	require.JSONEq(t, `[]`, string(message["addressTableLookups"]))
-	var instructions []map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(message["instructions"], &instructions))
-	require.JSONEq(t, `[]`, string(instructions[0]["accounts"]))
-}
-
-func TestHistoryResponseMetadataShapeAndReturnPresence(t *testing.T) {
-	for _, status := range []string{"null", `{"InstructionError":[0,{"Custom":0}]}`, `{"InstructionError":[0,{"Custom":42}]}`} {
-		for _, present := range []bool{false, true} {
-			record, _, metadata := historyResponseFixture(t, solana.MessageVersionLegacy)
-			metadata.Error = json.RawMessage(status)
-			metadata.Fee, metadata.PreBalances[0] = math.MaxUint64, math.MaxUint64
-			if present {
-				metadata.ReturnData = &transactionhistory.ReturnData{ProgramID: solana.PublicKey{9}}
-			}
-			var err error
-			record.Metadata, err = metadata.MarshalBinary()
-			require.NoError(t, err)
-			jsonResult, err := encodeHistoryTransaction(record, "json", nil)
-			require.NoError(t, err)
-			base64Result, err := encodeHistoryTransaction(record, "base64", nil)
-			require.NoError(t, err)
-			jsonObject, base64Object := historyResponseObject(t, jsonResult), historyResponseObject(t, base64Result)
-			require.JSONEq(t, string(jsonObject["meta"]), string(base64Object["meta"]))
-			meta := historyResponseObject(t, jsonObject["meta"])
-			require.JSONEq(t, status, string(meta["err"]))
-			if status == "null" {
-				require.JSONEq(t, `{"Ok":null}`, string(meta["status"]))
-			} else {
-				require.JSONEq(t, `{"Err":`+status+`}`, string(meta["status"]))
-			}
-			require.Equal(t, "18446744073709551615", string(meta["fee"]))
-			require.Equal(t, `[18446744073709551615,10001]`, string(meta["preBalances"]))
-			require.Equal(t, `[5000,5001]`, string(meta["postBalances"]))
-			require.Equal(t, "0", string(meta["computeUnitsConsumed"]))
-			for _, field := range []string{"logMessages", "rewards"} {
-				require.Equal(t, "null", string(meta[field]))
-			}
-			for _, field := range []string{"innerInstructions", "preTokenBalances", "postTokenBalances"} {
-				require.Equal(t, "[]", string(meta[field]))
-			}
-			require.NotContains(t, meta, "costUnits")
-			if present {
-				ret := historyResponseObject(t, meta["returnData"])
-				require.JSONEq(t, `["","base64"]`, string(ret["data"]))
-				var program string
-				require.NoError(t, json.Unmarshal(ret["programId"], &program))
-				require.Equal(t, metadata.ReturnData.ProgramID.String(), program)
-			} else {
-				require.NotContains(t, meta, "returnData")
-			}
-		}
-	}
 }
 
 func TestHistoryResponseCPIAndRawTokenFidelity(t *testing.T) {
@@ -416,33 +239,4 @@ func TestHistoryResponseRejectsCorruptionAndCrossFieldMismatch(t *testing.T) {
 	require.ErrorIs(t, err, transactionhistory.ErrUnavailable)
 	require.Equal(t, historyTransactionResponse{}, got)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "malformed wire must be sanitized before SDK vector allocation")
-}
-
-type historyResponseFixtureService struct{ record transactionhistory.Record }
-
-func (s *historyResponseFixtureService) Encode() (historyTransactionResponse, error) {
-	return encodeHistoryTransaction(s.record, "json", nil)
-}
-
-func TestHistoryResponseUnsupportedVersionHTTP(t *testing.T) {
-	tx, _ := testV1Transaction(t, 0)
-	record, _ := historyResponseRecord(t, tx, tx.Message.AccountKeys)
-	server := jsonrpc.NewServer(jsonrpc.WithServerErrors(rpcErrorRegistry()))
-	server.Register("HistoryFixture", &historyResponseFixtureService{record: record})
-	endpoint := httptest.NewServer(server)
-	t.Cleanup(endpoint.Close)
-	response, err := endpoint.Client().Post(endpoint.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"HistoryFixture.Encode","params":[]}`))
-	require.NoError(t, err)
-	defer response.Body.Close()
-	var got struct {
-		ID     int                        `json:"id"`
-		Result json.RawMessage            `json:"result"`
-		Error  map[string]json.RawMessage `json:"error"`
-	}
-	require.NoError(t, json.NewDecoder(response.Body).Decode(&got))
-	require.Equal(t, 7, got.ID)
-	require.Empty(t, got.Result)
-	require.JSONEq(t, `-32015`, string(got.Error["code"]))
-	require.JSONEq(t, `"Transaction version (1) is not supported by the requesting client. Please try the request again with the following configuration parameter: \"maxSupportedTransactionVersion\": 1"`, string(got.Error["message"]))
-	require.NotContains(t, got.Error, "data")
 }

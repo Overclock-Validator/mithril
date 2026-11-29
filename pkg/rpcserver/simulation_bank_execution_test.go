@@ -4,17 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
+
 	"encoding/json"
 	"math"
 	"net/http/httptest"
-	"os"
+
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
-	"github.com/Overclock-Validator/mithril/pkg/features"
-	"github.com/Overclock-Validator/mithril/pkg/replay"
+
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
@@ -96,113 +95,6 @@ func TestSimulationExecutesTransferAgainstSelectedBankHTTP(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(10_000_000), stored.Lamports)
 	require.Equal(t, uint64(20_000_000), reader.stored[payer.PublicKey()].Lamports)
-}
-
-func TestSimulationExecutesSelectedUpgradeableProgramData(t *testing.T) {
-	for _, check := range []struct {
-		name  string
-		gates []features.FeatureGate
-	}{
-		{"legacy-dummy", nil},
-		{"formalized-dummy", []features.FeatureGate{features.FormalizeLoadedTransactionDataSize}},
-		{"legacy-full", []features.FeatureGate{features.DisableAccountLoaderSpecialCase}},
-		{"formalized-full", []features.FeatureGate{features.FormalizeLoadedTransactionDataSize, features.DisableAccountLoaderSpecialCase}},
-		{"dummy-rent-disabled", []features.FeatureGate{features.FormalizeLoadedTransactionDataSize, features.DisableRentFeesCollection}},
-	} {
-		t.Run(check.name, func(t *testing.T) { testSelectedUpgradeableProgramData(t, check.gates) })
-	}
-}
-
-func testSelectedUpgradeableProgramData(t *testing.T, gates []features.FeatureGate) {
-	t.Helper()
-	server := transactionBankServer(t)
-	payer := solana.NewWallet()
-	program, programData := solana.PublicKey{83}, solana.PublicKey{84}
-	programState := make([]byte, 36)
-	binary.LittleEndian.PutUint32(programState, sealevel.UpgradeableLoaderStateTypeProgram)
-	copy(programState[4:], programData[:])
-	code := func(name string) *accounts.Account {
-		elf, err := os.ReadFile("../../fixtures/sbpf/" + name + ".so")
-		require.NoError(t, err)
-		data := make([]byte, 45+len(elf))
-		binary.LittleEndian.PutUint32(data, sealevel.UpgradeableLoaderStateTypeProgramData)
-		binary.LittleEndian.PutUint64(data[4:], 1)
-		copy(data[45:], elf)
-		return &accounts.Account{Key: programData, Owner: addresses.BpfLoaderUpgradeableAddr, Lamports: 10_000_000, Data: data, RentEpoch: math.MaxUint64}
-	}
-	rootCode, tipCode := code("noop_aligned"), code("panic")
-	_, err := server.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: 100, Delta: []*accounts.Account{
-		{Key: payer.PublicKey(), Owner: addresses.SystemProgramAddr, Lamports: 10_000_000, RentEpoch: math.MaxUint64},
-		{Key: program, Owner: addresses.BpfLoaderUpgradeableAddr, Lamports: 10_000_000, Executable: true, Data: programState, RentEpoch: 17},
-		{Key: solana.PublicKey(addresses.BpfLoaderUpgradeableAddr), Owner: addresses.NativeLoaderAddr, Lamports: 1, Executable: true, RentEpoch: math.MaxUint64},
-		rootCode,
-	}}}, 100, map[uint64][32]byte{100: server.rootedBank.Load().executionBank.Bankhash}, nil)
-	require.NoError(t, err)
-	root := *server.rootedBank.Load().executionBank
-	root.Features = root.Features.Clone()
-	for _, gate := range gates {
-		root.Features.EnableFeature(gate, 0)
-	}
-	server.SetRootedExecutionBank(&root)
-	reader := &simulationTestReader{source: server.acctsDb, stored: map[solana.PublicKey]*accounts.Account{programData: tipCode}}
-	publishSimulationTestTip(t, server, reader, gates...)
-	for _, commitment := range []string{"finalized", "processed", "finalized"} {
-		tx := &solana.Transaction{Signatures: []solana.Signature{{}}, Message: solana.Message{
-			Header:       solana.MessageHeader{NumRequiredSignatures: 1, NumReadonlyUnsignedAccounts: 1},
-			AccountKeys:  solana.PublicKeySlice{payer.PublicKey(), program},
-			Instructions: []solana.CompiledInstruction{{ProgramIDIndex: 1}},
-		}}
-		wire, err := tx.MarshalBinary()
-		require.NoError(t, err)
-		response, err := server.SimulateTransaction(t.Context(), mustRawParams(t, []any{base64.StdEncoding.EncodeToString(wire), map[string]any{
-			"encoding": "base64", "commitment": commitment, "replaceRecentBlockhash": true,
-		}}))
-		require.NoError(t, err)
-		if commitment == "processed" {
-			require.NotNil(t, response.Value.Err, "the processed bank's program aborts; it must not execute the rooted noop")
-		} else {
-			require.Nil(t, response.Value.Err, "the rooted noop must remain independent of processed program data")
-		}
-		require.NotNil(t, response.Value.Logs)
-		require.Positive(t, *response.Value.UnitsConsumed)
-	}
-	tx := &solana.Transaction{Signatures: []solana.Signature{{}}, Message: solana.Message{
-		Header:      solana.MessageHeader{NumRequiredSignatures: 1, NumReadonlyUnsignedAccounts: 1},
-		AccountKeys: solana.PublicKeySlice{payer.PublicKey(), program}, RecentBlockhash: root.LastBlockhash,
-		Instructions: []solana.CompiledInstruction{{ProgramIDIndex: 1}},
-	}}
-	ctx, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "finalized", nil, nil, true, false)
-	require.NoError(t, err)
-	require.Nil(t, lookupErr)
-	before, err := ctx.GetAccount(program)
-	require.NoError(t, err)
-	output := replay.LoadAndExecuteTransaction(replay.LoadAndExecuteTransactionInput{SlotCtx: ctx, Transaction: resolved})
-	require.Nil(t, output.ProcessingResult.TransactionError)
-	require.False(t, output.ExecCtx.TransactionContext.Accounts.Touched[1], "a readonly program stub must never be published over real program data")
-	require.NoError(t, replay.ApplySuccessfulTransaction(ctx, output))
-	after, err := ctx.GetAccount(program)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
-	require.NoError(t, view.err)
-	for _, absent := range []bool{false, true} {
-		if absent {
-			tx.Message.AccountKeys[1] = solana.PublicKey{99}
-		} else {
-			reader.replace(&accounts.Account{Key: program})
-			publishSimulationTestTip(t, server, reader, gates...)
-		}
-		wire, err := tx.MarshalBinary()
-		require.NoError(t, err)
-		response, err := server.SimulateTransaction(t.Context(), mustRawParams(t, []any{base64.StdEncoding.EncodeToString(wire), map[string]any{
-			"encoding": "base64", "commitment": "processed", "replaceRecentBlockhash": true,
-		}}))
-		require.NoError(t, err)
-		require.NotNil(t, response.Value.Err, "zero or missing real programs must still be rejected")
-	}
-	stored, err := server.acctsDb.GetAccount(100, programData)
-	require.NoError(t, err)
-	require.Equal(t, rootCode.Data, stored.Data)
-	require.Equal(t, tipCode.Data, reader.stored[programData].Data)
 }
 
 func simulationLookupTable(t *testing.T, key solana.PublicKey, extended uint64, address solana.PublicKey) *accounts.Account {

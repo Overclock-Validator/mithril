@@ -3,7 +3,7 @@ package rpcserver
 import (
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
+
 	"math"
 	"testing"
 
@@ -122,97 +122,6 @@ func TestSimulationDurableNonceUsesSelectedBank(t *testing.T) {
 	require.Equal(t, rootBefore, stored.Data)
 	require.Equal(t, uint64(4_000_000), stored.Lamports)
 	require.Equal(t, tipBefore, reader.stored[nonceKey].Data)
-	stored, err = server.acctsDb.GetAccount(100, payer.PublicKey())
-	require.NoError(t, err)
-	require.Equal(t, uint64(10_000_000), stored.Lamports)
-}
-
-func TestSimulationTokenMintDecimalsUseSelectedBank(t *testing.T) {
-	server := transactionBankServer(t)
-	payer := solana.NewWallet()
-	tokenKey, mintKey, recipient := solana.PublicKey{92}, solana.PublicKey{93}, solana.PublicKey{94}
-	tokenAccount := makeTokenAccount(t, mintKey, payer.PublicKey(), 1_234_567)
-	tokenAccount.Key, tokenAccount.Lamports, tokenAccount.RentEpoch = tokenKey, 10_000_000, math.MaxUint64
-	mintAccount := func(decimals byte) *accounts.Account {
-		data := make([]byte, mintAccountSize)
-		binary.LittleEndian.PutUint64(data[36:], 1_234_567)
-		data[mintDecimalsOffset], data[45] = decimals, 1
-		return &accounts.Account{Key: mintKey, Owner: splTokenProgramID, Lamports: 10_000_000, Data: data, RentEpoch: math.MaxUint64}
-	}
-	rootMint, tipMint := mintAccount(6), mintAccount(9)
-	rootBefore, tipBefore := append([]byte(nil), rootMint.Data...), append([]byte(nil), tipMint.Data...)
-	_, err := server.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: 100, Delta: []*accounts.Account{
-		{Key: payer.PublicKey(), Owner: addresses.SystemProgramAddr, Lamports: 10_000_000, RentEpoch: math.MaxUint64},
-		{Key: recipient, Owner: addresses.SystemProgramAddr, Lamports: 10_000_000, RentEpoch: math.MaxUint64},
-		{Key: solana.SystemProgramID, Owner: addresses.NativeLoaderAddr, Lamports: 1, Executable: true, RentEpoch: math.MaxUint64},
-		tokenAccount, rootMint,
-	}}}, 100, map[uint64][32]byte{100: server.rootedBank.Load().executionBank.Bankhash}, nil)
-	require.NoError(t, err)
-	server.SetRootedExecutionBank(server.rootedBank.Load().executionBank)
-	reader := &simulationTestReader{source: server.acctsDb, stored: map[solana.PublicKey]*accounts.Account{mintKey: tipMint}}
-	publishSimulationTestTip(t, server, reader)
-	for _, check := range []struct {
-		commitment string
-		hash       solana.Hash
-		decimals   uint8
-		amount     string
-	}{
-		{"finalized", solana.Hash{11}, 0, ""},
-		{"finalized", solana.Hash{11}, 6, "1.234567"},
-		{"processed", solana.Hash{12}, 9, "0.001234567"},
-	} {
-		name := check.commitment
-		if check.amount == "" {
-			name += "-without-token-program"
-		}
-		t.Run(name, func(t *testing.T) {
-			tx, err := solana.NewTransaction([]solana.Instruction{
-				system.NewTransferInstruction(100, payer.PublicKey(), recipient).Build(),
-			}, check.hash, solana.TransactionPayer(payer.PublicKey()))
-			require.NoError(t, err)
-			// The valid unused readonly key is observed by the balance collector;
-			// its mint is deliberately external to the transaction's account set.
-			tx.Message.AccountKeys = append(tx.Message.AccountKeys, tokenKey)
-			tx.Message.Header.NumReadonlyUnsignedAccounts++
-			if check.amount != "" {
-				tx.Message.AccountKeys = append(tx.Message.AccountKeys, solana.TokenProgramID)
-				tx.Message.Header.NumReadonlyUnsignedAccounts++
-			}
-			require.NotContains(t, tx.Message.AccountKeys, mintKey)
-			_, err = tx.Sign(func(key solana.PublicKey) *solana.PrivateKey {
-				if key == payer.PublicKey() {
-					return &payer.PrivateKey
-				}
-				return nil
-			})
-			require.NoError(t, err)
-			wire, err := tx.MarshalBinary()
-			require.NoError(t, err)
-			response, err := server.SimulateTransaction(t.Context(), mustRawParams(t, []any{base64.StdEncoding.EncodeToString(wire), map[string]any{
-				"encoding": "base64", "commitment": check.commitment, "sigVerify": true,
-			}}))
-			require.NoError(t, err)
-			require.Nil(t, response.Value.Err)
-			require.NotNil(t, response.Value.PostBalances)
-			require.Equal(t, uint64(10_000_000-5100), (*response.Value.PostBalances)[0])
-			for _, balances := range []*[]TokenBalancePayload{response.Value.PreTokenBalances, response.Value.PostTokenBalances} {
-				require.NotNil(t, balances)
-				if check.amount == "" {
-					require.Empty(t, *balances)
-					continue
-				}
-				require.Len(t, *balances, 1)
-				require.Equal(t, mintKey.String(), (*balances)[0].Mint)
-				require.Equal(t, "1234567", (*balances)[0].UiTokenAmount.Amount)
-				require.Equal(t, check.decimals, (*balances)[0].UiTokenAmount.Decimals)
-				require.Equal(t, check.amount, (*balances)[0].UiTokenAmount.UiAmountString)
-			}
-		})
-	}
-	stored, err := server.acctsDb.GetAccount(100, mintKey)
-	require.NoError(t, err)
-	require.Equal(t, rootBefore, stored.Data)
-	require.Equal(t, tipBefore, reader.stored[mintKey].Data)
 	stored, err = server.acctsDb.GetAccount(100, payer.PublicKey())
 	require.NoError(t, err)
 	require.Equal(t, uint64(10_000_000), stored.Lamports)

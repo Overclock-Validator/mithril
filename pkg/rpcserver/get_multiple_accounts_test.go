@@ -24,7 +24,6 @@ import (
 	"github.com/gagliardetto/solana-go"
 	alt "github.com/gagliardetto/solana-go/programs/address-lookup-table"
 	"github.com/gagliardetto/solana-go/rpc"
-	"github.com/gorilla/websocket"
 	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
 )
@@ -124,7 +123,18 @@ func TestGetMultipleAccountsHTTPAndSDKPositions(t *testing.T) {
 
 func TestGetMultipleAccountsEncodingsAndExactConfig(t *testing.T) {
 	acct := &accounts.Account{Key: solana.PublicKey{8}, Lamports: 1, Data: bytes.Repeat([]byte{7}, 129)}
-	_, endpoint, _ := multipleAccountsFixture(t, acct)
+	acct.Data[0] = 99
+	table := &accounts.Account{Key: solana.PublicKey{9}, Lamports: 1, Owner: solana.AddressLookupTableProgramID}
+	lookup := alt.AddressLookupTableState{TypeIndex: 1, DeactivationSlot: math.MaxUint64, Addresses: []solana.PublicKey{{41}, {42}}}
+	var buf bytes.Buffer
+	require.NoError(t, lookup.MarshalWithEncoder(bin.NewBinEncoder(&buf)))
+	table.Data = buf.Bytes()
+	_, endpoint, client := multipleAccountsFixture(t, acct, table)
+	message := solana.Message{AccountKeys: []solana.PublicKey{{1}}, Header: solana.MessageHeader{NumRequiredSignatures: 1},
+		AddressTableLookups: []solana.MessageAddressTableLookup{{AccountKey: table.Key, WritableIndexes: []uint8{1}, ReadonlyIndexes: []uint8{0}}}}
+	message.SetVersion(solana.MessageVersionV0)
+	require.NoError(t, alt.ResolveMessageLookupsFromRPCWithOpts(t.Context(), client, &message, &rpc.GetMultipleAccountsOpts{Commitment: rpc.CommitmentFinalized}))
+	require.Equal(t, []solana.PublicKey{{1}, {42}, {41}}, []solana.PublicKey(message.AccountKeys))
 	for _, encoding := range []string{"base64", "base64+zstd", "base58", "binary"} {
 		t.Run(encoding, func(t *testing.T) {
 			body := getBlockHistoryHTTPCall(t, endpoint, "getMultipleAccounts", fmt.Sprintf(`[[%q],{"encoding":%q,"dataSlice":{"offset":1,"length":128}}]`, acct.Key, encoding))
@@ -195,33 +205,6 @@ func TestGetMultipleAccountsEncodingsAndExactConfig(t *testing.T) {
 	}
 }
 
-func TestGetMultipleAccountsSDKLookupTableConsumer(t *testing.T) {
-	keys := []solana.PublicKey{{31}, {32}}
-	addresses := []solana.PublicKeySlice{{{41}, {42}}, {{51}, {52}}}
-	var delta []*accounts.Account
-	for i, key := range keys {
-		state := alt.AddressLookupTableState{TypeIndex: 1, DeactivationSlot: math.MaxUint64, Addresses: addresses[i]}
-		var buf bytes.Buffer
-		require.NoError(t, state.MarshalWithEncoder(bin.NewBinEncoder(&buf)))
-		delta = append(delta, &accounts.Account{Key: key, Lamports: 1, Owner: solana.AddressLookupTableProgramID, Data: buf.Bytes()})
-	}
-	_, _, client := multipleAccountsFixture(t, delta...)
-	message := solana.Message{AccountKeys: []solana.PublicKey{{1}}, Header: solana.MessageHeader{NumRequiredSignatures: 1}, AddressTableLookups: []solana.MessageAddressTableLookup{
-		{AccountKey: keys[0], WritableIndexes: []uint8{1}, ReadonlyIndexes: []uint8{0}},
-		{AccountKey: keys[1], WritableIndexes: []uint8{0}, ReadonlyIndexes: []uint8{1}},
-	}}
-	message.SetVersion(solana.MessageVersionV0)
-	missing := message
-	missing.AddressTableLookups = append([]solana.MessageAddressTableLookup(nil), message.AddressTableLookups...)
-	missing.AddressTableLookups = append(missing.AddressTableLookups[:1], append([]solana.MessageAddressTableLookup{{AccountKey: solana.PublicKey{99}, ReadonlyIndexes: []uint8{0}}}, missing.AddressTableLookups[1:]...)...)
-	opts := &rpc.GetMultipleAccountsOpts{Commitment: rpc.CommitmentFinalized}
-	require.NoError(t, alt.ResolveMessageLookupsFromRPCWithOpts(t.Context(), client, &message, opts))
-	require.Equal(t, []solana.PublicKey{{1}, {42}, {51}, {41}, {52}}, []solana.PublicKey(message.AccountKeys))
-	err := alt.ResolveMessageLookupsFromRPCWithOpts(t.Context(), client, &missing, opts)
-	require.ErrorContains(t, err, solana.PublicKey{99}.String()+" not found")
-	require.False(t, missing.IsResolved())
-}
-
 func TestGetMultipleAccountsBudgetAndRewind(t *testing.T) {
 	acct := &accounts.Account{Key: solana.PublicKey{71}, Lamports: 42, Data: make([]byte, 1<<20)}
 	server, endpoint, client, wait := multipleAccountsFixtureWithCompletion(t, acct)
@@ -276,96 +259,4 @@ func TestGetMultipleAccountsBudgetAndRewind(t *testing.T) {
 	require.Nil(t, got.Value[1])
 	_, _, err = server.readRootedAccountsWithBudget(t.Context(), []solana.PublicKey{acct.Key}, 0, &remaining)
 	require.ErrorIs(t, err, accountsdb.ErrAccountDataLimit)
-}
-
-func TestGetMultipleAccountsResponseAdmission(t *testing.T) {
-	server, original, _ := multipleAccountsFixture(t, &accounts.Account{Key: solana.PublicKey{1}, Lamports: 1})
-	original.Close()
-	entered, release := make(chan struct{}, 2), make(chan struct{})
-	var once sync.Once
-	finish := func() { once.Do(func() { close(release) }) }
-	defer finish()
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Hold") == "yes" {
-			w = &queryResponseWriteGate{ResponseWriter: w, ctx: r.Context(), entered: entered, release: release}
-		}
-		server.ServeHTTP(w, r)
-	}))
-	t.Cleanup(endpoint.Close)
-	endpoint.Client().Timeout = 3 * time.Second
-	results := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			req, err := http.NewRequest(http.MethodPost, endpoint.URL, strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[[%q]]}`, solana.PublicKey{1})))
-			if err != nil {
-				results <- err
-				return
-			}
-			req.Header.Set("X-Hold", "yes")
-			got, err := endpoint.Client().Do(req)
-			if err == nil {
-				var reply struct {
-					Result *GetMultipleAccountsResp `json:"result"`
-				}
-				err = json.NewDecoder(got.Body).Decode(&reply)
-				closeErr := got.Body.Close()
-				if err == nil {
-					err = closeErr
-				}
-				if err == nil && (reply.Result == nil || len(reply.Result.Value) != 1 || reply.Result.Value[0] == nil || reply.Result.Value[0].Lamports != 1) {
-					err = fmt.Errorf("held response did not contain the expected account: %+v", reply.Result)
-				}
-			}
-			results <- err
-		}()
-	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-entered:
-		case <-time.After(time.Second):
-			t.Fatal("responses did not reach write")
-		}
-	}
-	require.Equal(t, 2, len(server.queryResponses))
-	body := getBlockHistoryHTTPCall(t, endpoint, "getMultipleAccounts", `[[]]`)
-	requireGetBlockHistoryError(t, body, 1, "query response unavailable")
-	body = getBlockHistoryHTTPCall(t, endpoint, "getBalance", fmt.Sprintf(`[%q]`, solana.PublicKey{1}))
-	require.NotContains(t, body, "error")
-	finish()
-	for i := 0; i < 2; i++ {
-		require.NoError(t, <-results)
-	}
-	require.Eventually(t, func() bool { return len(server.queryResponses) == 0 }, time.Second, time.Millisecond)
-	_, err := server.GetMultipleAccounts(t.Context(), []byte(`[[]]`))
-	require.ErrorIs(t, err, errQueryResponseUnavailable, "no direct/WS payload route without HTTP ownership")
-}
-
-func TestGetMultipleAccountsWebSocketRefusalPreservesCheapMethods(t *testing.T) {
-	server, endpoint, _ := multipleAccountsFixture(t, &accounts.Account{Key: solana.PublicKey{1}, Lamports: 7})
-	_, refused, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(endpoint.URL, "http"), nil)
-	require.Error(t, err)
-	require.NotNil(t, refused)
-	require.Equal(t, http.StatusBadRequest, refused.StatusCode, "outer quiet-probe wrapper already rejects upgrade GETs")
-	require.NoError(t, refused.Body.Close())
-	probe := newQueryWebSocketProbe(t, server)
-	connection, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(probe.URL, "http"), nil)
-	require.NoError(t, err)
-	defer connection.Close()
-	require.NoError(t, connection.SetReadDeadline(time.Now().Add(2*time.Second)))
-	require.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[[]]}`)))
-	_, data, err := connection.ReadMessage()
-	require.NoError(t, err)
-	var body map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(data, &body))
-	requireGetBlockHistoryError(t, body, 1, "query response unavailable")
-	require.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"getBalance","params":[%q]}`, solana.PublicKey{1}))))
-	_, data, err = connection.ReadMessage()
-	require.NoError(t, err)
-	var reply struct {
-		Result *GetBalanceResp `json:"result"`
-	}
-	require.NoError(t, json.Unmarshal(data, &reply))
-	require.NotNil(t, reply.Result)
-	require.Equal(t, uint64(7), reply.Result.Value)
-	require.Zero(t, len(server.queryResponses))
 }

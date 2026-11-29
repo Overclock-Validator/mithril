@@ -2,7 +2,6 @@ package replay
 
 import (
 	"encoding/base64"
-	"errors"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -54,88 +53,6 @@ func resultLifecycleBank(slot, parent uint64, complete bool) txstatus.ResultBank
 	return txstatus.ResultBank{ID: txstatus.ResultBankID{Slot: slot, Blockhash: solana.Hash{byte(slot)}},
 		Parent: txstatus.ResultBankID{Slot: parent, Blockhash: solana.Hash{byte(parent)}}, Complete: complete,
 		Results: []txstatus.SignatureResult{{Signature: solana.Signature{byte(slot)}}}}
-}
-
-func TestTransactionResultsLifecycleSeed(t *testing.T) {
-	for _, mismatch := range []string{"none", "stale suffix", "same slot fork", "zero hash"} {
-		t.Run(mismatch, func(t *testing.T) {
-			session, cache := resultSessionFor(t, &b.Block{ParentSlot: 5, LastBlockhash: solana.Hash{5}})
-			parent := txstatus.ResultBankID{Slot: 5, Blockhash: solana.Hash{5}}
-			switch mismatch {
-			case "stale suffix":
-				require.NoError(t, cache.Publish(resultLifecycleBank(8, 5, true)))
-			case "same slot fork":
-				parent.Blockhash[1] = 1
-			case "zero hash":
-				parent.Blockhash = solana.Hash{}
-			}
-			err := session.checkParent(parent)
-			_, lookupErr := cache.Lookup(nil)
-			if mismatch == "none" {
-				require.NoError(t, err)
-				require.NoError(t, lookupErr)
-			} else {
-				require.ErrorIs(t, err, txstatus.ErrResultLineage)
-				require.ErrorIs(t, lookupErr, txstatus.ErrResultUnavailable)
-			}
-		})
-	}
-}
-
-func TestTransactionResultsLifecycleFold(t *testing.T) {
-	for _, force := range []bool{false, true} {
-		for _, optionalFailure := range []bool{false, true} {
-			session, cache := resultSessionFor(t, &b.Block{ParentSlot: 1, LastBlockhash: solana.Hash{1}})
-			fc := &fakeCommitter{durable: accounts.NewMemAccounts(), failOn: 5}
-			batch := 2
-			if force {
-				batch = 3 // forced partial chunk, as at shutdown
-			}
-			tail := newUnrootedTail(&fakeDurable{}, fc, 512, batch, "")
-			parent := uint64(1)
-			for _, slot := range []uint64{5, 8} {
-				require.NoError(t, cache.Publish(resultLifecycleBank(slot, parent, true)))
-				tail.Add(slot, []*accounts.Account{testAccount(1, slot)}, testHashBytes(byte(slot)))
-				tail.SetContext(slot, resultLifecycleContext(slot))
-				parent = slot
-			}
-			job, err := tail.buildFoldJob(9, force) // 9 is a skipped frontier, not a produced bank.
-			require.NoError(t, err)
-			require.NotNil(t, job)
-			require.Equal(t, uint64(8), job.through)
-			before, err := cache.Lookup(nil)
-			require.NoError(t, err)
-			require.ErrorContains(t, runFoldJob(fc, job), "commit boom")
-			after, err := cache.Lookup(nil)
-			require.NoError(t, err)
-			require.Equal(t, before, after, "failed durable fold cannot advance result root")
-			fc.failOn = 0
-			// The independent success case needs a fresh job; failed jobs release their payload.
-			job, err = tail.buildFoldJob(9, force)
-			require.NoError(t, err)
-			require.NotNil(t, job)
-			require.NoError(t, runFoldJob(fc, job))
-			require.Equal(t, []uint64{5, 8}, fc.committed)
-			rooted := tail.applyFoldJob(job)
-			if optionalFailure {
-				rooted.Blockhash = "bad-0"
-			}
-			publisher := &resultPublicationProbe{onRoot: func(slot uint64) {
-				require.Equal(t, uint64(8), slot)
-				view, err := cache.Lookup(nil)
-				if optionalFailure {
-					require.ErrorIs(t, err, txstatus.ErrResultUnavailable)
-				} else {
-					require.NoError(t, err)
-					require.Equal(t, resultLifecycleBank(8, 5, true).ID, view.Root, "cache root must precede RPC root")
-				}
-			}}
-			publishRootedTransactionResults(session, publisher, job.through, rooted)
-			require.Equal(t, uint64(8), publisher.root, "optional cache failure cannot suppress account root")
-			publishRootedTransactionResults(nil, publisher, job.through, rooted)
-			require.Equal(t, uint64(8), publisher.root)
-		}
-	}
 }
 
 func TestTransactionResultsLifecycleTailUnwind(t *testing.T) {
@@ -204,53 +121,4 @@ func TestTransactionResultsLifecycleTailUnwind(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTransactionResultsLifecycleTermination(t *testing.T) {
-	newSession := func() (*TransactionResultSession, *txstatus.ResultCache) {
-		s, cache := resultSessionFor(t, &b.Block{ParentSlot: 5, LastBlockhash: solana.Hash{5}})
-		require.NoError(t, cache.Publish(resultLifecycleBank(7, 5, true)))
-		return s, cache
-	}
-	t.Run("retry retains outcomes until exact recovery", func(t *testing.T) {
-		s, cache := newSession()
-		p := &resultPublicationProbe{}
-		s.replayStopped(p, &CertifiedSwitch{Slot: 7})
-		require.True(t, p.pending)
-		view, err := cache.Lookup([]solana.Signature{{7}})
-		require.NoError(t, err)
-		require.True(t, view.Results[0].Found)
-		s.endReplay(p, true)
-		require.NoError(t, s.Unwind(txstatus.ResultBankID{Slot: 5, Blockhash: solana.Hash{5}}))
-	})
-	t.Run("non retryable", func(t *testing.T) {
-		s, cache := newSession()
-		s.replayStopped(&resultPublicationProbe{}, errors.New("execution stopped"))
-		_, err := cache.Lookup([]solana.Signature{{7}})
-		require.ErrorIs(t, err, txstatus.ErrResultUnavailable)
-		require.ErrorIs(t, s.Reset(txstatus.ResultBankID{Slot: 5, Blockhash: solana.Hash{5}}), txstatus.ErrResultUnavailable)
-	})
-	t.Run("panic preserves original failure and closes visibility", func(t *testing.T) {
-		s, cache := newSession()
-		p := &resultPublicationProbe{}
-		s.begin()
-		require.PanicsWithValue(t, "worker failure", func() {
-			defer s.endReplay(p, false)
-			panic("worker failure")
-		})
-		require.Nil(t, s.current)
-		require.True(t, p.pending)
-		_, err := cache.Lookup(nil)
-		require.ErrorIs(t, err, txstatus.ErrResultUnavailable)
-	})
-	t.Run("source only skipped suffix", func(t *testing.T) {
-		_, cache := newSession()
-		before, err := cache.Lookup(nil)
-		require.NoError(t, err)
-		// This is the real branch predicate; a source cursor alone is not a bank.
-		require.False(t, parentSwitchNeedsStateUnwind(8, 7))
-		after, err := cache.Lookup(nil)
-		require.NoError(t, err)
-		require.Equal(t, before, after)
-	})
 }

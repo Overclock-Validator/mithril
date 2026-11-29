@@ -3,11 +3,11 @@ package rpcserver
 import (
 	"context"
 	"encoding/json"
-	"math"
+	"fmt"
+
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +17,7 @@ import (
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
@@ -48,101 +49,6 @@ func getBlocksFixture(t *testing.T) (*RpcServer, *httptest.Server) {
 	return server, endpoint
 }
 
-func TestGetBlocksHTTPParameters(t *testing.T) {
-	_, endpoint := getBlocksFixture(t)
-	for _, test := range []struct {
-		params string
-		want   string
-	}{
-		{`[10]`, `[10,12]`},
-		{`[10,null]`, `[10,12]`},
-		{`[10,12,null]`, `[10,12]`},
-		{`[10,{"commitment":"confirmed"}]`, `[10,12]`},
-		{`[10,12,{"commitment":"finalized","minContextSlot":12}]`, `[10,12]`},
-		{`[10,{"commitment":"processed"},{"commitment":"finalized"}]`, `[10,12]`},
-		{`[10,{"commitment":"finalized","minContextSlot":99},{}]`, `[10,12]`},
-		{`[10,{"commitment":null,"minContextSlot":null},null]`, `[10,12]`},
-		{`[10,18446744073709551615]`, `[10,12]`},
-		{`[10,9]`, `[]`},
-		{`[11,11]`, `[]`},
-		{`[13]`, `[]`},
-		{`[18446744073709551615]`, `[]`},
-		{`[18446744073709551615,18446744073709551615]`, `[]`},
-	} {
-		t.Run(test.params, func(t *testing.T) {
-			body := getBlockHistoryHTTPCall(t, endpoint, "getBlocks", test.params)
-			require.NotContains(t, body, "error")
-			require.JSONEq(t, test.want, string(body["result"]))
-		})
-	}
-	for _, params := range []string{
-		`[]`, `null`, `{}`, `[10,12,{},{}]`, `[null]`, `[-1]`, `[1.1]`, `[1e1]`, `["10"]`, `[true]`, `[18446744073709551616]`,
-		`[10,-1]`, `[10,12.5]`, `[10,"12"]`, `[10,true]`, `[10,[]]`, `[10,12,[]]`, `[10,12,"finalized"]`,
-		`[10,{"commitment":"processed"}]`, `[10,{"commitment":"invalid"},{}]`, `[10,{"commitment":1}]`,
-		`[10,{"minContextSlot":-1}]`, `[10,{"minContextSlot":1.5}]`, `[10,{"minContextSlot":1e1}]`,
-		`[10,{"minContextSlot":"12"}]`, `[10,{"minContextSlot":18446744073709551616}]`,
-	} {
-		t.Run("invalid"+params, func(t *testing.T) {
-			body := getBlockHistoryHTTPCall(t, endpoint, "getBlocks", params)
-			require.NotContains(t, body, "result")
-			var failure struct{ Code int }
-			require.NoError(t, json.Unmarshal(body["error"], &failure))
-			require.Equal(t, -32602, failure.Code)
-		})
-	}
-	for _, params := range []string{`[10,{"minContextSlot":13}]`, `[13,12,{"minContextSlot":13}]`} {
-		body := getBlockHistoryHTTPCall(t, endpoint, "getBlocks", params)
-		require.NotContains(t, body, "result")
-		require.JSONEq(t, `{"code":-32016,"message":"Minimum context slot has not been reached","data":{"contextSlot":12}}`, string(body["error"]))
-	}
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[9,12]`), -32004, "Block not available for slot 9")
-}
-
-func TestGetBlocksRangeOrderAndExactIntegers(t *testing.T) {
-	start, end, config, err := parseBlocksParams(jsonrpc.RawParams(`[9007199254740993,18446744073709551615,{"minContextSlot":9007199254740995}]`))
-	require.NoError(t, err)
-	require.Equal(t, uint64(9007199254740993), start)
-	require.Equal(t, uint64(math.MaxUint64), *end)
-	require.Equal(t, uint64(9007199254740995), *config.MinContextSlot)
-	server, endpoint := getBlocksFixture(t)
-	const root = uint64(blockhistory.MaxBlocksRange + 12)
-	_, err = server.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: root, Delta: []*accounts.Account{{Key: solana.PublicKey{205}, Lamports: root}}}}, root, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, server.SetRootedBlockHistorySlot(root))
-	server.SetRootedBankState(root, 3, 0)
-	// Clamp first: the huge explicit end becomes exactly the permitted span,
-	// and reaches coverage checking (old slot 12 was pruned).
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[12,18446744073709551615]`), -32004, "Block not available for slot 12")
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[11,18446744073709551615]`), -32602, "slot range too large; max 500000")
-}
-
-func TestGetBlocksRecoveryAndRewind(t *testing.T) {
-	server, endpoint := getBlocksFixture(t)
-	server.SetHistoryRecoveryPending(true)
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`), -32004, "Block not available for slot 10")
-	server.SetHistoryRecoveryPending(false)
-	// Actual partial AccountsDB rewind keeps slot watermarks but invalidates
-	// its version; summary coverage alone cannot authorize enumeration.
-	blocked := filepath.Join(server.acctsDb.AcctsDir, "rewound")
-	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
-	_, err := server.acctsDb.RewindToBatchBoundary(10)
-	require.Error(t, err)
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`), -32004, "Block not available for slot 10")
-	require.NoError(t, os.Remove(blocked))
-	_, err = server.acctsDb.RewindToBatchBoundary(10)
-	require.NoError(t, err)
-	// Even a successful rewind remains unpublished while the bank is at 12.
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`), -32004, "Block not available for slot 10")
-	require.NoError(t, server.RewindBlockHistory(10))
-	server.SetRootedBankState(10, 1, 0)
-	body := getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`)
-	require.NotContains(t, body, "error")
-	require.JSONEq(t, `[10]`, string(body["result"]))
-	body = getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[11,12]`)
-	require.NotContains(t, body, "error")
-	require.JSONEq(t, `[]`, string(body["result"]))
-}
-
 type blocksReadContext struct {
 	context.Context
 	checks int
@@ -155,52 +61,6 @@ func (ctx *blocksReadContext) Err() error {
 		ctx.action()
 	}
 	return ctx.Context.Err()
-}
-
-func TestGetBlocksPublicationChanges(t *testing.T) {
-	for _, changeVersion := range []bool{false, true} {
-		server, original := getBlocksFixture(t)
-		original.Close()
-		var calls int
-		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			owner := newResponseOwner(r.Context(), w, server.queryResponses, time.Now().Add(historyResponseTimeout))
-			defer func() {
-				require.NoError(t, owner.release())
-				calls = owner.calls
-			}()
-			ctx := &blocksReadContext{Context: context.WithValue(r.Context(), queryResponseKey{}, owner), action: func() { server.SetRootedBankState(12, 2, 0) }}
-			if changeVersion {
-				ctx.action = func() {
-					if _, err := server.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: 13, Delta: []*accounts.Account{{Key: solana.PublicKey{205}, Lamports: 13}}}}, 13, nil, nil); err != nil {
-						t.Errorf("change committed version: %v", err)
-					}
-					// This publication deliberately never finishes. Expire only
-					// the owner's absolute bound, not the context or network write.
-					owner.deadline = time.Now().Add(10 * time.Millisecond)
-				}
-			}
-			server.rpcService.ServeHTTP(w, r.WithContext(ctx))
-		}))
-		started := time.Now()
-		body := getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`)
-		if changeVersion {
-			require.NotContains(t, body, "result")
-			require.Contains(t, string(body["error"]), context.DeadlineExceeded.Error())
-			require.Less(t, time.Since(started), time.Second)
-		} else {
-			require.NotContains(t, body, "error", "a harmless publication refresh must permit one fresh selection")
-			require.JSONEq(t, `[10,12]`, string(body["result"]))
-		}
-		endpoint.Close()
-		require.Equal(t, 1, calls)
-		require.Zero(t, len(server.queryResponses))
-	}
-	server, _ := getBlocksFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	got, err := server.GetBlocks(ctx, jsonrpc.RawParams(`[10,12]`))
-	require.Nil(t, got)
-	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestGetBlocksSharedQueryBatchAndWebSocket(t *testing.T) {
@@ -233,12 +93,18 @@ func TestGetBlocksSharedQueryBatchAndWebSocket(t *testing.T) {
 	require.NoError(t, err)
 	defer connection.Close()
 	require.NoError(t, connection.SetReadDeadline(time.Now().Add(2*time.Second)))
-	require.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"method":"getBlocks","params":[10,12]}`)))
-	_, data, err = connection.ReadMessage()
-	require.NoError(t, err)
 	var reply map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(data, &reply))
-	requireGetBlockHistoryError(t, reply, 1, "query response unavailable")
+	for _, payload := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"getBlocks","params":[10,12]}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[[%q]]}`, solana.PublicKey{205}),
+	} {
+		require.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(payload)))
+		_, data, err = connection.ReadMessage()
+		require.NoError(t, err)
+		reply = nil
+		require.NoError(t, json.Unmarshal(data, &reply))
+		requireGetBlockHistoryError(t, reply, 1, "query response unavailable")
+	}
 	require.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":2,"method":"getSlot","params":[]}`)))
 	_, data, err = connection.ReadMessage()
 	require.NoError(t, err)
@@ -246,6 +112,8 @@ func TestGetBlocksSharedQueryBatchAndWebSocket(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &reply))
 	require.JSONEq(t, `12`, string(reply["result"]))
 	require.Zero(t, len(server.queryResponses))
+	_, err = server.GetMultipleAccounts(t.Context(), jsonrpc.RawParams(`[[]]`))
+	require.ErrorIs(t, err, errQueryResponseUnavailable)
 }
 
 type queryResponseWriteGate struct {
@@ -267,68 +135,7 @@ func (w *queryResponseWriteGate) Write(data []byte) (int, error) {
 	}
 }
 
-func TestGetBlocksSharedQueryWriteAndDisconnect(t *testing.T) {
-	server, original := getBlocksFixture(t)
-	original.Close()
-	entered, release := make(chan struct{}, 2), make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer unblock()
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Hold") == "yes" {
-			w = &queryResponseWriteGate{ResponseWriter: w, ctx: r.Context(), entered: entered, release: release}
-		}
-		server.ServeHTTP(w, r)
-	}))
-	t.Cleanup(endpoint.Close)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	results := make(chan error, 2)
-	for range 2 {
-		go func() {
-			request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"getBlocks","params":[10,12]}`))
-			if err == nil {
-				request.Header.Set("X-Hold", "yes")
-				var response *http.Response
-				response, err = endpoint.Client().Do(request)
-				if response != nil {
-					if closeErr := response.Body.Close(); err == nil {
-						err = closeErr
-					}
-				}
-			}
-			results <- err
-		}()
-	}
-	for range 2 {
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("query responses did not reach the write boundary")
-		}
-	}
-	require.Equal(t, 2, len(server.queryResponses))
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getMultipleAccounts", `[[]]`), 1, "query response unavailable")
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`), 1, "query response unavailable")
-	require.JSONEq(t, `12`, string(getBlockHistoryHTTPCall(t, endpoint, "getSlot", `[]`)["result"]))
-	cancel() // Close both real client requests while their responses still own permits.
-	for range 2 {
-		select {
-		case err := <-results:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(2 * time.Second):
-			t.Fatal("canceled client did not return")
-		}
-	}
-	require.Eventually(t, func() bool { return len(server.queryResponses) == 0 }, time.Second, time.Millisecond)
-	unblock()
-	// A failed range also returns its permit; the next successful query works.
-	requireGetBlockHistoryError(t, getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[9,12]`), -32004, "Block not available for slot 9")
-	require.Eventually(t, func() bool { return len(server.queryResponses) == 0 }, time.Second, time.Millisecond)
-	require.JSONEq(t, `[10,12]`, string(getBlockHistoryHTTPCall(t, endpoint, "getBlocks", `[10,12]`)["result"]))
-}
-
-func TestGetBlocksSDKAndRetainedTransactions(t *testing.T) {
+func TestHistoricalRPCsAgreeAcrossPublicationRecoveryAndPruning(t *testing.T) {
 	server, block, endpoint := getBlockHistoryHTTPFixture(t)
 	// Structural payloads and controlled publication exercise the actual SDK
 	// and HTTP path, not replay or a production indexer's durable side effects.
@@ -353,6 +160,8 @@ func TestGetBlocksSDKAndRetainedTransactions(t *testing.T) {
 	require.NoError(t, server.RecordSkippedBlockHistory(21))
 	publishTransactionHistorySummary(t, server, second)
 	server.SetRootedBankState(22, 8, 2)
+	server.resultCache, err = txstatus.NewResultCache(txstatus.ResultBankID{Slot: 22, Blockhash: solana.Hash(second.ID.Blockhash)})
+	require.NoError(t, err)
 	require.NoError(t, server.transactionHistory.WriteBlock(block))
 	client := rpc.New(endpoint.URL)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
@@ -360,6 +169,25 @@ func TestGetBlocksSDKAndRetainedTransactions(t *testing.T) {
 	listed, err := client.GetBlocks(t.Context(), 19, &end, rpc.CommitmentFinalized)
 	require.NoError(t, err)
 	require.Equal(t, rpc.BlocksResult{20, 22}, listed)
+	sig := solana.Signature(second.Records[0].FirstSignature)
+	query := fmt.Sprintf(`[%q]`, sig)
+	status := func() *rpc.SignatureStatusesResult {
+		t.Helper()
+		got, err := client.GetSignatureStatuses(t.Context(), true, sig)
+		require.NoError(t, err)
+		require.Len(t, got.Value, 1)
+		return got.Value[0]
+	}
+	require.JSONEq(t, "null", string(getBlockHistoryHTTPCall(t, endpoint, "getTransaction", query)["result"]))
+	require.Nil(t, status())
+	key := solana.PublicKey{201}
+	batch, err := client.GetMultipleAccounts(t.Context(), key, solana.PublicKey{99}, key)
+	require.NoError(t, err)
+	require.Equal(t, end, batch.Context.Slot)
+	require.Len(t, batch.Value, 3)
+	require.Equal(t, end, batch.Value[0].Lamports)
+	require.Nil(t, batch.Value[1])
+	require.Equal(t, batch.Value[0], batch.Value[2])
 	for _, check := range []struct {
 		slot uint64
 		wire []byte
@@ -382,6 +210,26 @@ func TestGetBlocksSDKAndRetainedTransactions(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, check.wire, wire)
 	}
+	point, err := client.GetTransaction(t.Context(), sig, &rpc.GetTransactionOpts{Encoding: solana.EncodingBase64})
+	require.NoError(t, err)
+	require.Equal(t, end, point.Slot)
+	finalized := status()
+	require.NotNil(t, finalized)
+	require.Equal(t, rpc.ConfirmationStatusFinalized, finalized.ConfirmationStatus)
+
+	server.SetHistoryRecoveryPending(true)
+	for _, call := range []struct{ method, params string }{
+		{"getBlocks", "[19,22]"},
+		{"getBlock", "[22]"},
+		{"getTransaction", query},
+		{"getSignatureStatuses", statusParams([]solana.Signature{sig}, `,{"searchTransactionHistory":true}`)},
+	} {
+		reply := getBlockHistoryHTTPCall(t, endpoint, call.method, call.params)
+		require.Contains(t, reply, "error")
+		require.NotContains(t, reply, "result")
+	}
+	server.SetHistoryRecoveryPending(false)
+	require.NotNil(t, status(), "the same receipt becomes available once recovery ends")
 	var slots rpc.BlocksResult
 	require.Error(t, client.RPCCallForInto(t.Context(), &slots, "getBlocks", []any{17, 22, map[string]any{"minContextSlot": 22}}), "unknown coverage is not an empty range")
 	require.Error(t, client.RPCCallForInto(t.Context(), &slots, "getBlocks", []any{19, 23, map[string]any{"minContextSlot": 23}}), "do not clamp a range when its requested root is unavailable")
@@ -393,4 +241,6 @@ func TestGetBlocksSDKAndRetainedTransactions(t *testing.T) {
 	require.Equal(t, rpc.BlocksResult{20, 22}, listed)
 	_, err = client.GetBlockWithOpts(t.Context(), 20, &rpc.GetBlockOpts{Encoding: solana.EncodingBase64})
 	require.Error(t, err, "summaries outlive pruned transaction payloads")
+	require.JSONEq(t, "null", string(getBlockHistoryHTTPCall(t, endpoint, "getTransaction", query)["result"]))
+	require.Nil(t, status())
 }

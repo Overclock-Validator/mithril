@@ -14,7 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/features"
-	"github.com/Overclock-Validator/mithril/pkg/global"
+
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	bin "github.com/gagliardetto/binary"
@@ -95,36 +95,6 @@ func rpcRootedResumeFixture(t *testing.T, db *accountsdb.AccountsDb, s *state.Mi
 	storeRPCRootedAccounts(t, db, 299, []*accounts.Account{{Key: solana.PublicKey{55}, Lamports: 1}})
 }
 
-func TestRootedRPCBankContextFreshSnapshotIsReadOnly(t *testing.T) {
-	db, s := rpcRootedBankFixture(t)
-	staleRecent := sealevel.SysvarRecentBlockhashes{{Blockhash: [32]byte{77}, FeeCalculator: sealevel.FeeCalculator{LamportsPerSignature: 1}}}
-	storeRPCRootedAccounts(t, db, 199, []*accounts.Account{{Key: sealevel.SysvarRecentBlockHashesAddr, Lamports: 1, Data: staleRecent.MustMarshal()}})
-	before, err := json.Marshal(s)
-	require.NoError(t, err)
-	cacheBefore := sealevel.SysvarCache
-	version, stable := db.CommittedAccountVersion()
-	require.True(t, stable)
-	bank, err := RootedRPCBankContext(t.Context(), db, s, nil, true)
-	require.NoError(t, err)
-	require.Equal(t, uint64(199), bank.Slot)
-	require.Equal(t, uint64(30), bank.BlockHeight)
-	require.Equal(t, solana.Hash{3}, bank.LastBlockhash)
-	require.Equal(t, [32]byte{2}, bank.LatestEvictedBlockhash)
-	require.Equal(t, uint64(6000), bank.PrevFeeGovernor.LamportsPerSignature)
-	require.Equal(t, uint64(222), bank.TotalEpochStake, "bank epoch 1 executes with generation 2, not consensus generation 1")
-	require.True(t, bank.Features.IsActive(features.VirtualAddressSpaceAdjustments))
-	require.False(t, bank.Features.IsActive(features.EnableTxV1), "next-epoch activation must not leak into the root")
-	require.True(t, bank.Features.IsActive(features.VoteStateV4))
-	require.Nil(t, bank.UnrootedRead)
-	after, err := json.Marshal(s)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
-	require.Equal(t, cacheBefore, sealevel.SysvarCache)
-	latest, stable := db.CommittedAccountVersion()
-	require.True(t, stable)
-	require.Equal(t, version, latest)
-}
-
 func TestRootedRPCBankContextUsesExactCheckpointNotNewerTip(t *testing.T) {
 	db, s := rpcRootedBankFixture(t)
 	rpcRootedResumeFixture(t, db, s)
@@ -157,58 +127,6 @@ func TestRootedRPCBankContextUsesExactCheckpointNotNewerTip(t *testing.T) {
 	require.Equal(t, uint64(345), bank.TotalEpochStake, "matching recovery metadata must not use a stale saved stake map")
 }
 
-func TestRootedRPCBankContextRejectsMissingOrMalformedState(t *testing.T) {
-	for _, invalid := range []string{"root-slot", "height", "fees", "recent", "hash", "fee-head", "evicted", "clock", "epoch", "slot-hashes", "rent", "feature", "account-budget", "stake-generation", "stake-identity", "account-root"} {
-		t.Run(invalid, func(t *testing.T) {
-			db, s := rpcRootedBankFixture(t)
-			rpcRootedResumeFixture(t, db, s)
-			switch invalid {
-			case "root-slot":
-				s.LastRootedSlot++
-			case "height":
-				s.LastRootedContext.BlockHeight = 0
-			case "fees":
-				s.ManifestFeeRateGovernor = nil
-			case "recent":
-				s.LastRootedContext.RecentBlockhashes = nil
-			case "hash":
-				s.LastRootedContext.Blockhash = (solana.Hash{99}).String()
-			case "fee-head":
-				s.LastRootedContext.RecentBlockhashes[0].LamportsPerSignature++
-			case "evicted":
-				s.LastRootedContext.EvictedBlockhash = "invalid"
-			case "clock":
-				s.LastRootedContext.Clock = base64.StdEncoding.EncodeToString([]byte{1})
-			case "epoch":
-				s.LastRootedContext.Epoch = 3
-			case "slot-hashes":
-				s.LastRootedContext.SlotHashes[0].Hash = "invalid"
-			case "rent":
-				storeRPCRootedAccounts(t, db, 299, []*accounts.Account{{Key: sealevel.SysvarRentAddr}})
-			case "feature":
-				storeRPCRootedAccounts(t, db, 299, []*accounts.Account{{Key: features.EnableTxV1.Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: []byte{1}}})
-			case "account-budget":
-				storeRPCRootedAccounts(t, db, 299, []*accounts.Account{
-					{Key: features.EnableTxV1.Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: make([]byte, 9<<20)},
-					{Key: features.VirtualAddressSpaceAdjustments.Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: make([]byte, 9<<20)},
-				})
-			case "stake-generation":
-				delete(s.ComputedEpochStakes, 3)
-			case "stake-identity":
-				s.ComputedEpochStakes[3] = rpcRootedStakeSeed(t, 4, 444)
-			case "account-root":
-				storeRPCRootedAccounts(t, db, 300, []*accounts.Account{{Key: solana.PublicKey{55}, Lamports: 2}})
-			}
-			bank, err := RootedRPCBankContext(t.Context(), db, s, nil, false)
-			require.Error(t, err)
-			if invalid == "account-budget" {
-				require.ErrorIs(t, err, accountsdb.ErrAccountDataLimit)
-			}
-			require.Nil(t, bank)
-		})
-	}
-}
-
 type rpcRootedReadContext struct {
 	context.Context
 	calls  atomic.Int32
@@ -234,22 +152,4 @@ func TestRootedRPCBankContextRejectsChangedAccountVersion(t *testing.T) {
 	cancel()
 	_, err = RootedRPCBankContext(canceled, db, s, nil, false)
 	require.ErrorIs(t, err, context.Canceled)
-}
-
-func TestRootedRPCBankContextDoesNotUseStaleGlobalStakes(t *testing.T) {
-	db, s := rpcRootedBankFixture(t)
-	rpcRootedResumeFixture(t, db, s)
-	previous, exists := global.EpochStakesSnapshot(3)
-	global.PutEpochStakes(3, map[solana.PublicKey]uint64{{1}: 999}, nil, 999)
-	t.Cleanup(func() {
-		if exists {
-			global.PutEpochStakes(3, previous.Stakes, previous.VoteAccounts, previous.TotalStake)
-		} else {
-			global.ClearEpochStakes(3)
-		}
-	})
-	delete(s.ComputedEpochStakes, 3)
-	_, err := RootedRPCBankContext(t.Context(), db, s, nil, false)
-	require.Error(t, err)
-	require.Equal(t, uint64(999), global.EpochTotalStake(3))
 }

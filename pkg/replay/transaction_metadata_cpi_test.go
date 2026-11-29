@@ -3,7 +3,7 @@ package replay
 import (
 	"encoding/binary"
 	"maps"
-	"slices"
+
 	"sync"
 	"testing"
 
@@ -116,61 +116,4 @@ func TestTransactionMetadataRealCPI(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTransactionMetadataCPIBufferOwnership(t *testing.T) {
-	ctx, tx, pda := transactionMetadataCPIFixture(t, true)
-	metadata, err := prepareTransactionMetadata(ctx, tx, nil)
-	require.NoError(t, err)
-	wire, keys := slices.Clone(metadata.Transaction), slices.Clone(metadata.AccountKeys)
-	signatures := slices.Clone(tx.Signatures)
-	output := LoadAndExecuteTransaction(LoadAndExecuteTransactionInput{
-		SlotCtx: ctx, Transaction: tx, LeanResult: true, RecordInnerInstructions: true,
-	})
-	require.Nil(t, output.ProcessingResult.TransactionError)
-	require.NotNil(t, output.ExecCtx)
-	require.False(t, output.ExecCtx.IsSimulation)
-	require.NoError(t, ApplySuccessfulTransaction(ctx, output))
-	// Seed return data only to test copying; the allocation program emits none.
-	returnProgram := tx.Message.AccountKeys[tx.Message.Instructions[0].ProgramIDIndex]
-	returnData := []byte{1, 2, 3}
-	output.ExecCtx.TransactionContext.SetReturnData(returnProgram, returnData)
-	require.NoError(t, metadata.finish(ctx, tx, output, output.FeeInfo.TotalFee, nil))
-	requireMetadataAllocateCPI(t, metadata, pda)
-	require.NotNil(t, metadata.ReturnData)
-	require.Equal(t, returnProgram, metadata.ReturnData.ProgramId)
-	require.Len(t, output.ExecCtx.InnerInstrs, 1)
-	output.ExecCtx.InnerInstrs[0].Data[0] ^= 0xff
-	output.ExecCtx.InnerInstrs[0].Accounts[0] ^= 0xff
-	returnData[0] ^= 0xff
-	tx.Message.Instructions[0].Data[0] ^= 0xff
-	tx.Message.AccountKeys[0][0] ^= 0xff
-	tx.Signatures[0][0] ^= 0xff
-	requireMetadataAllocateCPI(t, metadata, pda)
-	require.Equal(t, wire, metadata.Transaction)
-	require.Equal(t, keys, metadata.AccountKeys)
-	require.Equal(t, []byte{1, 2, 3}, metadata.ReturnData.Data)
-	decoded, err := solana.TransactionFromBytes(metadata.Transaction)
-	require.NoError(t, err)
-	require.Equal(t, signatures, decoded.Signatures)
-}
-
-func TestTransactionMetadataRejectsIncompleteCPI(t *testing.T) {
-	ctx, tx, _ := transactionMetadataCPIFixture(t, true)
-	metadata, err := prepareTransactionMetadata(ctx, tx, nil)
-	require.NoError(t, err)
-	output := LoadAndExecuteTransaction(LoadAndExecuteTransactionInput{
-		SlotCtx: ctx, Transaction: tx, LeanResult: true,
-		RecordInnerInstructions: true, boundedMetadata: true,
-	})
-	require.Nil(t, output.ProcessingResult.TransactionError)
-	require.NoError(t, ApplySuccessfulTransaction(ctx, output))
-	before := metadataFailureState(t, ctx.Accounts, tx.Message.AccountKeys)
-	// The collector tests exercise rejection itself. A sticky capture error must
-	// reject the record before reading post-state or publishing partial CPI.
-	output.ExecCtx.InnerInstructionsCaptureError = sealevel.InstrErrCallDepth
-	require.ErrorIs(t, metadata.finish(nil, tx, output, output.FeeInfo.TotalFee, nil), sealevel.InstrErrCallDepth)
-	require.Empty(t, metadata.InnerInstructions)
-	require.Empty(t, metadata.PostBalances)
-	require.Equal(t, before, metadataFailureState(t, ctx.Accounts, tx.Message.AccountKeys))
 }

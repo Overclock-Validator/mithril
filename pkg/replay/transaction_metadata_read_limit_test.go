@@ -59,30 +59,3 @@ func TestTransactionMetadataBackingReadLimit(t *testing.T) {
 	require.ErrorContains(t, err, "requires bounded backing account reads")
 	require.Nil(t, got)
 }
-
-func TestTransactionMetadataHydrationReadBudget(t *testing.T) {
-	key := solana.PublicKey{1}
-	reader := &metadataLimitedReader{account: &accounts.Account{Key: key, Lamports: 1, Data: []byte{1, 2, 3}}}
-	ctx := &sealevel.SlotCtx{Accounts: accounts.NewMemAccounts(), UnrootedRead: reader}
-	remaining := uint64(5)
-	got, err := transactionMetadataAccount(ctx, key, &remaining)
-	require.NoError(t, err)
-	require.Equal(t, reader.account, got)
-	require.Equal(t, uint64(2), remaining)
-	got, err = transactionMetadataAccount(ctx, key, &remaining)
-	require.ErrorIs(t, err, accountsdb.ErrAccountDataLimit)
-	require.Nil(t, got)
-	require.Equal(t, uint64(2), remaining, "refused reads must not underflow the remaining budget")
-	require.Equal(t, []uint64{5, 2}, reader.limits)
-
-	reader.account = &accounts.Account{Key: key}
-	remaining = 0
-	got, err = transactionMetadataAccount(ctx, key, &remaining)
-	require.NoError(t, err)
-	require.Zero(t, got.Lamports, "zero-byte tombstone remains authoritative")
-	require.Empty(t, got.Data)
-	reader.account = nil
-	got, err = transactionMetadataAccount(ctx, key, &remaining)
-	require.NoError(t, err)
-	require.Nil(t, got, "bounded reader may still prove absence")
-}

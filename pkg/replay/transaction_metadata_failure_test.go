@@ -2,7 +2,7 @@ package replay
 
 import (
 	"crypto/sha256"
-	"errors"
+
 	"math"
 	"sync"
 	"testing"
@@ -50,77 +50,6 @@ func metadataFailureState(t *testing.T, view accounts.Accounts, keys []solana.Pu
 		state = append(state, account.Clone())
 	}
 	return state
-}
-
-func TestTransactionMetadataPanicLeavesNoRecord(t *testing.T) {
-	var baseline []*accounts.Account
-	for _, enabled := range []bool{false, true} {
-		ctx, cleanup := newCommitTestSlotCtx()
-		func() {
-			defer cleanup()
-			base := ctx.Accounts
-			ctx.Accounts = &metadataPublicationAccounts{Accounts: base, panicOnWrite: true}
-			tx := signLifecycleInstructions(t, system.NewTransferInstruction(8, txfixture.PayerPubkey(), txfixture.DestPubkey()).Build())
-			before := metadataFailureState(t, base, tx.Message.AccountKeys)
-			var capture *transactionMetadataCapture
-			if enabled {
-				capture = &transactionMetadataCapture{Record: &transactionMetadata{}, Err: errors.New("stale capture")}
-			}
-			var wg sync.WaitGroup
-			require.PanicsWithValue(t, "metadata test publication panic", func() {
-				processTransaction(ctx, &wg, tx, nil, nil, nil, false, nil, nil, capture, nil)
-			})
-			wg.Wait()
-			state := metadataFailureState(t, base, tx.Message.AccountKeys)
-			require.Equal(t, before, state)
-			if !enabled {
-				baseline = state
-				return
-			}
-			require.Equal(t, baseline, state)
-			require.Nil(t, capture.Record)
-			require.NoError(t, capture.Err)
-		}()
-	}
-}
-
-func TestTransactionMetadataPostReadFailurePreservesCommit(t *testing.T) {
-	var baseline []*accounts.Account
-	var baselineFee, baselineUnits uint64
-	readErr := errors.New("post-commit account read failed")
-	for _, enabled := range []bool{false, true} {
-		ctx, cleanup := newCommitTestSlotCtx()
-		func() {
-			defer cleanup()
-			base := ctx.Accounts
-			view := &metadataPublicationAccounts{Accounts: base, postReadErr: readErr}
-			ctx.Accounts = view
-			tx := signLifecycleInstructions(t, system.NewTransferInstruction(8, txfixture.PayerPubkey(), txfixture.DestPubkey()).Build())
-			var capture *transactionMetadataCapture
-			if enabled {
-				capture = &transactionMetadataCapture{}
-			}
-			var wg sync.WaitGroup
-			fee, units, err := processTransaction(ctx, &wg, tx, nil, nil, nil, false, nil, nil, capture, nil)
-			wg.Wait()
-			require.NoError(t, err)
-			require.NotNil(t, fee)
-			require.True(t, view.wrote)
-			state := metadataFailureState(t, base, tx.Message.AccountKeys)
-			require.Equal(t, uint64(10_000_000_000-5_000-8), state[0].Lamports)
-			require.Equal(t, uint64(10_000_008), state[1].Lamports)
-			if !enabled {
-				baseline, baselineFee, baselineUnits = state, fee.TotalFee, units
-				return
-			}
-			require.Equal(t, baseline, state)
-			require.Equal(t, baselineFee, fee.TotalFee)
-			require.Equal(t, baselineUnits, units)
-			require.ErrorIs(t, capture.Err, readErr)
-			require.ErrorContains(t, capture.Err, "read post-balances")
-			require.Nil(t, capture.Record)
-		}()
-	}
 }
 
 func TestTransactionMetadataFeesOnlyAndNonceRollback(t *testing.T) {

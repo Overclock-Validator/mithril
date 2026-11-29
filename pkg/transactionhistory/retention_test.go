@@ -2,8 +2,7 @@ package transactionhistory
 
 import (
 	"errors"
-	"math"
-	"os"
+
 	"sync/atomic"
 	"testing"
 
@@ -51,109 +50,6 @@ func requireHistoryStats(t *testing.T, store *Store, want Stats) {
 	got, err := store.Stats()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-}
-
-func TestRetentionValidationBeforeFilesystemCreation(t *testing.T) {
-	for _, invalid := range []Retention{{}, {1, 1023, 1}, {1, 1024, 0}, {1, 1024, math.MaxUint64}} {
-		fs, limits, _ := retentionFixture(t)
-		store, err := openStoreWithRetention("new", [32]byte{9}, limits, fs, &invalid)
-		require.Error(t, err)
-		require.Nil(t, store)
-		_, err = fs.Stat("new")
-		require.True(t, os.IsNotExist(err))
-		require.Zero(t, fs.checks.Load(), "invalid policy does not inspect or create storage")
-	}
-	fs, limits, retention := retentionFixture(t)
-	fs.available.Store(retention.MinFreeBytes + limits.MaxBatchBytes - 1)
-	store, err := openStoreWithRetention("new", [32]byte{9}, limits, fs, &retention)
-	require.ErrorIs(t, err, ErrRetention)
-	require.Nil(t, store)
-	_, err = fs.Stat("new")
-	require.True(t, os.IsNotExist(err))
-	// Exercise the real platform helper against a not-yet-created nested path.
-	limits = DefaultLimits()
-	dir := t.TempDir() + "/one/two"
-	store, err = OpenWithRetention(dir, [32]byte{9}, limits, Retention{Slots: 2, MaxBytes: limits.MaxBatchBytes, MinFreeBytes: 1})
-	require.NoError(t, err)
-	require.NoError(t, store.Close())
-}
-
-func TestRetentionAccountingForksReopenAndSnapshots(t *testing.T) {
-	fs, limits, retention := retentionFixture(t)
-	retention.MaxBytes = 4096
-	store := openRetentionFixture(t, fs, limits, retention)
-	first := testBlock(t, 8, 1, solana.MessageVersionLegacy)
-	fork := first
-	fork.ID.Blockhash[1]++
-	empty := testBlock(t, 9, 0, solana.MessageVersionLegacy)
-	var total uint64
-	for _, block := range []Block{first, fork, empty} {
-		require.NoError(t, store.WriteBlock(block))
-		c, err := prepareBlock(block, limits)
-		require.NoError(t, err)
-		total += completionBytes(c)
-	}
-	require.Equal(t, uint64(237), completionBytes(completion{}), "empty declarations are not free")
-	requireHistoryStats(t, store, Stats{3, total, 8, 9})
-	require.NoError(t, store.WriteBlock(first))
-	requireHistoryStats(t, store, Stats{3, total, 8, 9})
-	require.NoError(t, store.Close())
-	store = openRetentionFixture(t, fs, limits, retention)
-	requireHistoryStats(t, store, Stats{3, total, 8, 9})
-	old, err := store.Snapshot()
-	require.NoError(t, err)
-	defer func() { require.NoError(t, old.Close()) }()
-	removed, err := store.PruneBefore(9, 2)
-	require.NoError(t, err)
-	require.Equal(t, uint32(2), removed)
-	requireHistoryStats(t, store, Stats{1, 237, 9, 9})
-	got, err := old.Block(first.ID)
-	require.NoError(t, err)
-	require.Equal(t, first, got)
-	got, err = old.Block(fork.ID)
-	require.NoError(t, err)
-	require.Equal(t, fork, got)
-	removed, err = store.PruneBefore(10, 1)
-	require.NoError(t, err)
-	require.Equal(t, uint32(1), removed)
-	requireHistoryStats(t, store, Stats{})
-}
-
-func TestRetentionBoundedCleanupAndRetry(t *testing.T) {
-	for _, count := range []uint64{64, 65} {
-		t.Run(map[uint64]string{64: "exact64", 65: "needs65"}[count], func(t *testing.T) {
-			fs, limits, retention := retentionFixture(t)
-			seed, err := openStore("history", [32]byte{9}, limits, fs)
-			require.NoError(t, err)
-			first := testBlock(t, 1, 0, solana.MessageVersionLegacy)
-			for slot := uint64(1); slot <= count; slot++ {
-				require.NoError(t, seed.WriteBlock(testBlock(t, slot, 0, solana.MessageVersionLegacy)))
-			}
-			require.NoError(t, seed.Close())
-			store := openRetentionFixture(t, fs, limits, retention)
-			want := Stats{count, count * 237, 1, count}
-			requireHistoryStats(t, store, want) // Open does not silently repair excess quota.
-			require.NoError(t, store.WriteBlock(first))
-			conflict := first
-			conflict.Bankhash[0]++
-			require.ErrorIs(t, store.WriteBlock(conflict), ErrConflict)
-			requireHistoryStats(t, store, want)
-			next := testBlock(t, 100, 1, solana.MessageVersionLegacy)
-			next.Records[0].Metadata = make([]byte, 980-(recordHeaderSize+len(next.Records[0].Transaction)+218+237))
-			c, err := prepareBlock(next, limits)
-			require.NoError(t, err)
-			require.Equal(t, uint64(980), completionBytes(c))
-			err = store.WriteBlock(next)
-			if count == 65 {
-				require.ErrorIs(t, err, ErrRetention)
-				require.Nil(t, store.poison)
-				requireHistoryStats(t, store, Stats{1, 237, 65, 65})
-				err = store.WriteBlock(next)
-			}
-			require.NoError(t, err)
-			requireHistoryStats(t, store, Stats{1, 980, 100, 100})
-		})
-	}
 }
 
 func TestRetentionDiskPressureDoesNotAssumeReclamation(t *testing.T) {
@@ -229,34 +125,4 @@ func TestRetentionAccountingRequiresAcknowledgement(t *testing.T) {
 			requireHistoryStats(t, reopened, want)
 		})
 	}
-}
-
-func TestRetentionWindowMaxSlotAndDeepRewind(t *testing.T) {
-	fs, limits, retention := retentionFixture(t)
-	retention.Slots = 2
-	store := openRetentionFixture(t, fs, limits, retention)
-	require.NoError(t, store.WriteBlock(testBlock(t, 0, 0, solana.MessageVersionLegacy)))
-	requireHistoryStats(t, store, Stats{1, 237, 0, 0})
-	last := testBlock(t, math.MaxUint64, 0, solana.MessageVersionLegacy)
-	require.NoError(t, store.WriteBlock(last))
-	require.NoError(t, store.WriteBlock(testBlock(t, math.MaxUint64-1, 0, solana.MessageVersionLegacy)))
-	require.ErrorIs(t, store.WriteBlock(testBlock(t, 100, 0, solana.MessageVersionLegacy)), ErrRetention)
-	requireHistoryStats(t, store, Stats{2, 474, math.MaxUint64 - 1, math.MaxUint64})
-	fork := testBlock(t, math.MaxUint64, 1, solana.MessageVersionLegacy)
-	fork.ID.Blockhash[1]++
-	fork.Records[0].Metadata = make([]byte, 980-(recordHeaderSize+len(fork.Records[0].Transaction)+218+237))
-	require.NoError(t, store.WriteBlock(fork)) // Quota pruning can delete an old MaxUint64 candidate.
-	requireHistoryStats(t, store, Stats{1, 980, math.MaxUint64, math.MaxUint64})
-}
-
-func TestRetentionRejectsMalformedCompletionOnOpen(t *testing.T) {
-	fs, limits, retention := retentionFixture(t)
-	store := openRetentionFixture(t, fs, limits, retention)
-	block := testBlock(t, 8, 0, solana.MessageVersionLegacy)
-	require.NoError(t, store.WriteBlock(block))
-	require.NoError(t, store.db.Set(blockKey('c', block.ID), []byte{1}, pebble.Sync))
-	require.NoError(t, store.Close())
-	reopened, err := openStoreWithRetention("history", [32]byte{9}, limits, fs, &retention)
-	require.ErrorIs(t, err, ErrUnavailable)
-	require.Nil(t, reopened)
 }

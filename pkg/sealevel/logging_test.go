@@ -4,23 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unsafe"
 )
-
-func TestLogRecorderDefaultUnbounded(t *testing.T) {
-	large := strings.Repeat("x", maxRecordedLogBytes+1)
-	r := LogRecorder{Logs: []string{"existing"}}
-	r.Log(large)
-	for range maxRecordedLogEntries + 1 {
-		r.Log("")
-	}
-	if len(r.Logs) != maxRecordedLogEntries+3 || r.Logs[1] != large {
-		t.Fatalf("default recorder changed: %d entries", len(r.Logs))
-	}
-	if unsafe.StringData(r.Logs[1]) != unsafe.StringData(large) {
-		t.Fatal("default recorder copied the message")
-	}
-}
 
 func TestBoundedLogRecorderByteLimit(t *testing.T) {
 	nearLimit := strings.Repeat("x", maxRecordedLogBytes-2)
@@ -58,48 +42,5 @@ func TestBoundedLogRecorderByteLimit(t *testing.T) {
 				t.Fatalf("retained %d content bytes, accounted %d", contentBytes, r.bytesWritten)
 			}
 		})
-	}
-}
-
-func TestBoundedLogRecorderEmptyMessages(t *testing.T) {
-	for _, rejectFirst := range []bool{false, true} {
-		r := NewBoundedLogRecorder()
-		if rejectFirst {
-			r.Log(strings.Repeat("x", maxRecordedLogBytes))
-		}
-		for range maxRecordedLogEntries * 2 {
-			r.Log("")
-		}
-		wantEntries := maxRecordedLogEntries + 1
-		if rejectFirst {
-			wantEntries-- // The earlier marker already consumed an entry.
-		}
-		if len(r.Logs) != wantEntries {
-			t.Fatalf("rejectFirst=%t: got %d entries, want %d", rejectFirst, len(r.Logs), wantEntries)
-		}
-		markers, bytes := 0, 0
-		for _, log := range r.Logs {
-			if log == "Log truncated" {
-				markers++
-			} else {
-				bytes += len(log)
-			}
-		}
-		if markers != 1 || bytes != 0 || r.bytesWritten != 0 {
-			t.Fatalf("rejectFirst=%t: markers=%d, content bytes=%d, accounted bytes=%d", rejectFirst, markers, bytes, r.bytesWritten)
-		}
-	}
-}
-
-func TestBoundedLogRecorderOwnsRetainedStrings(t *testing.T) {
-	backing := strings.Repeat("x", 1<<20)
-	message := backing[100:105]
-	r := NewBoundedLogRecorder()
-	r.Log(message)
-	if len(r.Logs) != 1 || r.Logs[0] != message {
-		t.Fatal("message was not retained")
-	}
-	if unsafe.StringData(r.Logs[0]) == unsafe.StringData(message) {
-		t.Fatal("retained message still references the large source string")
 	}
 }

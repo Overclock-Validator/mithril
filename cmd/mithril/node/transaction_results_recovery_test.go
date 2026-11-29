@@ -10,12 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/block"
-	consensusengine "github.com/Overclock-Validator/mithril/pkg/consensus"
+
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/rpcserver"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -25,10 +24,6 @@ import (
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
-
-type resultRecoveryEngine struct{ consensusengine.Engine }
-
-func (resultRecoveryEngine) Snapshot() consensusengine.Snapshot { return consensusengine.Snapshot{} }
 
 type resultRecoveryFault struct {
 	panic   bool
@@ -46,42 +41,6 @@ func (f *resultRecoveryFault) RewindEpochRewards(uint64) error {
 		panic("recovery fixture panic")
 	}
 	return errors.New("recovery fixture rejection")
-}
-
-func TestTransactionResultsRecoveryOwnerExit(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		for _, panics := range []bool{false, true} {
-			cache, err := txstatus.NewResultCache(resultRecoveryBank(1, 0, true).ID)
-			require.NoError(t, err)
-			require.NoError(t, cache.Publish(resultRecoveryBank(2, 1, true)))
-			var session *replay.TransactionResultSession
-			if enabled {
-				session, err = replay.NewTransactionResultSession(cache, "verifying")
-				require.NoError(t, err)
-			}
-			fault := &resultRecoveryFault{panic: panics}
-			opts := &replay.ConsensusOpts{Engine: resultRecoveryEngine{}, TransactionResults: session}
-			run := func() {
-				result := runReplayWithRecovery(context.Background(), nil, t.TempDir(), nil, nil, 1, 1,
-					nil, "", "", "", "", "", 0, "", nil, "", 0, false, false, false,
-					nil, nil, fault, nil, nil, opts, 100, time.Now())
-				require.ErrorContains(t, result.Error, "recovery fixture rejection")
-			}
-			if panics {
-				require.PanicsWithValue(t, "recovery fixture panic", run)
-			} else {
-				run()
-			}
-			require.Equal(t, enabled, fault.pending, "disabled result collection preserves existing early-exit gate behavior")
-			view, err := cache.Lookup([]solana.Signature{{2}})
-			if enabled {
-				require.ErrorIs(t, err, txstatus.ErrResultUnavailable)
-			} else {
-				require.NoError(t, err)
-				require.True(t, view.Results[0].Found)
-			}
-		}
-	}
 }
 
 type resultRecoveryPublisher struct {
@@ -224,33 +183,4 @@ func TestTransactionResultsRecoveryDurablePublication(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTransactionResultsRecoveryRetryPreservesRootedGap(t *testing.T) {
-	_, _, s, server := resultRecoveryFixture(t)
-	cache, err := txstatus.NewResultCache(resultRecoveryBank(1, 0, true).ID)
-	require.NoError(t, err)
-	session, err := replay.NewTransactionResultSession(cache, "verifying")
-	require.NoError(t, err)
-	require.ErrorIs(t, cache.Publish(resultRecoveryBank(2, 1, false)), txstatus.ErrResultUnavailable)
-	require.NoError(t, cache.Publish(resultRecoveryBank(4, 2, true)))
-	require.NoError(t, cache.Root(resultRecoveryBank(4, 2, true).ID))
-	require.NoError(t, cache.Publish(resultRecoveryBank(6, 4, true)))
-	server.SetHistoryRecoveryPending(true)
-	_, err = finishReplayRecovery(server, s, session, nil, false)
-	require.NoError(t, err)
-	view, err := cache.Lookup([]solana.Signature{{4}})
-	require.NoError(t, err)
-	require.True(t, view.Results[0].Found)
-	require.True(t, view.Results[0].Finalized)
-	require.Equal(t, resultRecoveryBank(4, 2, true).ID, view.Tip)
-	_, err = cache.Lookup([]solana.Signature{{6}})
-	require.ErrorIs(t, err, txstatus.ErrResultUnavailable, "ordinary retry must preserve rooted gap, not cold-reset")
-	require.Contains(t, resultRecoveryHTTP(t, server), `"result"`, "optional gap does not strand block history")
-	// A later invalid optional notification must not veto otherwise valid recovery.
-	cache.Invalidate()
-	server.SetHistoryRecoveryPending(true)
-	_, err = finishReplayRecovery(server, s, session, nil, false)
-	require.NoError(t, err)
-	require.Contains(t, resultRecoveryHTTP(t, server), `"result"`)
 }

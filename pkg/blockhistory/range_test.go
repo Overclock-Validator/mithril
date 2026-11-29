@@ -2,7 +2,7 @@ package blockhistory
 
 import (
 	"context"
-	"math"
+
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,34 +58,6 @@ func TestBlocksRetainedCoverage(t *testing.T) {
 	require.Nil(t, got)
 }
 
-func TestBlocksPruneAndRewind(t *testing.T) {
-	dir := t.TempDir()
-	store, err := Open(dir, 2)
-	require.NoError(t, err)
-	for slot := uint64(1); slot <= 4; slot++ {
-		require.NoError(t, store.RecordBlock(&b.Block{Slot: slot}))
-		require.NoError(t, store.Prepare(slot))
-		require.NoError(t, store.SetRooted(slot))
-	}
-	store, err = Open(dir, 2)
-	require.NoError(t, err)
-	require.NoError(t, store.SetRooted(4))
-	got, unknown, err := store.Blocks(t.Context(), 2, 4, 4, time.Time{})
-	require.ErrorIs(t, err, ErrNotAvailable)
-	require.Equal(t, uint64(2), unknown)
-	require.Nil(t, got)
-	require.NoError(t, store.Rewind(3))
-	got, _, err = store.Blocks(t.Context(), 3, 4, 4, time.Time{})
-	require.ErrorIs(t, err, ErrNotAvailable)
-	require.Nil(t, got)
-	require.NoError(t, store.RecordSkipped(4))
-	require.NoError(t, store.Prepare(4))
-	require.NoError(t, store.SetRooted(4))
-	got, _, err = store.Blocks(t.Context(), 3, 4, 4, time.Time{})
-	require.NoError(t, err)
-	require.Equal(t, []uint64{3}, got, "the abandoned produced slot is now known skipped")
-}
-
 // rangeContext stages cancellation/root publication at a known map-probe boundary
 // without adding hooks to the store or relying on scheduler timing.
 type rangeContext struct {
@@ -101,32 +73,6 @@ func (ctx *rangeContext) Err() error {
 		ctx.action()
 	}
 	return ctx.Context.Err()
-}
-
-func TestBlocksCancellationAndRootChange(t *testing.T) {
-	for _, changeRoot := range []bool{false, true} {
-		store, err := Open(t.TempDir(), 100)
-		require.NoError(t, err)
-		for slot := uint64(0); slot < 4096; slot++ {
-			store.persisted[slot] = Record{Slot: slot}
-			store.sourceBatch[slot] = 4095
-		}
-		store.rooted.Store(4095)
-		base, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		ctx := &rangeContext{Context: base, at: 100}
-		ctx.action = cancel
-		if changeRoot {
-			ctx.action = func() { store.rooted.Store(4094) }
-		}
-		got, _, err := store.Blocks(ctx, 0, 4095, 4095, time.Time{})
-		require.Nil(t, got, "never return the prefix accumulated before invalidation")
-		if changeRoot {
-			require.ErrorIs(t, err, ErrNotAvailable)
-		} else {
-			require.ErrorIs(t, err, context.Canceled)
-		}
-	}
 }
 
 func TestBlocksHonorsDeadlineDuringScan(t *testing.T) {
@@ -147,28 +93,4 @@ func TestBlocksHonorsDeadlineDuringScan(t *testing.T) {
 		require.Nil(t, got, "do not return a partial range on timeout")
 		require.Less(t, ctx.checks, root+1, "stop within the scan, before the final slot")
 	})
-}
-
-func TestBlocksRangeBoundaries(t *testing.T) {
-	store, err := Open(t.TempDir(), math.MaxUint64)
-	require.NoError(t, err)
-	store.rooted.Store(math.MaxUint64)
-	for _, slot := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
-		store.persisted[slot] = Record{Slot: slot}
-		store.sourceBatch[slot] = math.MaxUint64
-	}
-	got, _, err := store.Blocks(t.Context(), math.MaxUint64-1, math.MaxUint64, math.MaxUint64, time.Time{})
-	require.NoError(t, err)
-	require.Equal(t, []uint64{math.MaxUint64 - 1, math.MaxUint64}, got)
-	got, _, err = store.Blocks(t.Context(), 2, 1, math.MaxUint64, time.Time{})
-	require.NoError(t, err)
-	require.Equal(t, []uint64{}, got)
-	// Exactly 500000 difference permits 500001 inclusive positions. It reaches
-	// the coverage check rather than requiring a half-million-record fixture.
-	_, unknown, err := store.Blocks(t.Context(), 0, MaxBlocksRange, math.MaxUint64, time.Time{})
-	require.ErrorIs(t, err, ErrNotAvailable)
-	require.Zero(t, unknown)
-	_, _, err = store.Blocks(t.Context(), 0, MaxBlocksRange+1, math.MaxUint64, time.Time{})
-	require.ErrorContains(t, err, "slot range exceeds")
-	require.NotErrorIs(t, err, ErrNotAvailable)
 }

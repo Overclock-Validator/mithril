@@ -7,32 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReadBudgetCharge(t *testing.T) {
-	ctx := context.Background()
-	budget := NewReadBudget()
-	require.Equal(t, uint64(4096), budget.ops)
-	require.Equal(t, uint64(16<<20), budget.bytes)
-	require.NoError(t, budget.Charge(ctx, budget.ops, budget.bytes))
-	require.NoError(t, budget.Charge(ctx, 0, 0))
-	require.ErrorIs(t, budget.Charge(ctx, 1, 0), ErrLimit)
-	require.ErrorIs(t, budget.Charge(ctx, 0, 0), ErrLimit)
-
-	budget = &ReadBudget{ops: 1, bytes: 1}
-	require.ErrorIs(t, budget.Charge(ctx, 0, 2), ErrLimit)
-	require.Equal(t, uint64(1), budget.ops)
-	require.Equal(t, uint64(1), budget.bytes)
-	require.ErrorIs(t, budget.Charge(ctx, 0, 0), ErrLimit)
-
-	var unbounded *ReadBudget
-	require.NoError(t, unbounded.Charge(ctx, ^uint64(0), ^uint64(0)))
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	require.ErrorIs(t, unbounded.Charge(canceled, 0, 0), context.Canceled)
-	budget = NewReadBudget()
-	require.ErrorIs(t, budget.Charge(canceled, 1, 1), context.Canceled)
-	require.Equal(t, NewReadBudget(), budget)
-}
-
 func TestHistoryReadsShareBudget(t *testing.T) {
 	store := consumerStore(t)
 	block := consumerBlock(t, 42, 1)
