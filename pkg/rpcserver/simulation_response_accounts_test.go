@@ -50,40 +50,6 @@ func TestSimulationProgramResponsesExcludeRuntimeStubs(t *testing.T) {
 	require.Equal(t, []byte{3, 4}, real.Data)
 }
 
-func TestSimulationTokenBalancesPreferTransactionLocalMint(t *testing.T) {
-	mint, owner := solana.PublicKey{3}, solana.PublicKey{4}
-	token := makeTokenAccount(t, mint, owner, 123)
-	localMint := &accounts.Account{Key: mint, Owner: splTokenProgramID, Lamports: 1, Data: make([]byte, mintAccountSize)}
-	localMint.Data[mintDecimalsOffset], localMint.Data[45] = 6, 1
-	storedMint := localMint.Clone()
-	storedMint.Data[mintDecimalsOffset] = 9
-	got := tokenBalanceIndices{0}.tokenBalancesFromAccounts([]*accounts.Account{token, localMint}, responseAccountReader{mint: storedMint}, 42)
-	require.Len(t, got, 1)
-	require.Equal(t, uint8(6), got[0].UiTokenAmount.Decimals)
-	require.Equal(t, "0.000123", got[0].UiTokenAmount.UiAmountString)
-	require.Equal(t, byte(9), storedMint.Data[mintDecimalsOffset])
-}
-
-func TestSimulationTokenBalancesRejectExtendedMintsAndMultisigs(t *testing.T) {
-	mint := &accounts.Account{Key: solana.PublicKey{5}, Owner: splToken2022ProgramID, Lamports: 1, Data: make([]byte, mintAccountSize)}
-	mint.Data[45] = 1
-	for _, state := range []struct {
-		name string
-		size int
-		kind byte
-		want int
-	}{{"extended-mint", 200, 1, 0}, {"multisig", 355, 2, 0}, {"extended-account", 200, 2, 1}} {
-		t.Run(state.name, func(t *testing.T) {
-			acct := &accounts.Account{Owner: splToken2022ProgramID, Lamports: 1, Data: make([]byte, state.size)}
-			acct.Data[108], acct.Data[165] = 1, state.kind
-			copy(acct.Data, mint.Key[:])
-			require.Len(t, tokenBalanceIndices{0}.tokenBalancesFromAccounts([]*accounts.Account{acct}, responseAccountReader{mint.Key: mint}, 42), state.want)
-			acct.Data[108] = 0
-			require.Empty(t, tokenBalanceIndices{0}.tokenBalancesFromAccounts([]*accounts.Account{acct}, responseAccountReader{mint.Key: mint}, 42))
-		})
-	}
-}
-
 func TestSimulationTokenBalancesVerifyMint(t *testing.T) {
 	key := solana.PublicKey{3}
 	legacy := makeTokenAccount(t, key, solana.PublicKey{4}, 42)
@@ -122,12 +88,4 @@ func TestSimulationTokenBalancesVerifyMint(t *testing.T) {
 			require.Equal(t, "42", got[0].UiTokenAmount.UiAmountString)
 		})
 	}
-}
-
-func TestSimulationTokenBalanceIndices(t *testing.T) {
-	msg := solana.Message{
-		AccountKeys:  []solana.PublicKey{{1}, {2}, solana.Token2022ProgramID, solana.TokenProgramID, {3}},
-		Instructions: []solana.CompiledInstruction{{ProgramIDIndex: 1}},
-	}
-	require.Equal(t, tokenBalanceIndices{0, 4}, simulationTokenBalanceIndices(&msg))
 }

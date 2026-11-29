@@ -68,7 +68,7 @@ func (rpcServer *RpcServer) GetLeaderSchedule(ctx context.Context, p jsonrpc.Raw
 	}
 	firstSlot := rpcServer.epochSchedule.FirstSlotInEpoch(epoch)
 	slotsInEpoch := rpcServer.epochSchedule.SlotsInEpoch(epoch)
-	schedule := make(map[string][]uint64)
+	slotsByKey := make(map[solana.PublicKey][]uint64)
 	for index := uint64(0); index < slotsInEpoch; index++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -94,11 +94,17 @@ func (rpcServer *RpcServer) GetLeaderSchedule(ctx context.Context, p jsonrpc.Raw
 		if config.identity != nil && leader != *config.identity {
 			continue
 		}
-		keyString := key.String()
-		schedule[keyString] = append(schedule[keyString], index)
+		slotsByKey[key] = append(slotsByKey[key], index)
 	}
-	if config.identity != nil && len(schedule) == 0 {
+	if config.identity != nil && len(slotsByKey) == 0 {
 		return nil, leaderScheduleIdentityNotFound(config.identity.String())
+	}
+	schedule := make(map[string][]uint64, len(slotsByKey))
+	for key, slots := range slotsByKey {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		schedule[key.String()] = slots
 	}
 	return schedule, nil
 }

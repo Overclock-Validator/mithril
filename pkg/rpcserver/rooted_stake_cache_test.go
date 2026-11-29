@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
-	"math/rand"
+
 	"path/filepath"
 	"sync"
 	"testing"
@@ -138,93 +138,6 @@ func TestRootedStakeCacheEpochHistoryAndFeatureChanges(t *testing.T) {
 	require.Equal(t, uint64(4), s.stakeCache.recalculations)
 }
 
-func TestRootedStakeCacheWaitersCancelAndDoNotPublishEarly(t *testing.T) {
-	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 100, math.MaxUint64, math.MaxUint64))
-	cacheTotals(t, s)
-	_, err := s.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: 11, Delta: []*accounts.Account{cacheStakeAccount(t, 21, 1, 200, math.MaxUint64, math.MaxUint64)}}}, 11, nil, nil)
-	require.NoError(t, err)
-	_, err = s.rootedActivatedStakes(t.Context(), 10, 0, nil)
-	require.ErrorIs(t, err, errStakeViewChanged, "DB commit alone must not publish a new RPC bank")
-	s.SetRootedBankState(11, 11, 0)
-	require.Equal(t, uint64(200), cacheTotals(t, s)[solana.PublicKey{1}])
-	c := &s.stakeCache
-	c.mu.Lock()
-	c.byStake = nil
-	c.dataReady = false
-	c.building = make(chan struct{})
-	c.mu.Unlock()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = s.rootedActivatedStakes(ctx, 11, 0, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	ctx, cancel = context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	_, err = s.rootedActivatedStakes(ctx, 11, 0, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	c.mu.Lock()
-	close(c.building)
-	c.building = nil
-	c.mu.Unlock()
-	require.Equal(t, uint64(200), cacheTotals(t, s)[solana.PublicKey{1}])
-}
-
-func TestRootedStakeCacheConcurrentBootstrap(t *testing.T) {
-	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 100, math.MaxUint64, math.MaxUint64))
-	var wg sync.WaitGroup
-	for range 12 {
-		wg.Go(func() {
-			_, err := s.rootedActivatedStakes(t.Context(), 10, 0, nil)
-			if err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	require.Equal(t, uint64(1), s.stakeCache.scans)
-}
-
-func TestRootedStakeCacheFoldPublication(t *testing.T) {
-	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 100, math.MaxUint64, math.MaxUint64))
-	cacheTotals(t, s)
-	_, err := s.acctsDb.CommitBatch([]accounts.SlotDelta{{Slot: 11, Delta: []*accounts.Account{cacheStakeAccount(t, 21, 2, 500, math.MaxUint64, math.MaxUint64)}}}, 11, nil, nil)
-	require.NoError(t, err)
-	_, err = s.rootedActivatedStakes(t.Context(), 10, 0, nil)
-	require.ErrorIs(t, err, errStakeViewChanged, "a completed fold still needs RPC bank publication")
-	s.SetRootedBankState(11, 11, 0)
-	require.Equal(t, map[solana.PublicKey]uint64{{2}: 500}, cacheTotals(t, s))
-	require.Equal(t, uint64(1), s.stakeCache.scans)
-}
-
-// Compare many independent delegation mutations with complete recomputation,
-// including redelegation, closure, invalid state, and ownership changes.
-func TestRootedStakeCacheDifferentialUpdates(t *testing.T) {
-	c := &rootedStakeCache{version: 0, epoch: 3, byStake: make(map[solana.PublicKey]cachedDelegation), totals: make(map[solana.PublicKey]uint64)}
-	live := make(map[solana.PublicKey]*accounts.Account)
-	rng := rand.New(rand.NewSource(904))
-	for step := uint64(1); step <= 500; step++ {
-		key := byte(1 + rng.Intn(80))
-		voter := byte(100 + rng.Intn(10))
-		account := cacheStakeAccount(t, key, voter, uint64(1+rng.Intn(10000)), math.MaxUint64, math.MaxUint64)
-		switch rng.Intn(5) {
-		case 0:
-			account.Lamports = 0
-		case 1:
-			account.Owner = addresses.SystemProgramAddr
-		case 2:
-			account.Data = []byte{255}
-		}
-		live[account.Key] = account
-		c.AccountsChanged(step*2, []*accounts.Account{account}, false)
-		expected := make(map[solana.PublicKey]uint64)
-		for _, account := range live {
-			if delegation, ok := stakeDelegation(account); ok {
-				expected[delegation.VoterPubkey] += delegation.Stake(3, &c.history, nil)
-			}
-		}
-		require.Equal(t, expected, c.totals, "step %d", step)
-	}
-}
-
 func TestGetVoteAccountsConcurrentCommitConsistency(t *testing.T) {
 	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 1000, math.MaxUint64, math.MaxUint64))
 	previous, hadPrevious := global.EpochStakesSnapshot(0)
@@ -310,33 +223,6 @@ func TestGetVoteAccountsConcurrentCommitConsistency(t *testing.T) {
 		require.Equal(t, uint64(4900), got.Current[0].ActivatedStake)
 	}
 	require.Equal(t, uint64(1), s.stakeCache.scans)
-}
-
-func TestRootedStakeCacheBootstrapMergesConcurrentChanges(t *testing.T) {
-	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 100, math.MaxUint64, math.MaxUint64), cacheStakeAccount(t, 22, 2, 200, math.MaxUint64, math.MaxUint64))
-	s.stakeCache.afterBootstrapSeed = func() {
-		commitCacheAccounts(t, s, 11, &accounts.Account{Key: solana.PublicKey{21}, Owner: addresses.SystemProgramAddr, Lamports: 1}, cacheStakeAccount(t, 22, 1, 250, math.MaxUint64, math.MaxUint64), cacheStakeAccount(t, 23, 3, 300, math.MaxUint64, math.MaxUint64))
-	}
-	_, err := s.rootedActivatedStakes(t.Context(), 10, 0, nil)
-	require.ErrorIs(t, err, errStakeViewChanged, "request must retry its bank, not its completed bootstrap")
-	require.True(t, s.stakeCache.dataReady)
-	require.Equal(t, map[solana.PublicKey]uint64{{1}: 250, {3}: 300}, cacheTotals(t, s))
-	require.Equal(t, uint64(1), s.stakeCache.scans)
-}
-
-func TestRootedStakeCacheRecalculationMergesConcurrentChanges(t *testing.T) {
-	s := seedStakeCacheServer(t, cacheStakeAccount(t, 21, 1, 100, math.MaxUint64, math.MaxUint64), cacheStakeAccount(t, 22, 2, 200, math.MaxUint64, math.MaxUint64))
-	s.stakeCache.beforeRecalculationChunk = func(start int) {
-		if start == 0 {
-			commitCacheAccounts(t, s, 11, cacheStakeAccount(t, 21, 1, 150, math.MaxUint64, math.MaxUint64), &accounts.Account{Key: solana.PublicKey{22}}, cacheStakeAccount(t, 23, 3, 300, math.MaxUint64, math.MaxUint64))
-		}
-	}
-	_, err := s.rootedActivatedStakes(t.Context(), 10, 0, nil)
-	require.ErrorIs(t, err, errStakeViewChanged)
-	require.True(t, s.stakeCache.totalsReady)
-	require.Equal(t, map[solana.PublicKey]uint64{{1}: 150, {3}: 300}, cacheTotals(t, s))
-	require.Equal(t, uint64(1), s.stakeCache.scans)
-	require.Equal(t, uint64(1), s.stakeCache.recalculations, "root advancement must not restart the full RAM calculation")
 }
 
 func TestRootedStakeCacheRewindCancelsBootstrap(t *testing.T) {

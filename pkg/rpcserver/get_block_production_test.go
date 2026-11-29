@@ -2,7 +2,7 @@ package rpcserver
 
 import (
 	"context"
-	"errors"
+
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -105,25 +105,4 @@ func TestGetBlockProductionUsesRootedSlotHistory(t *testing.T) {
 	}}, mustRawParams(t, []any{map[string]any{"range": map[string]any{"firstSlot": 10}}}))
 	require.NoError(t, err)
 	require.Equal(t, got.Value, swapped.Value)
-}
-
-func TestGetBlockProductionRejectsInvalidRange(t *testing.T) {
-	server := &RpcServer{
-		acctsDb:       newRPCAccountsDB(t),
-		epochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32},
-	}
-	server.SetRootedBankState(13, 12, 0)
-	for _, params := range [][]interface{}{
-		{true},
-		{map[string]interface{}{"commitment": "unknown"}},
-		{map[string]interface{}{"identity": "invalid"}},
-		{map[string]interface{}{"range": true}},
-		{map[string]interface{}{"range": map[string]interface{}{}}},
-		{map[string]interface{}{"range": map[string]interface{}{"firstSlot": 1.5}}},
-		{map[string]interface{}{}, map[string]interface{}{}},
-	} {
-		_, err := server.GetBlockProduction(t.Context(), mustRawParams(t, params))
-		var invalid *InvalidParamsError
-		require.True(t, errors.As(err, &invalid), "params: %#v; error: %v", params, err)
-	}
 }

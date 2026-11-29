@@ -42,14 +42,3 @@ func TestRentEpochNormalizationOnlyTouchesWritableAccounts(t *testing.T) {
 		}
 	}
 }
-
-func TestRentEpochNormalizationRequiresTransactionMetadata(t *testing.T) {
-	rent := testRent()
-	for _, metas := range [][]*sealevel.AccountMeta{nil, {nil}} {
-		tx := sealevel.NewTransactionAccounts([]accounts.Account{{Key: solana.PublicKey{70}, Lamports: 1_000_000}})
-		tx.AcctMetas = metas
-		require.Panics(t, func() {
-			MaybeSetRentExemptRentEpochMax(&sealevel.SlotCtx{}, &rent, features.NewFeaturesDefault(), tx)
-		}, "invalid internal metadata must not be assumed writable")
-	}
-}

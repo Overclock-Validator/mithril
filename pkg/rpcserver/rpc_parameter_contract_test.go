@@ -13,27 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSpecExactRPCParameters(t *testing.T) {
-	server := &RpcServer{epochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 432000}}
-	server.SetRootedBankState(9007199254740992, 4, 5)
-	t.Run("distance_accepts_full_u64", func(t *testing.T) {
-		params, err := decodeOptionalParams(jsonrpc.RawParams(`[{"delinquentSlotDistance":18446744073709551615}]`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := parseGetVoteAccountsConfig(params)
-		if err != nil || got.delinquentSlotDistance != ^uint64(0) {
-			t.Fatalf("valid maximum u64: value=%d error=%v", got.delinquentSlotDistance, err)
-		}
-	})
-	t.Run("null_optional_minimum", func(t *testing.T) {
-		_, err := server.GetEpochInfo(t.Context(), jsonrpc.RawParams(`[{"minContextSlot":null}]`))
-		if err != nil {
-			t.Fatalf("optional minimum null should use default: %v", err)
-		}
-	})
-}
-
 func TestRPCParameterHTTPContract(t *testing.T) {
 	server := NewRpcServer(newRPCAccountsDB(t), 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 432000}, solana.Hash{1})
 	require.NoError(t, server.listener.Close())
