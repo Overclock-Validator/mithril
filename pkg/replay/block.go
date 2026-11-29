@@ -2715,6 +2715,9 @@ func ReplayBlocks(
 			prefetcher.Offer(blk)
 		}
 		offerRewardCertPrefetch(blk, epochSchedule)
+		if blk != nil && !blk.IsSkipped {
+			startFinalCertPrefetch(blk, epochSchedule, blk.AlpenglowShredVersion)
+		}
 	})
 
 	if !isLive {
