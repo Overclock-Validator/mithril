@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
-	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/filecoin-project/go-jsonrpc"
@@ -70,17 +70,18 @@ func (server *RpcServer) GetSignatureStatuses(ctx context.Context, p jsonrpc.Raw
 		if !result.Found {
 			continue
 		}
-		value := &SignatureStatusValue{Slot: result.Slot, Err: json.RawMessage("null"),
-			Status: map[string]json.RawMessage{"Ok": json.RawMessage("null")}, ConfirmationStatus: "processed"}
+		value := &SignatureStatusValue{Slot: result.Slot, ConfirmationStatus: "processed"}
 		if result.Finalized {
 			value.ConfirmationStatus = "finalized"
 		} else {
 			value.Confirmations = new(uint64)
 		}
-		if len(result.Error) > 0 {
-			value.Err = result.Error
-			value.Status = map[string]json.RawMessage{"Err": result.Error}
+		status := "Err"
+		value.Err = result.Error
+		if len(value.Err) == 0 {
+			status, value.Err = "Ok", json.RawMessage("null")
 		}
+		value.Status = map[string]json.RawMessage{status: value.Err}
 		response.Value[i] = value
 	}
 	return response, nil
@@ -225,12 +226,8 @@ func (server *RpcServer) readSignatureStatusesOnce(ctx context.Context, signatur
 	if err != nil {
 		return txstatus.ResultView{}, err
 	}
-	missing := false
-	for _, result := range view.Results {
-		missing = missing || !result.Found
-	}
 	below := config.slot(view) < config.minContextSlot
-	if !below && config.history && missing {
+	if !below && config.history && slices.ContainsFunc(view.Results, func(result txstatus.CachedResult) bool { return !result.Found }) {
 		if err := server.fillHistoricalStatuses(ctx, signatures, &view, stamp, budget); err != nil {
 			return txstatus.ResultView{}, err
 		}
@@ -299,18 +296,11 @@ func (server *RpcServer) fillHistoricalStatuses(ctx context.Context, signatures 
 			if err := budget.Charge(ctx, 1, 0); err != nil {
 				return err
 			}
-			summary, err := server.blockHistory.Get(ref.Block.Slot)
-			if errors.Is(err, blockhistory.ErrNotAvailable) || errors.Is(err, blockhistory.ErrSlotSkipped) {
-				continue
-			}
+			summary, canonical, err := server.canonicalHistorySummary(ref.Block)
 			if err != nil {
 				return err
 			}
-			hash, err := solana.HashFromBase58(summary.Blockhash)
-			if err != nil {
-				return transactionhistory.ErrUnavailable
-			}
-			if [32]byte(hash) != ref.Block.Blockhash {
+			if !canonical {
 				continue
 			}
 			previous, err := solana.HashFromBase58(summary.PreviousBlockhash)

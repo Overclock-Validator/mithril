@@ -263,12 +263,8 @@ func (capture *transactionResultCapture) finish(tx *solana.Transaction, result *
 			capture.err = txstatus.ErrResultInput
 			return
 		}
-		if result.ErrorType == TransactionErrorInstructionError && result.InstructionError != nil && len(result.InstructionError.Error()) > metadataErrorTextLimit {
-			capture.err = txstatus.ErrResultInput
-			return
-		}
 		var err error
-		encoded, err = json.Marshal(result)
+		encoded, err = result.marshalJSON(metadataErrorTextLimit)
 		if err != nil || len(encoded) > txstatus.MaxResultErrorBytes {
 			capture.err = txstatus.ErrResultInput
 			return

@@ -198,21 +198,14 @@ func (server *RpcServer) selectTransactionHistoryRef(refs []transactionhistory.R
 	var result blockhistory.Record
 	var selected *transactionhistory.Ref
 	for _, ref := range refs {
-		if ref.Block.Slot > bank.Slot || ref.Block.Slot > server.acctsDb.DurableThrough() {
+		if ref.Block.Slot > bank.Slot || ref.Block.Slot > stamp.durable {
 			continue
 		}
-		summary, err := server.blockHistory.Get(ref.Block.Slot)
-		if errors.Is(err, blockhistory.ErrNotAvailable) || errors.Is(err, blockhistory.ErrSlotSkipped) {
-			continue
-		}
+		summary, canonical, err := server.canonicalHistorySummary(ref.Block)
 		if err != nil {
 			return blockhistory.Record{}, nil, err
 		}
-		hash, err := solana.HashFromBase58(summary.Blockhash)
-		if err != nil {
-			return blockhistory.Record{}, nil, transactionhistory.ErrUnavailable
-		}
-		if [32]byte(hash) != ref.Block.Blockhash {
+		if !canonical {
 			continue
 		}
 		if selected != nil {

@@ -282,12 +282,7 @@ func (r *ReadSnapshot) BlockHeader(id BlockID) (BlockHeader, error) {
 	if err != nil {
 		return BlockHeader{}, err
 	}
-	return BlockHeader{
-		ID: c.block.ID, ParentSlot: c.block.ParentSlot,
-		PreviousBlockhash: c.block.PreviousBlockhash, Bankhash: c.block.Bankhash,
-		ParentBankhash: c.block.ParentBankhash, CaptureVersion: c.block.CaptureVersion,
-		TransactionCount: c.count,
-	}, nil
+	return completionHeader(c), nil
 }
 
 // Block returns owned records only after validating the complete ordered block.
@@ -331,12 +326,7 @@ func (r *ReadSnapshot) SignatureRefs(signature [64]byte) ([]Ref, error) {
 // the presence of unrelated bodies. Block validates the whole block. Both use
 // the same immutable payload when successful; neither chooses a canonical fork.
 func (r *ReadSnapshot) Transaction(ref Ref) (Record, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.db == nil {
-		return Record{}, ErrClosed
-	}
-	return readTransaction(r.db, ref, r.store.limits, true)
+	return r.TransactionWithBudget(context.Background(), ref, nil)
 }
 
 func readCompletion(snapshot *pebble.Snapshot, id BlockID, limits Limits) (completion, error) {
@@ -353,11 +343,6 @@ func checkReferenceValue(want, value []byte, headerDigest [32]byte) error {
 		return ErrUnavailable
 	}
 	return nil
-}
-
-func readTransaction(snapshot *pebble.Snapshot, ref Ref, limits Limits, owned bool) (Record, error) {
-	record, _, err := readTransactionWithBudget(context.Background(), snapshot, ref, limits, owned, nil)
-	return record, err
 }
 
 func scanBlock(snapshot *pebble.Snapshot, id BlockID, limits Limits, visit func(Ref, Record) error) (completion, error) {

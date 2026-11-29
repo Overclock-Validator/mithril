@@ -93,6 +93,23 @@ func (server *RpcServer) acquireTransactionHistory(ctx context.Context) (*transa
 	return snapshot, release, nil
 }
 
+// canonicalHistorySummary distinguishes an absent or orphaned record from a
+// damaged canonical summary. The caller controls the publication fence.
+func (server *RpcServer) canonicalHistorySummary(id transactionhistory.BlockID) (blockhistory.Record, bool, error) {
+	summary, err := server.blockHistory.Get(id.Slot)
+	if errors.Is(err, blockhistory.ErrNotAvailable) || errors.Is(err, blockhistory.ErrSlotSkipped) {
+		return blockhistory.Record{}, false, nil
+	}
+	if err != nil {
+		return blockhistory.Record{}, false, err
+	}
+	hash, err := solana.HashFromBase58(summary.Blockhash)
+	if err != nil {
+		return blockhistory.Record{}, false, transactionhistory.ErrUnavailable
+	}
+	return summary, [32]byte(hash) == id.Blockhash, nil
+}
+
 // selectTransactionHistoryBlock reuses the published durable branch. A history
 // completion record or an AccountsDB bankhash alone does not choose that branch.
 // Optional storage reads stay outside the recovery gate. Selection is fenced
