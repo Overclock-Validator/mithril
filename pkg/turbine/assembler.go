@@ -1840,7 +1840,7 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 		var refs *StreamAccountRefs
 		var reused bool
 		if timings != nil && len(timings.retained) > 0 {
-			refs, reused = mergeStreamAccountRefs(timings.retained)
+			refs, reused = mergeStreamAccountRefs(timings.retained, len(blk.Transactions))
 		}
 		if !reused {
 			refs = SummarizeAccountRefs(blk.Transactions)

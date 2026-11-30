@@ -67,8 +67,10 @@ func SummarizeAccountRefs(txs []*solana.Transaction) *StreamAccountRefs {
 // mergeStreamAccountRefs combines already-summarized prefetched batches into a
 // single block-level StreamAccountRefs without re-walking transactions or
 // re-allocating per-lookup index slices. Returns (nil, false) if any retained
-// batch with transactions lacks a precomputed summary.
-func mergeStreamAccountRefs(batches []*prefetchedShredBatch) (*StreamAccountRefs, bool) {
+// batch with transactions lacks a precomputed summary. A batch decoded at
+// completion instead of by the prefetch pool has no transaction view, so the
+// summaries must also account for all of the block's transactions.
+func mergeStreamAccountRefs(batches []*prefetchedShredBatch, transactions int) (*StreamAccountRefs, bool) {
 	if len(batches) == 0 {
 		return nil, false
 	}
@@ -83,13 +85,14 @@ func mergeStreamAccountRefs(batches []*prefetchedShredBatch) (*StreamAccountRefs
 			return nil, false
 		}
 		nonEmpty++
+		transactions -= len(batch.transactions)
 		single = batch.refs
 		keysN += len(batch.refs.Keys)
 		progsN += len(batch.refs.Programs)
 		tablesN += len(batch.refs.Tables)
 		lookupsN += len(batch.refs.Lookups)
 	}
-	if nonEmpty == 0 {
+	if nonEmpty == 0 || transactions != 0 {
 		return nil, false
 	}
 	if nonEmpty == 1 {

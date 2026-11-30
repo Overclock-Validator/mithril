@@ -95,3 +95,14 @@ func takeFinalCertPrefetch(slot uint64, raw []byte, epoch uint64, material *vote
 	}
 	return p.validated, true
 }
+
+// nearReplay reports whether slot is close enough to the replay frontier for
+// its footer's certificates to be checked as the footer decodes. During
+// catch-up blocks decode hundreds of slots ahead of replay; their footers would
+// displace the few prefetches kept, the one final certificate first, so those
+// blocks wait for the replay queue's own offer.
+func nearReplay(slot, frontier uint64) bool {
+	return slot > frontier && slot-frontier <= footerPrefetchAhead
+}
+
+const footerPrefetchAhead = 2
