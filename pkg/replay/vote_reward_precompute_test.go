@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
@@ -173,8 +174,7 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 			if preJob != nil {
 				preJob.buildFastInstallTables()
 			}
-			pendingVotePrecompute.Store(preJob)
-			defer pendingVotePrecompute.Store(nil)
+			tail.votePrecompute = &voteRewardPrecomputeState{pending: preJob}
 			var versions votePublicationVersions
 			lr, cnt, leaderHit, err := applyVoteAccountUpdates(slotCtx, &voteAccountUpdate{
 				versions:              &versions,
@@ -216,4 +216,44 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 
 	t.Run("all_clean", func(t *testing.T) { runCase(t, false) })
 	t.Run("same_slot_tx_dirty_vote", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestVotePrecomputeBoundsWorkAfterTakeAndClose(t *testing.T) {
+	enabled := voteRewardPrecomputeEnabled
+	voteRewardPrecomputeEnabled = true
+	defer func() { voteRewardPrecomputeEnabled = enabled }()
+	prev := cachedAlpenglowMigrationEpoch.Swap(1)
+	defer cachedAlpenglowMigrationEpoch.Store(prev)
+
+	done := make(chan struct{})
+	job := &voteRewardPrecomputeJob{slot: 11, done: done}
+	state := &voteRewardPrecomputeState{pending: job, active: done}
+	tail := &unrootedTail{tipSlot: 10, votePrecompute: state}
+	other := &voteRewardPrecomputeState{}
+	require.Nil(t, other.take(11))
+	require.Same(t, job, state.take(11))
+	offer := func() {
+		offerVoteRewardPrecomputeFromFooter(11, 10, 1, 1, []byte{1}, nil, nil, tail, &sealevel.SysvarEpochSchedule{})
+	}
+	offer()
+	require.Nil(t, state.take(11))
+	closed := make(chan struct{})
+	go func() {
+		state.close()
+		close(closed)
+	}()
+	require.Eventually(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.closed
+	}, time.Second, time.Millisecond)
+	select {
+	case <-closed:
+		t.Fatal("shutdown returned before vote precompute finished")
+	default:
+	}
+	close(done)
+	<-closed
+	offer()
+	require.Nil(t, state.take(11))
 }
