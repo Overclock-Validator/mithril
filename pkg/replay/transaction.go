@@ -165,8 +165,8 @@ func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]s
 		writableForAcct = make([]bool, nAccts)
 	}
 
-	// Compute firstIndex per account slot (exact parity with map[PublicKey]).
-	if nAccts <= 64 {
+	// Compute firstIndex per account slot in O(N) via stack open-addressing table.
+	if nAccts <= 8 {
 		for i := 0; i < nAccts; i++ {
 			fi := uint64(i)
 			pk := txAcctMetas[i].PublicKey
@@ -177,6 +177,26 @@ func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]s
 				}
 			}
 			firstIdx[i] = fi
+		}
+	} else if nAccts <= 64 {
+		var tab [128]uint8 // stores firstIdx+1 (0 = empty)
+		for i := 0; i < nAccts; i++ {
+			pk := txAcctMetas[i].PublicKey
+			h := (binary.LittleEndian.Uint64(pk[0:8]) ^ binary.LittleEndian.Uint64(pk[24:32])) * 0x9e3779b97f4a7c15
+			pos := (h >> 57) & 127
+			for {
+				e := tab[pos]
+				if e == 0 {
+					tab[pos] = uint8(i + 1)
+					firstIdx[i] = uint64(i)
+					break
+				}
+				if txAcctMetas[e-1].PublicKey == pk {
+					firstIdx[i] = uint64(e - 1)
+					break
+				}
+				pos = (pos + 1) & 127
+			}
 		}
 	} else {
 		seen := make(map[solana.PublicKey]uint64, nAccts)
@@ -331,6 +351,7 @@ func handleModifiedAccounts(slotCtx *sealevel.SlotCtx, execCtx *sealevel.Executi
 	if err := accounts.SetTransactionAccounts(slotCtx.Accounts, transactionAccounts.Accounts, transactionAccounts.Touched); err != nil {
 		panic(fmt.Sprintf("unable to publish transaction account states: %s", err))
 	}
+	transactionAccounts.ReleaseReplacedPooledBufs()
 	slotCtx.RecordModifiedAccountStates(transactionAccounts.Accounts, transactionAccounts.Touched)
 
 	// Record touched stats for clone optimization profiling
@@ -976,10 +997,16 @@ func processTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, 
 			return nil, processTransactionComputeUnits(execCtx), txErr.InstructionError
 
 		case TransactionErrorInstructionError:
+			if execCtx != nil && execCtx.TransactionContext != nil {
+				execCtx.TransactionContext.Accounts.ReleaseFailedPooledBufs()
+			}
 			txFeeInfo, err := handleFailedTxWithTimings(slotCtx, tx, instrs, computeBudgetLimits, txErr.InstructionError, nil, timings)
 			return txFeeInfo, processTransactionComputeUnits(execCtx), err
 
 		case TransactionErrorInsufficientFundsForRent:
+			if execCtx != nil && execCtx.TransactionContext != nil {
+				execCtx.TransactionContext.Accounts.ReleaseFailedPooledBufs()
+			}
 			txFeeInfo, err := handleFailedTxWithTimings(slotCtx, tx, instrs, computeBudgetLimits, nil, txErr.InstructionError, timings)
 			return txFeeInfo, processTransactionComputeUnits(execCtx), err
 

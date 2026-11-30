@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
 	"net"
@@ -283,9 +284,9 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 		if tx.Message.GetVersion() != solana.MessageVersionV0 {
 			continue
 		}
-
-		for _, addrTableKey := range tx.Message.GetAddressTableLookups().GetTableIDs() {
-			tables[addrTableKey] = nil
+		lookups := tx.Message.AddressTableLookups
+		for i := range lookups {
+			tables[lookups[i].AccountKey] = nil
 		}
 	}
 	if len(tables) == 0 {
@@ -296,7 +297,15 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 	for t := range tables {
 		tablesSlice = append(tablesSlice, t)
 	}
-	accts, err := accountsDb.GetAccountsBatch(context.Background(), block.Slot, tablesSlice)
+	var accts []*accounts.Account
+	var err error
+	if sharedSrc, ok := accountsDb.(interface {
+		GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+	}); ok {
+		accts, err = sharedSrc.GetAccountsBatchShared(context.Background(), block.Slot, tablesSlice)
+	} else {
+		accts, err = accountsDb.GetAccountsBatch(context.Background(), block.Slot, tablesSlice)
+	}
 	if err != nil {
 		return err
 	}
@@ -377,41 +386,180 @@ func ResolveAddrTableLookupsForTx(ctx context.Context, accountsDb *accountsdb.Ac
 const transactionPublicationNonTransactionSlack = 8
 const expectedTouchedAccountsPerTransaction = 2
 
+// Account keys in a block are chosen by its leader, so the table's hash is
+// seeded: with a known one, tens of thousands of keys could share one chain.
+var blockAcctHashSeed = maphash.MakeSeed()
+
+func blockAcctHash(key *solana.PublicKey) uint64 {
+	return maphash.Comparable(blockAcctHashSeed, [32]byte(*key))
+}
+
+type blockAcctDedupeSlot struct {
+	key      solana.PublicKey
+	epoch    uint32
+	writable bool
+}
+
+type blockAcctDeduper struct {
+	slots []blockAcctDedupeSlot
+	epoch uint32
+}
+
+var blockAcctDeduperPool = sync.Pool{
+	New: func() any {
+		return &blockAcctDeduper{slots: make([]blockAcctDedupeSlot, 4096)}
+	},
+}
+
+func (d *blockAcctDeduper) reset(minEntries int) {
+	want := 256
+	for want < minEntries*2 {
+		want <<= 1
+	}
+	if len(d.slots) < want {
+		d.slots = make([]blockAcctDedupeSlot, want)
+		d.epoch = 1
+		return
+	}
+	d.epoch++
+	if d.epoch == 0 {
+		clear(d.slots)
+		d.epoch = 1
+	}
+}
+
+func (d *blockAcctDeduper) grow() {
+	old := d.slots
+	oldEpoch := d.epoch
+	newLen := len(old) * 2
+	next := make([]blockAcctDedupeSlot, newLen)
+	mask := uint64(newLen - 1)
+	for i := range old {
+		if old[i].epoch != oldEpoch {
+			continue
+		}
+		k := old[i].key
+		h := blockAcctHash(&k)
+		pos := h & mask
+		for next[pos].epoch == 1 {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = blockAcctDedupeSlot{key: k, epoch: 1, writable: old[i].writable}
+	}
+	d.slots = next
+	d.epoch = 1
+}
+
+func (d *blockAcctDeduper) insertKey(pk solana.PublicKey, writable bool, pubkeys *[]solana.PublicKey, writableCount *int) {
+	if len(*pubkeys) >= len(d.slots)/2 {
+		d.grow()
+	}
+	slots := d.slots
+	mask := uint64(len(slots) - 1)
+	epoch := d.epoch
+	h := blockAcctHash(&pk)
+	pos := h & mask
+	for {
+		s := &slots[pos]
+		if s.epoch != epoch {
+			s.key = pk
+			s.epoch = epoch
+			s.writable = writable
+			*pubkeys = append(*pubkeys, pk)
+			if writable {
+				*writableCount++
+			}
+			return
+		}
+		if s.key == pk {
+			if writable && !s.writable {
+				s.writable = true
+				*writableCount++
+			}
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
 func extractAndDedupeBlockAccts(block *b.Block) ([]solana.PublicKey, int) {
 	var numPubkeys int
 	for _, tx := range block.Transactions {
 		numPubkeys += len(tx.Message.AccountKeys)
 	}
-
 	numPubkeys += len(block.UpdatedAccts)
-	pubkeyMap := make(map[solana.PublicKey]bool, numPubkeys)
+	if numPubkeys == 0 {
+		return nil, 0
+	}
+
+	d := blockAcctDeduperPool.Get().(*blockAcctDeduper)
+	estUnique := numPubkeys/2 + 64
+	d.reset(estUnique)
+	pubkeys := make([]solana.PublicKey, 0, min(numPubkeys, estUnique))
+	writableAccountCount := 0
 
 	for _, tx := range block.Transactions {
-		numStaticAccounts, numWritableLookupAccounts := messageAccountLayout(&tx.Message)
-		for idx, pk := range tx.Message.AccountKeys {
-			if messageAccountIsWritable(&tx.Message, idx, numStaticAccounts, numWritableLookupAccounts) {
-				pubkeyMap[pk] = true
-			} else if _, exists := pubkeyMap[pk]; !exists {
-				pubkeyMap[pk] = false
+		msg := &tx.Message
+		keys := msg.AccountKeys
+		nKeys := len(keys)
+		if nKeys == 0 {
+			continue
+		}
+		numStatic, numWritableLookup := messageAccountLayout(msg)
+		hdr := msg.Header
+		numReqSigs := int(hdr.NumRequiredSignatures)
+		numWritableSigned := numReqSigs - int(hdr.NumReadonlySignedAccounts)
+		numWritableUnsignedEnd := numStatic - int(hdr.NumReadonlyUnsignedAccounts)
+		writableLookupEnd := numStatic + numWritableLookup
+
+		slots := d.slots
+		mask := uint64(len(slots) - 1)
+		limit := len(slots) / 2
+		epoch := d.epoch
+
+		for idx := 0; idx < nKeys; idx++ {
+			writable := (idx < numWritableSigned) ||
+				(idx >= numReqSigs && idx < numWritableUnsignedEnd) ||
+				(idx >= numStatic && idx < writableLookupEnd)
+			if len(pubkeys) >= limit {
+				d.grow()
+				slots = d.slots
+				mask = uint64(len(slots) - 1)
+				limit = len(slots) / 2
+				epoch = d.epoch
+			}
+			pk := &keys[idx]
+			h := blockAcctHash(pk)
+			pos := h & mask
+			for {
+				s := &slots[pos]
+				if s.epoch != epoch {
+					s.key = *pk
+					s.epoch = epoch
+					s.writable = writable
+					pubkeys = append(pubkeys, *pk)
+					if writable {
+						writableAccountCount++
+					}
+					break
+				}
+				if s.key == *pk {
+					if writable && !s.writable {
+						s.writable = true
+						writableAccountCount++
+					}
+					break
+				}
+				pos = (pos + 1) & mask
 			}
 		}
 	}
-
 	for _, pk := range block.UpdatedAccts {
-		pubkeyMap[pk] = true
+		d.insertKey(pk, true, &pubkeys, &writableAccountCount)
 	}
-
-	pubkeys := make([]solana.PublicKey, len(pubkeyMap))
-	i := 0
-	writableAccountCount := 0
-	for pk, writable := range pubkeyMap {
-		pubkeys[i] = pk
-		i++
-		if writable {
-			writableAccountCount++
-		}
+	if len(d.slots) <= 65536 {
+		blockAcctDeduperPool.Put(d)
 	}
-
 	return pubkeys, writableAccountCount
 }
 
@@ -648,10 +796,9 @@ func loadBlockAccountsAndUpdateSysvars(
 	numAccts := len(slotAccts)
 	metrics.GlobalBlockReplay.AccountLoader.ParentAccounts = uint64(numAccts)
 	parentAccts := accounts.NewMemAccountsWithLen(uint64(numAccts))
+	parentMap := parentAccts.Map
 	for _, acct := range slotAccts {
-		if err = parentAccts.SetAccountWithoutLock(acct.Key, acct); err != nil {
-			return nil, nil, 0, bankSysvars, err
-		}
+		parentMap[acct.Key] = acct
 	}
 
 	// accts is a branch-local overlay over the pristine parent snapshot; execution
@@ -4483,6 +4630,10 @@ func appendModifiedAccountCopiesWithPrehash(dst []*accounts.Account, slotCtx *se
 	if versions != nil {
 		reused = new([modifiedAccountCopyMaxWorkers]reuseCount)
 	}
+	directMappingFrozen := slotCtx.Replay &&
+		slotCtx.Features != nil &&
+		slotCtx.Features.IsActive(features.VirtualAddressSpaceAdjustments) &&
+		slotCtx.Features.IsActive(features.AccountDataDirectMapping)
 	var claimed atomic.Int64
 	copyRange := func(worker int) {
 		var reusedAccounts, reusedBytes uint64
@@ -4528,7 +4679,18 @@ func appendModifiedAccountCopiesWithPrehash(dst []*accounts.Account, slotCtx *se
 				}
 				var acct *accounts.Account
 				var err error
-				if modifiedAccountCopySplitLarge {
+				if directMappingFrozen {
+					// Under VASA + AccountDataDirectMapping, neither aligned nor unaligned
+					// BPF deserialization aliases SerializedParameterArena into Account.Data,
+					// and replay has joined all slot writers before finalization. Wrap a
+					// frozen header with cap==len instead of cloning every payload.
+					acct, err = slotCtx.GetAccountShared(key)
+					if err == nil {
+						header := *acct
+						header.Data = acct.Data[:len(acct.Data):len(acct.Data)]
+						acct = &header
+					}
+				} else if modifiedAccountCopySplitLarge {
 					// Same copy as GetAccount, with a large account's data copied
 					// in several pieces at once.
 					acct, err = slotCtx.GetAccountShared(key)

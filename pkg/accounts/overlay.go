@@ -159,6 +159,35 @@ func (o *OverlayAccounts) GetAccountByValue(pubkey solana.PublicKey) (*Account, 
 	return GetAccountByValue(o.parent, pubkey)
 }
 
+// GetAccountSharedWithOrigin resolves pubkey and reports whether the returned
+// account came unmodified from a sealed immutable parent MemAccounts snapshot.
+func (o *OverlayAccounts) GetAccountSharedWithOrigin(pubkey solana.PublicKey) (*Account, bool, error) {
+	shard := o.shardForKey(pubkey)
+	if shard.hasDelta.Load() {
+		spinlock.RLock(&shard.mu)
+		acct, ok := shard.delta[pubkey]
+		shard.mu.RUnlock()
+		if ok {
+			return acct, false, nil
+		}
+	}
+	acct, err := GetAccountByValue(o.parent, pubkey)
+	if err != nil {
+		return nil, false, err
+	}
+	if mem, ok := o.parent.(MemAccounts); ok && mem.IsSealed() {
+		return acct, true, nil
+	}
+	return acct, false, nil
+}
+
+func (o *OverlayAccounts) IsParentImmutable(pubkey solana.PublicKey) bool {
+	if mem, ok := o.parent.(MemAccounts); !ok || !mem.IsSealed() {
+		return false
+	}
+	return o.DeltaVersion(pubkey) == nil
+}
+
 func (o *OverlayAccounts) GetAccountWithoutLock(pubkey solana.PublicKey) (*Account, error) {
 	shard := o.shardForKey(pubkey)
 	if acct, ok := shard.delta[pubkey]; ok {

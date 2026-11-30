@@ -31,24 +31,24 @@ func activeLookupTable(acct *accounts.Account, slot uint64, slotHashes sealevel.
 	if acct.Owner != addresses.AddressLookupTableAddr {
 		return nil, &TransactionError{ErrorType: TransactionErrorInvalidAddressLookupTableOwner, InstructionError: TxErrInvalidAddressLookupTableOwner}
 	}
-	table, err := sealevel.UnmarshalAddressLookupTable(acct.Data)
+	meta, addrs, err := sealevel.UnmarshalAddressLookupTableReadOnly(acct.Data)
 	if err != nil {
 		return nil, &TransactionError{ErrorType: TransactionErrorInvalidAddressLookupTableData, InstructionError: TxErrInvalidAddressLookupTableData}
 	}
 	// A deactivated table may be closed at any point, so it is reported as
 	// missing rather than with an error of its own.
-	if table.Meta.Status(slot, slotHashes).Status == sealevel.AddressLookupTableStatusTypeDeactivated {
+	if meta.Status(slot, slotHashes).Status == sealevel.AddressLookupTableStatusTypeDeactivated {
 		return nil, &TransactionError{ErrorType: TransactionErrorAddressLookupTableNotFound, InstructionError: TxErrAddressLookupTableNotFound}
 	}
 
-	activeLen := len(table.Addresses)
-	if slot <= table.Meta.LastExtendedSlot {
-		activeLen = int(table.Meta.LastExtendedSlotStartIndex)
+	activeLen := len(addrs)
+	if slot <= meta.LastExtendedSlot {
+		activeLen = int(meta.LastExtendedSlotStartIndex)
 	}
-	if activeLen > len(table.Addresses) {
+	if activeLen > len(addrs) {
 		return nil, &TransactionError{ErrorType: TransactionErrorInvalidAddressLookupTableData, InstructionError: TxErrInvalidAddressLookupTableData}
 	}
-	return table.Addresses[:activeLen], nil
+	return addrs[:activeLen], nil
 }
 
 // checkLookupIndexes fails with InvalidAddressLookupTableIndex if the lookup
