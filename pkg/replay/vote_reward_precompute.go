@@ -84,7 +84,25 @@ type voteRewardPrecomputeJob struct {
 	writtenCount           int
 }
 
-var pendingVotePrecompute atomic.Pointer[voteRewardPrecomputeJob]
+// One speculative job per replay attempt. A footer that arrives while a job
+// is running can always use the ordinary verified foreground path.
+type voteRewardPrecomputeState struct {
+	mu      sync.Mutex
+	closed  bool
+	active  <-chan struct{}
+	pending *voteRewardPrecomputeJob
+}
+
+func (s *voteRewardPrecomputeState) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.pending = nil
+	active := s.active
+	s.mu.Unlock()
+	if active != nil {
+		<-active
+	}
+}
 
 // offerVoteRewardPrecompute starts background vote-account cloning, VoteState4
 // reward mutation, and fused 1-pass LtHash computation as soon as a block with
@@ -136,8 +154,24 @@ func offerVoteRewardPrecomputeFromFooter(
 		return
 	}
 
-	// Dedupe if already started for this exact (slot, tailVer, certs).
-	if prev := pendingVotePrecompute.Load(); prev != nil &&
+	state := tail.votePrecompute
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return
+	}
+	if state.active != nil {
+		select {
+		case <-state.active:
+		default:
+			return
+		}
+	}
+	// Dedupe a completed job still awaiting consumption.
+	if prev := state.pending; prev != nil &&
 		prev.slot == slot &&
 		prev.tailVersion == tailVer &&
 		prev.shredVersion == shredVersion &&
@@ -161,19 +195,23 @@ func offerVoteRewardPrecomputeFromFooter(
 		migrationEpoch:    migrationEpoch,
 		done:              make(chan struct{}),
 	}
-	pendingVotePrecompute.Store(job)
+	state.pending = job
+	state.active = job.done
 	go runVoteRewardPrecompute(job, tail, epochSchedule)
 }
 
-func takeVoteRewardPrecompute(slot uint64) *voteRewardPrecomputeJob {
-	job := pendingVotePrecompute.Load()
+func (s *voteRewardPrecomputeState) take(slot uint64) *voteRewardPrecomputeJob {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.pending
 	if job == nil || job.slot != slot {
 		return nil
 	}
-	if pendingVotePrecompute.CompareAndSwap(job, nil) {
-		return job
-	}
-	return nil
+	s.pending = nil
+	return job
 }
 
 func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, epochSchedule *sealevel.SysvarEpochSchedule) {
@@ -523,7 +561,7 @@ func tryApplyPrecomputedVoteAccountUpdates(
 	if !ok || ov == nil {
 		return 0, 0, false, nil, false
 	}
-	job := takeVoteRewardPrecompute(u.slot)
+	job := tail.votePrecompute.take(u.slot)
 	if job == nil {
 		return 0, 0, false, nil, false
 	}

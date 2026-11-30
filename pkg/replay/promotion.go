@@ -149,7 +149,8 @@ func normalizeUnrootedState(tail unrootedState) unrootedState {
 // unrootedTail layers an in-RAM UnrootedOverlay over the durable store: reads
 // resolve overlay→durable, commits buffer until rooted slots promote out.
 type unrootedTail struct {
-	overlay *accounts.WorkingSet
+	votePrecompute *voteRewardPrecomputeState
+	overlay        *accounts.WorkingSet
 	// Accessed with sync/atomic. Plain words, as buildRewardsCompletionFoldJob
 	// copies the tail.
 	tipSlot      uint64
@@ -198,19 +199,20 @@ func newUnrootedTail(durable blockAccountSource, committer batchCommitter, haltC
 		batchSlots = defaultFoldBatchSlots
 	}
 	return &unrootedTail{
-		overlay:      accounts.NewWorkingSet(),
-		durable:      durable,
-		committer:    committer,
-		bankhashes:   make(map[uint64][32]byte),
-		batchSlots:   batchSlots,
-		foldMaxBytes: FoldMaxBytes,
-		maxBytes:     WorkingSetMaxBytes,
-		stakeIdxDir:  stakeIdxDir,
-		contexts:     make(map[uint64]*state.ResumeContext),
-		bankSysvars:  make(map[uint64]*sealevel.BankSysvars),
-		epochCaches:  make(map[uint64]*global.EpochCacheSnapshot),
-		forkStates:   make(map[uint64]*replayForkState),
-		haltCap:      haltCap,
+		votePrecompute: new(voteRewardPrecomputeState),
+		overlay:        accounts.NewWorkingSet(),
+		durable:        durable,
+		committer:      committer,
+		bankhashes:     make(map[uint64][32]byte),
+		batchSlots:     batchSlots,
+		foldMaxBytes:   FoldMaxBytes,
+		maxBytes:       WorkingSetMaxBytes,
+		stakeIdxDir:    stakeIdxDir,
+		contexts:       make(map[uint64]*state.ResumeContext),
+		bankSysvars:    make(map[uint64]*sealevel.BankSysvars),
+		epochCaches:    make(map[uint64]*global.EpochCacheSnapshot),
+		forkStates:     make(map[uint64]*replayForkState),
+		haltCap:        haltCap,
 	}
 }
 

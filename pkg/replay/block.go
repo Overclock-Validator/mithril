@@ -2805,6 +2805,7 @@ func ReplayBlocks(
 	}
 	// Work a queued block needs that does not depend on its parent's execution
 	// starts when the block is queued, so it overlaps the blocks ahead of it.
+	defer unrootedTailState.votePrecompute.close()
 	if earlyFooterCertPrefetchEnabled && epochSchedule != nil {
 		// Only the live observer (above) ingests certificates ahead of replay.
 		// Offline replay feeds the engine as it admits each block, so finality
