@@ -93,36 +93,115 @@ type txAccountKeyInfo struct {
 	isProgramID bool
 }
 
-func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]sealevel.Instruction, [][]sealevel.InstructionAccount, []*solana.AccountMeta, error) {
-	instrs := make([]sealevel.Instruction, 0, len(tx.Message.Instructions))
-	instructionAcctsPerInstr := make([][]sealevel.InstructionAccount, 0, len(tx.Message.Instructions))
+// txAccountMetaListFast mirrors tx.AccountMetaList() while allocating a single
+// contiguous []solana.AccountMeta backing array instead of one heap object per
+// account key. Falls back to tx.AccountMetaList() for unresolved versioned txs.
+func txAccountMetaListFast(tx *solana.Transaction) ([]*solana.AccountMeta, error) {
+	m := &tx.Message
+	if m.IsVersioned() && len(m.AddressTableLookups) > 0 && !m.IsResolved() {
+		return tx.AccountMetaList()
+	}
+	keys := m.AccountKeys
+	n := len(keys)
+	numLookups := m.AddressTableLookups.NumLookups()
+	if numLookups > n {
+		return tx.AccountMetaList()
+	}
+	numStatic := n - numLookups
+	numWritableLookups := m.AddressTableLookups.NumWritableLookups()
+	h := m.Header
+	numSigners := int(h.NumRequiredSignatures)
+	if numSigners > numStatic {
+		return tx.AccountMetaList()
+	}
+	numWritableSigned := max(numSigners-int(h.NumReadonlySignedAccounts), 0)
+	numWritableUnsigned := max(numStatic-numSigners-int(h.NumReadonlyUnsignedAccounts), 0)
 
-	// AccountMetaList is relatively expensive and used to be rebuilt once per
-	// instruction by ResolveInstructionAccounts, then once more by the account
-	// loader. Build it once and share it with both parsing and loading.
-	txAcctMetas, err := tx.AccountMetaList()
+	vals := make([]solana.AccountMeta, n)
+	out := make([]*solana.AccountMeta, n)
+	for i := 0; i < n; i++ {
+		var writable bool
+		if i >= numStatic {
+			writable = i-numStatic < numWritableLookups
+		} else if i >= numSigners {
+			writable = i-numSigners < numWritableUnsigned
+		} else {
+			writable = i < numWritableSigned
+		}
+		vals[i] = solana.AccountMeta{
+			PublicKey:  keys[i],
+			IsSigner:   i < numSigners,
+			IsWritable: writable,
+		}
+		out[i] = &vals[i]
+	}
+	return out, nil
+}
+
+func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]sealevel.Instruction, [][]sealevel.InstructionAccount, []*solana.AccountMeta, error) {
+	numInstrs := len(tx.Message.Instructions)
+	instrs := make([]sealevel.Instruction, 0, numInstrs)
+	instructionAcctsPerInstr := make([][]sealevel.InstructionAccount, 0, numInstrs)
+
+	txAcctMetas, err := txAccountMetaListFast(tx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	keyInfo := make(map[solana.PublicKey]txAccountKeyInfo, len(txAcctMetas))
-	for idx, acctMeta := range txAcctMetas {
-		if _, exists := keyInfo[acctMeta.PublicKey]; !exists {
-			keyInfo[acctMeta.PublicKey] = txAccountKeyInfo{firstIndex: uint64(idx)}
+	nAccts := len(txAcctMetas)
+	var firstIdxStack [64]uint64
+	var isProgStack [64]bool
+	var writableStack [64]bool
+	var firstIdx []uint64
+	var isProg []bool
+	var writableForAcct []bool
+	if nAccts <= len(firstIdxStack) {
+		firstIdx = firstIdxStack[:nAccts]
+		isProg = isProgStack[:nAccts]
+		writableForAcct = writableStack[:nAccts]
+	} else {
+		firstIdx = make([]uint64, nAccts)
+		isProg = make([]bool, nAccts)
+		writableForAcct = make([]bool, nAccts)
+	}
+
+	// Compute firstIndex per account slot (exact parity with map[PublicKey]).
+	if nAccts <= 64 {
+		for i := 0; i < nAccts; i++ {
+			fi := uint64(i)
+			pk := txAcctMetas[i].PublicKey
+			for j := 0; j < i; j++ {
+				if txAcctMetas[j].PublicKey == pk {
+					fi = uint64(j)
+					break
+				}
+			}
+			firstIdx[i] = fi
+		}
+	} else {
+		seen := make(map[solana.PublicKey]uint64, nAccts)
+		for i, am := range txAcctMetas {
+			if prev, ok := seen[am.PublicKey]; ok {
+				firstIdx[i] = prev
+			} else {
+				seen[am.PublicKey] = uint64(i)
+				firstIdx[i] = uint64(i)
+			}
 		}
 	}
 
 	// "write-demote" program IDs unless the upgradeable loader is present
 	// in the transaction.
+	totalInstrAccts := 0
 	for _, compiledInstr := range tx.Message.Instructions {
-		if int(compiledInstr.ProgramIDIndex) >= len(tx.Message.AccountKeys) {
+		pidIdx := int(compiledInstr.ProgramIDIndex)
+		if pidIdx >= len(tx.Message.AccountKeys) || pidIdx >= nAccts {
 			return nil, nil, nil, TxErrSanitizeFailure
 		}
-		pid := tx.Message.AccountKeys[compiledInstr.ProgramIDIndex]
-		info := keyInfo[pid]
-		info.isProgramID = true
-		keyInfo[pid] = info
+		isProg[firstIdx[pidIdx]] = true
+		totalInstrAccts += len(compiledInstr.Accounts)
 	}
+
 	upgradeableLoaderPresent := false
 	for _, key := range tx.Message.AccountKeys {
 		if key == a.BpfLoaderUpgradeableAddr {
@@ -132,46 +211,55 @@ func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]s
 	}
 	demoteProgramIDs := !upgradeableLoaderPresent
 
-	for _, compiledInstr := range tx.Message.Instructions {
-		programId, err := tx.ResolveProgramIDIndex(compiledInstr.ProgramIDIndex)
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	// Precompute effective instruction writability once per account slot.
+	for i, am := range txAcctMetas {
+		writableForAcct[i] = isWritableForInstr(am, isProg[firstIdx[i]], demoteProgramIDs, f)
+	}
 
-		acctMetas := make([]sealevel.AccountMeta, len(compiledInstr.Accounts))
-		instructionAccts := make([]sealevel.InstructionAccount, len(compiledInstr.Accounts))
+	// Batch-allocate instruction AccountMeta and InstructionAccount backing slices.
+	allAcctMetas := make([]sealevel.AccountMeta, totalInstrAccts)
+	allInstrAccts := make([]sealevel.InstructionAccount, totalInstrAccts)
+	cursor := 0
+
+	for _, compiledInstr := range tx.Message.Instructions {
+		programId := tx.Message.AccountKeys[compiledInstr.ProgramIDIndex]
+
+		n := len(compiledInstr.Accounts)
+		acctMetas := allAcctMetas[cursor : cursor+n : cursor+n]
+		instructionAccts := allInstrAccts[cursor : cursor+n : cursor+n]
+		cursor += n
+
 		for instrAcctIdx, acctIdx := range compiledInstr.Accounts {
-			if int(acctIdx) >= len(txAcctMetas) {
+			if int(acctIdx) >= nAccts {
 				return nil, nil, nil, TxErrSanitizeFailure
 			}
 
 			am := txAcctMetas[acctIdx]
-			info := keyInfo[am.PublicKey]
-			acctMeta := sealevel.AccountMeta{
+			fi := firstIdx[acctIdx]
+			w := writableForAcct[acctIdx]
+			acctMetas[instrAcctIdx] = sealevel.AccountMeta{
 				Pubkey:     am.PublicKey,
 				IsSigner:   am.IsSigner,
-				IsWritable: isWritableForInstr(am, info.isProgramID, demoteProgramIDs, f),
+				IsWritable: w,
 			}
-			acctMetas[instrAcctIdx] = acctMeta
 
 			idxInCallee := uint64(instrAcctIdx)
 			for previousIdx := 0; previousIdx < instrAcctIdx; previousIdx++ {
-				if instructionAccts[previousIdx].IndexInTransaction == info.firstIndex {
+				if instructionAccts[previousIdx].IndexInTransaction == fi {
 					idxInCallee = uint64(previousIdx)
 					break
 				}
 			}
 			instructionAccts[instrAcctIdx] = sealevel.InstructionAccount{
-				IndexInTransaction: info.firstIndex,
-				IndexInCaller:      info.firstIndex,
+				IndexInTransaction: fi,
+				IndexInCaller:      fi,
 				IndexInCallee:      idxInCallee,
-				IsSigner:           acctMeta.IsSigner,
-				IsWritable:         acctMeta.IsWritable,
+				IsSigner:           am.IsSigner,
+				IsWritable:         w,
 			}
 		}
 
-		instr := sealevel.Instruction{Accounts: acctMetas, ProgramId: programId, Data: compiledInstr.Data}
-		instrs = append(instrs, instr)
+		instrs = append(instrs, sealevel.Instruction{Accounts: acctMetas, ProgramId: programId, Data: compiledInstr.Data})
 		instructionAcctsPerInstr = append(instructionAcctsPerInstr, instructionAccts)
 	}
 

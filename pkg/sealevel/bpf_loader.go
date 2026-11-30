@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -566,15 +567,66 @@ func copiedAccountDataOnWrite(execCtx *ExecutionCtx, acct *BorrowedAccount, rese
 	}
 }
 
-func directMappedAccountData(execCtx *ExecutionCtx, acct *BorrowedAccount, reserved uint64) ([]byte, bool, func(*sbpf.InputRegion, uint64) error, error) {
-	canChange := acct.DataCanBeChanged(execCtx.Features) == nil
+// directMappedInputOnWrite is a static (zero-closure) callback installed on
+// VMOpts.InputOnWrite for executeLoadedProgram so serializeParametersAligned
+// does not allocate a per-account onWrite closure on the heap.
+func directMappedInputOnWrite(vmCtx any, region *sbpf.InputRegion, requestedLen uint64) error {
+	if !region.CanWrite {
+		return InstrErrReadonlyDataModified
+	}
+	if requestedLen > region.AddressSpaceReserved {
+		return InstrErrInvalidRealloc
+	}
+
+	execCtx := vmCtx.(*ExecutionCtx)
+	txCtx := execCtx.TransactionContext
+	touchedAcct, err := txCtx.Accounts.Touch(region.TxAccountIdx)
+	if err != nil {
+		return err
+	}
+
+	oldLen := uint64(len(touchedAcct.Data))
+	if requestedLen > oldLen {
+		newLen := maxAccountDataLengthForWrite(txCtx, oldLen, region.AddressSpaceReserved)
+		txCtx.AccountsResizeDelta = (txCtx.AccountsResizeDelta + int64(newLen)) - int64(oldLen)
+		touchedAcct.Resize(newLen, 0)
+	}
+
+	region.Data = touchedAcct.Data
+	region.RegionSize = uint64(len(touchedAcct.Data))
+	region.Writable = true
+	if requestedLen > region.RegionSize {
+		return InstrErrInvalidRealloc
+	}
+	return nil
+}
+
+func directMappedAccountDataFast(execCtx *ExecutionCtx, acct *BorrowedAccount) ([]byte, bool, bool, error) {
 	data := acct.Data()
+	if acct.DataCanBeChanged(execCtx.Features) != nil {
+		return data, false, false, nil
+	}
+	writable := false
+	if acct.TxCtx != nil && int(acct.IndexInTransaction) < len(acct.TxCtx.Accounts.Shared) && !acct.TxCtx.Accounts.Shared[acct.IndexInTransaction] {
+		touchedAcct, err := acct.TxCtx.Accounts.Touch(acct.IndexInTransaction)
+		if err != nil {
+			return nil, false, false, err
+		}
+		acct.Account = touchedAcct
+		data = touchedAcct.Data
+		writable = true
+	}
+	return data, writable, true, nil
+}
+
+func directMappedAccountData(execCtx *ExecutionCtx, acct *BorrowedAccount, reserved uint64) ([]byte, bool, func(*sbpf.InputRegion, uint64) error, error) {
+	data := acct.Data()
+	if acct.DataCanBeChanged(execCtx.Features) != nil {
+		return data, false, nil, nil
+	}
 	writable := false
 
 	onWrite := func(region *sbpf.InputRegion, requestedLen uint64) error {
-		if !canChange {
-			return InstrErrReadonlyDataModified
-		}
 		if requestedLen > reserved {
 			return InstrErrInvalidRealloc
 		}
@@ -601,23 +653,58 @@ func directMappedAccountData(execCtx *ExecutionCtx, acct *BorrowedAccount, reser
 		return nil
 	}
 
-	if canChange {
-		if acct.TxCtx != nil && int(acct.IndexInTransaction) < len(acct.TxCtx.Accounts.Shared) && !acct.TxCtx.Accounts.Shared[acct.IndexInTransaction] {
-			touchedAcct, err := acct.TxCtx.Accounts.Touch(acct.IndexInTransaction)
-			if err != nil {
-				return nil, false, nil, err
-			}
-			acct.Account = touchedAcct
-			data = touchedAcct.Data
-			writable = true
+	if acct.TxCtx != nil && int(acct.IndexInTransaction) < len(acct.TxCtx.Accounts.Shared) && !acct.TxCtx.Accounts.Shared[acct.IndexInTransaction] {
+		touchedAcct, err := acct.TxCtx.Accounts.Touch(acct.IndexInTransaction)
+		if err != nil {
+			return nil, false, nil, err
 		}
-		return data, writable, onWrite, nil
+		acct.Account = touchedAcct
+		data = touchedAcct.Data
+		writable = true
 	}
+	return data, writable, onWrite, nil
+}
 
-	return data, false, nil, nil
+func dropSerializeAccts(accts []serializeAcct) {
+	for i := range accts {
+		if accts[i].acct != nil {
+			accts[i].acct.Drop()
+			accts[i].acct = nil
+		}
+	}
+}
+
+type vmExecScratch struct {
+	interpreter sbpf.Interpreter
+	opts        sbpf.VMOpts
+	accts       []serializeAcct
+	metas       []serializedAcctMetadata
+	regions     []sbpf.InputRegion
+}
+
+var vmExecPool = sync.Pool{
+	New: func() any {
+		return &vmExecScratch{
+			accts:   make([]serializeAcct, 0, 64),
+			metas:   make([]serializedAcctMetadata, 0, 64),
+			regions: make([]sbpf.InputRegion, 0, 129),
+		}
+	},
+}
+
+func releaseVMExecScratch(execCtx *ExecutionCtx, sc *vmExecScratch, inputRegions []sbpf.InputRegion) {
+	execCtx.serializedAccountMetadataStack = execCtx.serializedAccountMetadataStack[:len(execCtx.serializedAccountMetadataStack)-1]
+	clear(inputRegions)
+	sc.opts = sbpf.VMOpts{}
+	sc.interpreter = sbpf.Interpreter{}
+	vmExecPool.Put(sc)
 }
 
 func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serializedAcctMetadata, []sbpf.InputRegion, error) {
+	return serializeParametersAlignedInto(execCtx, nil, nil, nil, false)
+}
+
+func serializeParametersAlignedInto(execCtx *ExecutionCtx, acctsBuf []serializeAcct, metaBuf []serializedAcctMetadata, regionsBuf []sbpf.InputRegion, useSharedOnWrite bool) ([]byte, uint64, []serializedAcctMetadata, []sbpf.InputRegion, error) {
 	txCtx := execCtx.TransactionContext
 	instrCtx, err := txCtx.CurrentInstructionCtx()
 	if err != nil {
@@ -638,17 +725,16 @@ func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serial
 
 	instrData := instrCtx.Data
 
-	accts := make([]serializeAcct, instrCtx.NumberOfInstructionAccounts())
-	defer func() {
-		for _, sa := range accts {
-			if sa.acct != nil {
-				sa.acct.Drop()
-			}
-		}
-	}()
-	for instrAcctIdx := uint64(0); instrAcctIdx < instrCtx.NumberOfInstructionAccounts(); instrAcctIdx++ {
+	var accts []serializeAcct
+	if cap(acctsBuf) >= int(numIxAccts) {
+		accts = acctsBuf[:numIxAccts]
+	} else {
+		accts = make([]serializeAcct, numIxAccts)
+	}
+	for instrAcctIdx := uint64(0); instrAcctIdx < numIxAccts; instrAcctIdx++ {
 		isDupe, idxInCallee, err := instrCtx.IsInstructionAccountDuplicate(instrAcctIdx)
 		if err != nil {
+			dropSerializeAccts(accts[:instrAcctIdx])
 			return nil, 0, nil, nil, err
 		}
 		if isDupe {
@@ -656,6 +742,7 @@ func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serial
 		} else {
 			acct, err := instrCtx.BorrowInstructionAccount(txCtx, instrAcctIdx)
 			if err != nil {
+				dropSerializeAccts(accts[:instrAcctIdx])
 				return nil, 0, nil, nil, err
 			}
 
@@ -717,12 +804,22 @@ func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serial
 	}
 	serializedData = binary.LittleEndian.AppendUint64(serializedData, uint64(len(accts)))
 
-	accountMetadatas := make([]serializedAcctMetadata, len(accts))
+	var accountMetadatas []serializedAcctMetadata
+	if cap(metaBuf) >= len(accts) {
+		accountMetadatas = metaBuf[:len(accts)]
+	} else {
+		accountMetadatas = make([]serializedAcctMetadata, len(accts))
+	}
 	maskRentEpoch := execCtx.Features.IsActive(features.MaskOutRentEpochInVmSerialization)
 	var inputRegions []sbpf.InputRegion
 	if vasa {
 		// At most one metadata and one data region per account, plus the tail.
-		inputRegions = make([]sbpf.InputRegion, 0, 2*len(accts)+1)
+		need := 2*len(accts) + 1
+		if cap(regionsBuf) >= need {
+			inputRegions = regionsBuf[:0]
+		} else {
+			inputRegions = make([]sbpf.InputRegion, 0, need)
+		}
 	}
 	var regionStart uint64
 	var hostRegionStart uint64
@@ -799,11 +896,33 @@ func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serial
 				dataStart := vmAcctOffset + 88
 				appendVasaMetadataRegion(&inputRegions, regionStart, dataStart, hostRegionStart)
 				if directMapping {
-					data, writable, onWrite, err := directMappedAccountData(execCtx, borrowedAcct, reserved)
-					if err != nil {
-						return nil, 0, nil, nil, err
+					if useSharedOnWrite {
+						data, writable, canWrite, err := directMappedAccountDataFast(execCtx, borrowedAcct)
+						if err != nil {
+							dropSerializeAccts(accts)
+							return nil, 0, nil, nil, err
+						}
+						if reserved != 0 {
+							inputRegions = append(inputRegions, sbpf.InputRegion{
+								Offset:               dataStart,
+								HostOffset:           0,
+								RegionSize:           dataLen,
+								AddressSpaceReserved: reserved,
+								Writable:             writable,
+								AccountIndex:         int(acct.indexOfAcct),
+								Data:                 data,
+								TxAccountIdx:         borrowedAcct.IndexInTransaction,
+								CanWrite:             canWrite,
+							})
+						}
+					} else {
+						data, writable, onWrite, err := directMappedAccountData(execCtx, borrowedAcct, reserved)
+						if err != nil {
+							dropSerializeAccts(accts)
+							return nil, 0, nil, nil, err
+						}
+						appendVasaAccountDataRegion(&inputRegions, dataStart, 0, dataLen, reserved, writable, int(acct.indexOfAcct), data, onWrite)
 					}
-					appendVasaAccountDataRegion(&inputRegions, dataStart, 0, dataLen, reserved, writable, int(acct.indexOfAcct), data, onWrite)
 					hostRegionStart = uint64(l) + 88 + (bpfAlignOfU128 - alignmentOffset)
 				} else {
 					appendVasaAccountDataRegion(&inputRegions, dataStart, uint64(l)+88, dataLen, reserved, accountDataRegionWritable(borrowedAcct, execCtx.Features), int(acct.indexOfAcct), nil, copiedAccountDataOnWrite(execCtx, borrowedAcct, reserved))
@@ -862,6 +981,8 @@ func serializeParametersAligned(execCtx *ExecutionCtx) ([]byte, uint64, []serial
 		appendVasaMetadataRegion(&inputRegions, regionStart, virtualOffset, hostRegionStart)
 	}
 
+	dropSerializeAccts(accts)
+
 	// sanity check for expected len vs. serialized data size
 	if uint64(len(serializedData)) != size {
 		panic(fmt.Sprintf("mismatch between serialized data and expected length: len(serializedData) = %d, expected size = %d", uint64(len(serializedData)), size))
@@ -897,7 +1018,6 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 			if err != nil {
 				return err
 			}
-			defer borrowedAcct.Drop()
 
 			off += 1                      // is_signer
 			off += 1                      // is_writable
@@ -906,6 +1026,7 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 			off += solana.PublicKeyLength // key
 
 			if uint64(len(parameterBytes)) < (off + solana.PublicKeyLength) {
+				borrowedAcct.Drop()
 				return InstrErrInvalidArgument
 			}
 
@@ -913,6 +1034,7 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 			off += solana.PublicKeyLength // owner
 
 			if uint64(len(parameterBytes)) < (off + 8) {
+				borrowedAcct.Drop()
 				return InstrErrInvalidArgument
 			}
 			lamports := binary.LittleEndian.Uint64(parameterBytes[off:])
@@ -920,12 +1042,14 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 			if borrowedAcct.Lamports() != lamports {
 				err = borrowedAcct.SetLamports(lamports, execCtx.Features)
 				if err != nil {
+					borrowedAcct.Drop()
 					return err
 				}
 			}
 			off += 8 // lamports
 
 			if uint64(len(parameterBytes)) < (off + 8) {
+				borrowedAcct.Drop()
 				return InstrErrInvalidArgument
 			}
 			postLen := binary.LittleEndian.Uint64(parameterBytes[off:])
@@ -933,16 +1057,16 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 
 			if safemath.SaturatingSubU64(postLen, preLen) > MaxPermittedDataIncrease ||
 				postLen > MaxPermittedDataLength {
-				//mlog.Log.Debugf("preLen = %d, postLen = %d, max increase = %d", preLen, postLen, MaxPermittedDataIncrease)
+				borrowedAcct.Drop()
 				return InstrErrInvalidRealloc
 			}
 
-			//alignmentMask := uint64(7) // (alignment - 1)
 			alignmentOffset := util.AlignUp(preLen, 8) - preLen
 
 			var data []byte
 			if !directMapping {
 				if uint64(len(parameterBytes)) < (off + postLen) {
+					borrowedAcct.Drop()
 					return InstrErrInvalidArgument
 				}
 				data = parameterBytes[off : off+postLen]
@@ -955,11 +1079,13 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 				if resizeErr != nil || changedErr != nil {
 					acctBytes := borrowedAcct.Data()
 					if !bytes.Equal(acctBytes, data) {
+						borrowedAcct.Drop()
 						return fmt.Errorf("data cannot be changed, but did anyway")
 					}
 				} else {
 					err = borrowedAcct.SetData(execCtx.Features, data)
 					if err != nil {
+						borrowedAcct.Drop()
 						return err
 					}
 				}
@@ -967,17 +1093,20 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 				if uint64(len(borrowedAcct.Data())) != postLen {
 					err = borrowedAcct.SetDataLength(postLen, execCtx.Features)
 					if err != nil {
+						borrowedAcct.Drop()
 						return err
 					}
 				}
 			} else if borrowedAcct.DataCanBeChanged(execCtx.Features) == nil {
 				err = borrowedAcct.SetData(execCtx.Features, data)
 				if err != nil {
+					borrowedAcct.Drop()
 					return err
 				}
 			} else if uint64(len(borrowedAcct.Data())) != postLen {
 				err = borrowedAcct.SetDataLength(postLen, execCtx.Features)
 				if err != nil {
+					borrowedAcct.Drop()
 					return err
 				}
 			}
@@ -995,9 +1124,11 @@ func deserializeParametersAligned(execCtx *ExecutionCtx, parameterBytes []byte, 
 			if borrowedAcct.Owner() != ownerPk {
 				err = borrowedAcct.SetOwner(execCtx.Features, ownerPk)
 				if err != nil {
+					borrowedAcct.Drop()
 					return err
 				}
 			}
+			borrowedAcct.Drop()
 		}
 	}
 
@@ -1341,6 +1472,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		return err
 	}
 
+	sc := vmExecPool.Get().(*vmExecScratch)
 	var parameterBytes []byte
 	var instrDataOffset uint64
 	var accountMetadatas []serializedAcctMetadata
@@ -1349,26 +1481,31 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 	if isLoaderDeprecated {
 		parameterBytes, instrDataOffset, accountMetadatas, inputRegions, err = serializeParametersUnaligned(execCtx)
 		if err != nil {
+			vmExecPool.Put(sc)
 			return err
 		}
 	} else {
-		parameterBytes, instrDataOffset, accountMetadatas, inputRegions, err = serializeParametersAligned(execCtx)
+		parameterBytes, instrDataOffset, accountMetadatas, inputRegions, err = serializeParametersAlignedInto(execCtx, sc.accts[:0], sc.metas[:0], sc.regions[:0], true)
 		if err != nil {
+			vmExecPool.Put(sc)
 			return err
+		}
+		if cap(accountMetadatas) > cap(sc.metas) {
+			sc.metas = accountMetadatas[:0]
+		}
+		if cap(inputRegions) > cap(sc.regions) {
+			sc.regions = inputRegions[:0]
 		}
 	}
 
 	execCtx.serializedAccountMetadataStack = append(execCtx.serializedAccountMetadataStack, accountMetadatas)
-	defer func() {
-		execCtx.serializedAccountMetadataStack = execCtx.serializedAccountMetadataStack[:len(execCtx.serializedAccountMetadataStack)-1]
-	}()
 
 	var inputDataVaddr uint64
 	if execCtx.Features.IsActive(features.ProvideInstructionDataOffsetInVmR2) {
 		inputDataVaddr = sbpf.VaddrInput + instrDataOffset
 	}
 
-	opts := &sbpf.VMOpts{
+	sc.opts = sbpf.VMOpts{
 		HeapMax:        int(heapSize),
 		Input:          parameterBytes,
 		InputDataVaddr: inputDataVaddr,
@@ -1376,7 +1513,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		// The registry answers from the feature set alone, so the set (and
 		// the count of in-place feature changes, as for cached programs)
 		// identifies it.
-		SyscallsID:   execCtx.Features.Identity(),
+		SyscallsID:   execCtx.Features.ContentID(),
 		SyscallsGen:  features.Mutations(),
 		MaxCU:        int(execCtx.ComputeMeter.Remaining()),
 		ComputeMeter: &execCtx.ComputeMeter,
@@ -1384,18 +1521,19 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		TxSignature:  execCtx.TransactionContext.Signature,
 		ProgramId:    programId,
 		InputRegions: inputRegions,
+		InputOnWrite: directMappedInputOnWrite,
 		DisableStackFrameGaps: execCtx.Features.IsActive(features.VirtualAddressSpaceAdjustments) ||
 			!program.SbpfVersion.StackFrameGaps(),
 	}
 	start := time.Now()
 	if execCtx.Speculative {
-		opts.Cancel = execCtx.SpeculativeCancel
+		sc.opts.Cancel = execCtx.SpeculativeCancel
 	}
-	interpreter := sbpf.NewInterpreter(program, opts)
-	defer interpreter.Finish()
+	sc.interpreter.Init(program, &sc.opts)
 	metrics.GlobalBlockReplay.SbpfInterpreterNew.AddTimingSince(start)
 	start = time.Now()
-	ret, _, runErr := interpreter.Run()
+	ret, _, runErr := sc.interpreter.Run()
+	sc.interpreter.Finish()
 	metrics.GlobalBlockReplay.SbpfInterpreterRun.AddTimingSince(start)
 
 	// Agave depletes the remaining transaction compute budget when the VM
@@ -1423,6 +1561,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		if isLoaderDeprecated {
 			err = deserializeParametersUnaligned(execCtx, parameterBytes, accountMetadatas)
 			if err != nil {
+				releaseVMExecScratch(execCtx, sc, inputRegions)
 				if _, ok := solanaErrCode(err); ok {
 					return err
 				}
@@ -1431,6 +1570,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		} else {
 			err = deserializeParametersAligned(execCtx, parameterBytes, accountMetadatas)
 			if err != nil {
+				releaseVMExecScratch(execCtx, sc, inputRegions)
 				if _, ok := solanaErrCode(err); ok {
 					return err
 				}
@@ -1439,6 +1579,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		}
 	}
 
+	releaseVMExecScratch(execCtx, sc, inputRegions)
 	return normalizeProgramRunErr(runErr)
 }
 
