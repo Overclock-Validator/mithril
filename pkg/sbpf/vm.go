@@ -63,6 +63,7 @@ type VMOpts struct {
 	ComputeMeter   *cu.ComputeMeter
 	Input          []byte // mapped at VaddrInput
 	InputRegions   []InputRegion
+	InputOnWrite   func(vmCtx any, region *InputRegion, requestedLen uint64) error
 	InputDataVaddr uint64 // VM address of instruction data within Input (SIMD-0321)
 	// DisableStackFrameGaps is used by SIMD-0460 virtual address space adjustments.
 	DisableStackFrameGaps bool
@@ -80,6 +81,8 @@ type InputRegion struct {
 	Writable             bool
 	AccountIndex         int
 	Data                 []byte
+	TxAccountIdx         uint64
+	CanWrite             bool
 	OnWrite              func(region *InputRegion, requestedLen uint64) error
 }
 

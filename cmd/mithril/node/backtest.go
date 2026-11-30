@@ -18,6 +18,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/config"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
+	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/Overclock-Validator/mithril/pkg/shredcap"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
@@ -520,7 +521,11 @@ func backtestSettings(man *shredcap.Manifest) [][2]string {
 	}
 	asm := os.Getenv("MITHRIL_SBPF_ASM_LOOP")
 	if asm == "" {
-		asm = "off (unset)"
+		if sbpf.AsmLoopEnabled() {
+			asm = "on (default)"
+		} else {
+			asm = "off (default)"
+		}
 	}
 	return [][2]string{
 		{"commit", getCommit()},

@@ -44,9 +44,13 @@ type Features struct {
 }
 
 type featureSet struct {
-	gates  map[FeatureGate]FeatureActivationInfo
-	active [maxFeatureGates]bool // gates[g].Enabled by g.index, for registered gates
+	gates     map[FeatureGate]FeatureActivationInfo
+	active    [maxFeatureGates]bool // gates[g].Enabled by g.index, for registered gates
+	contentID *contentTag           // kept by Clone, replaced when a set changes
 }
+
+// contentTag has a size, so every new one has an address of its own.
+type contentTag struct{ _ byte }
 
 // mutations counts in-place changes to any Features set. A caller that compared
 // a set earlier can tell, from the same set (Identity) and an unchanged count,
@@ -68,6 +72,7 @@ func (f *Features) Clone() *Features {
 	}
 	maps.Copy(clone.set.gates, f.set.gates)
 	clone.set.active = f.set.active
+	clone.set.contentID = f.set.contentID
 	return clone
 }
 
@@ -78,6 +83,16 @@ func (f *Features) Identity() any {
 		return (*featureSet)(nil)
 	}
 	return f.set
+}
+
+// ContentID returns a comparable ID that clones share while their activations
+// stay the same and that changes whenever a set is changed in place. It is nil,
+// like Identity, for a nil set, and for one nothing was ever set in.
+func (f *Features) ContentID() any {
+	if f == nil || f.set == nil || f.set.contentID == nil {
+		return nil
+	}
+	return f.set.contentID
 }
 
 // Equal reports whether f and other hold the same activations.
@@ -114,6 +129,7 @@ func (f *Features) setFeature(gate FeatureGate, info FeatureActivationInfo) {
 	if gate.index != 0 {
 		f.set.active[gate.index] = info.Enabled
 	}
+	f.set.contentID = new(contentTag)
 	mutations.Add(1)
 }
 

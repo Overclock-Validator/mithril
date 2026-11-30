@@ -23,6 +23,7 @@ import (
 
 // Interpreter implements the SBF core in pure Go.
 type Interpreter struct {
+	program        *Program
 	cancel         *atomic.Bool
 	textVA         uint64
 	textBytes      []byte
@@ -33,6 +34,7 @@ type Interpreter struct {
 	heapBuffer     *byteBuffer
 	input          []byte
 	inputRegions   []InputRegion
+	inputOnWrite   func(vmCtx any, region *InputRegion, requestedLen uint64) error
 	inputDataVaddr uint64
 
 	entry    uint64
@@ -66,9 +68,10 @@ type Interpreter struct {
 	dirtyLo [numFastRegions]uint64
 	dirtyHi [numFastRegions]uint64
 
-	// inputRegionHint is the index inputRegionIndex found last; only a
-	// starting guess, checked before use.
-	inputRegionHint int
+	// inputRegionHint and inputRegionHints cache the last 4 inputRegionIndex
+	// hits (MRU) so multi-account programs avoid binary search on switches.
+	inputRegionHint  int
+	inputRegionHints [3]int
 }
 
 // dirtyRange returns the union of the byte ranges that may have been written
@@ -106,6 +109,14 @@ var (
 // The caller must create a new interpreter object for every new execution.
 // In other words, Run may only be called once per interpreter.
 func NewInterpreter(p *Program, opts *VMOpts) *Interpreter {
+	ip := new(Interpreter)
+	ip.Init(p, opts)
+	return ip
+}
+
+// Init initializes a zero-value Interpreter in place, allowing callers to
+// stack-allocate the Interpreter struct without heap allocation.
+func (ip *Interpreter) Init(p *Program, opts *VMOpts) {
 	var heap []byte
 	var hb *byteBuffer
 	if UsePool {
@@ -122,7 +133,9 @@ func NewInterpreter(p *Program, opts *VMOpts) *Interpreter {
 		heap = newHeap()
 	}
 
-	ip := &Interpreter{
+	rem := opts.ComputeMeter.Remaining()
+	*ip = Interpreter{
+		program:           p,
 		textVA:            p.TextVA,
 		textBytes:         p.TextBytes,
 		text:              p.Text,
@@ -132,6 +145,7 @@ func NewInterpreter(p *Program, opts *VMOpts) *Interpreter {
 		heapBuffer:        hb,
 		input:             opts.Input,
 		inputRegions:      opts.InputRegions,
+		inputOnWrite:      opts.InputOnWrite,
 		inputDataVaddr:    opts.InputDataVaddr,
 		entry:             p.Entrypoint,
 		syscalls:          opts.Syscalls,
@@ -140,8 +154,8 @@ func NewInterpreter(p *Program, opts *VMOpts) *Interpreter {
 		cancel:            opts.Cancel,
 		trace:             opts.Tracer,
 		computeMeter:      opts.ComputeMeter,
-		prevInstrMeter:    opts.ComputeMeter.Remaining(),
-		initialInstrMeter: opts.ComputeMeter.Remaining(),
+		prevInstrMeter:    rem,
+		initialInstrMeter: rem,
 		enableTracing:     opts.EnableTracing,
 		sbpfVersion:       p.SbpfVersion,
 		programId:         opts.ProgramId,
@@ -150,7 +164,6 @@ func NewInterpreter(p *Program, opts *VMOpts) *Interpreter {
 		fastCalls:         p.unshadowedCallTargets(opts.SyscallsID, opts.SyscallsGen, opts.Syscalls),
 	}
 	ip.initRegions()
-	return ip
 }
 
 // initRegions fills the fast-path translation table. Windows that need the
@@ -173,6 +186,7 @@ func (ip *Interpreter) initRegions() {
 			r.gapBit = StackFrameSize
 			r.gapMask = GapMask
 		}
+		r.fullStart = VaddrStack
 		ip.regions[VaddrStack>>32] = r
 	}
 	if len(ip.heap) != 0 {
@@ -192,15 +206,47 @@ func (ip *Interpreter) initRegions() {
 	}
 }
 
+// clearDirtyPages zeroes only the 4 KiB pages set in pages (bounded by size).
+func clearDirtyPages(buf []byte, pages uint64, size uint64) {
+	for pages != 0 {
+		tz := uint64(bits.TrailingZeros64(pages))
+		shifted := pages >> tz
+		run := uint64(bits.TrailingZeros64(^shifted))
+		lo := tz << 12
+		hi := min((tz+run)<<12, size)
+		if hi > lo {
+			clear(buf[lo:hi])
+		}
+		if tz+run >= 64 {
+			break
+		}
+		pages &^= ((uint64(1) << run) - 1) << tz
+	}
+}
+
 func (ip *Interpreter) Finish() {
 	if UsePool {
-		lo, hi := ip.dirtyRange(VaddrHeap>>32, uint64(len(ip.heap)))
-		if hi > lo {
-			clear(ip.heap[lo:hi])
+		hidx := uint64(VaddrHeap >> 32)
+		if ip.dirtyHi[hidx] <= ip.dirtyLo[hidx] {
+			if pages := ip.regions[hidx].dirty; pages != 0 {
+				clearDirtyPages(ip.heap, pages, uint64(len(ip.heap)))
+			}
+		} else {
+			lo, hi := ip.dirtyRange(hidx, uint64(len(ip.heap)))
+			if hi > lo {
+				clear(ip.heap[lo:hi])
+			}
 		}
 		heapPool.Put(ip.heapBuffer)
 	}
-	ip.stack.MarkDirty(ip.dirtyRange(VaddrStack>>32, StackMax))
+	sidx := uint64(VaddrStack >> 32)
+	if UsePool && ip.dirtyHi[sidx] <= ip.dirtyLo[sidx] && ip.stack.dirtyHi <= ip.stack.dirtyLo {
+		if pages := ip.regions[sidx].dirty; pages != 0 {
+			clearDirtyPages(ip.stack.mem[:StackMax], pages, StackMax)
+		}
+	} else {
+		ip.stack.MarkDirty(ip.dirtyRange(sidx, StackMax))
+	}
 	ip.stack.Finish()
 }
 
@@ -320,11 +366,9 @@ func (ip *Interpreter) Run() (ret uint64, cuConsumed uint64, err error) {
 	fastCalls := ip.fastCalls
 	fast := ip.fastFlags()
 	// Non-nil when the amd64 assembly loop is enabled.
-	asmTable := ip.asmLoopTable(fast)
-	var asmText *Slot
+	asmText, asmTable := ip.asmLoopProgram(fast)
 	var asmCalls *int32
 	if asmTable != nil {
-		asmText = &text[0]
 		asmCalls = ip.asmCalls()
 	}
 
@@ -388,7 +432,7 @@ mainLoop:
 				pc, left = runAsmLoop(asmText, int64(len(text)), &r, &ip.regions, asmTable, &ip.stack, pc, rem, asmCalls)
 				due += rem - left
 				if left == 0 && due != limit {
-					pc, due = ip.runAsmChunks(&r, pc, due, limit, asmTable)
+					pc, due = ip.runAsmChunks(asmText, &r, pc, due, limit, asmTable)
 				}
 			} else {
 				pc, due = ip.runFast(&r, pc, due, limit, fast)
@@ -1133,13 +1177,44 @@ func (ip *Interpreter) translateInternal(addr uint64, size uint64, write bool) (
 // with no callback and no copies of the 80-byte elements.
 func (ip *Interpreter) inputRegionIndex(offset uint64) int {
 	regions := ip.inputRegions
-	if hint := ip.inputRegionHint; hint < len(regions) {
-		region := &regions[hint]
-		if offset >= region.Offset && offset < region.Offset+region.AddressSpaceReserved {
-			return hint
+	n := len(regions)
+	if n == 0 {
+		return -1
+	}
+	if h0 := ip.inputRegionHint; h0 >= 0 && h0 < n {
+		r := &regions[h0]
+		if offset >= r.Offset && offset < r.Offset+r.AddressSpaceReserved {
+			return h0
 		}
 	}
-	lo, hi := 0, len(regions)
+	if h1 := ip.inputRegionHints[0]; h1 < n {
+		r := &regions[h1]
+		if offset >= r.Offset && offset < r.Offset+r.AddressSpaceReserved {
+			ip.inputRegionHints[0] = ip.inputRegionHint
+			ip.inputRegionHint = h1
+			return h1
+		}
+	}
+	if h2 := ip.inputRegionHints[1]; h2 < n {
+		r := &regions[h2]
+		if offset >= r.Offset && offset < r.Offset+r.AddressSpaceReserved {
+			ip.inputRegionHints[1] = ip.inputRegionHints[0]
+			ip.inputRegionHints[0] = ip.inputRegionHint
+			ip.inputRegionHint = h2
+			return h2
+		}
+	}
+	if h3 := ip.inputRegionHints[2]; h3 < n {
+		r := &regions[h3]
+		if offset >= r.Offset && offset < r.Offset+r.AddressSpaceReserved {
+			ip.inputRegionHints[2] = ip.inputRegionHints[1]
+			ip.inputRegionHints[1] = ip.inputRegionHints[0]
+			ip.inputRegionHints[0] = ip.inputRegionHint
+			ip.inputRegionHint = h3
+			return h3
+		}
+	}
+	lo, hi := 0, n
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		region := &regions[mid]
@@ -1149,6 +1224,9 @@ func (ip *Interpreter) inputRegionIndex(offset uint64) int {
 		case offset >= region.Offset+region.AddressSpaceReserved:
 			lo = mid + 1
 		default:
+			ip.inputRegionHints[2] = ip.inputRegionHints[1]
+			ip.inputRegionHints[1] = ip.inputRegionHints[0]
+			ip.inputRegionHints[0] = ip.inputRegionHint
 			ip.inputRegionHint = mid
 			return mid
 		}
@@ -1168,11 +1246,18 @@ func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (un
 	if requestedLen < regionOffset || requestedLen > region.AddressSpaceReserved {
 		return nil, NewExcBadAccess(VaddrInput+offset, size, write, "out-of-bounds input access")
 	}
-	if write && (!region.Writable || requestedLen > region.RegionSize) && region.OnWrite != nil {
-		// The callback may replace region.Data / grow the region: drop the cache.
-		ip.regions[VaddrInput>>32] = emptyRegion
-		if err := region.OnWrite(region, requestedLen); err != nil {
-			return nil, err
+	if write && (!region.Writable || requestedLen > region.RegionSize) {
+		if region.OnWrite != nil {
+			// The callback may replace region.Data / grow the region: drop the cache.
+			ip.regions[VaddrInput>>32] = emptyRegion
+			if err := region.OnWrite(region, requestedLen); err != nil {
+				return nil, err
+			}
+		} else if region.CanWrite && ip.inputOnWrite != nil {
+			ip.regions[VaddrInput>>32] = emptyRegion
+			if err := ip.inputOnWrite(ip.vmContext, region, requestedLen); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if requestedLen > region.RegionSize {

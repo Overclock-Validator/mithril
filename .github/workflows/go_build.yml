@@ -47,12 +47,17 @@ jobs:
         run: go test -race -count=1 ./pkg/sbpf/...
 
       - name: Interpreter and runtime with the assembly loop on
-        # The amd64 assembly loop is off by default. This runs its full
+        # The amd64 assembly loop is on by default. This runs its full
         # comparison against the Go loop (sized down under the race detector
         # above) and the runtime suite with the loop in place.
         env:
           MITHRIL_SBPF_ASM_LOOP: "1"
         run: go test -count=1 ./pkg/sbpf/... ./pkg/sealevel
+
+      - name: Runtime with the assembly loop off
+        env:
+          MITHRIL_SBPF_ASM_LOOP: "0"
+        run: go test -count=1 ./pkg/sealevel
 
       - name: Sealevel interpreter, syscall and vote ownership regressions
         run: go test -race -count=1 ./pkg/sealevel
