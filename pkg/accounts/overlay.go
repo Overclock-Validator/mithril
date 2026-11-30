@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/spinlock"
 	"github.com/gagliardetto/solana-go"
@@ -19,9 +20,10 @@ const (
 // Padding keeps adjacent shard locks off the same cache line. The exact mutex
 // size is architecture-dependent, so a full line is deliberately conservative.
 type overlayAccountShard struct {
-	mu    sync.RWMutex
-	delta map[[32]byte]*Account
-	_     [64]byte
+	mu       sync.RWMutex
+	delta    map[[32]byte]*Account
+	hasDelta atomic.Bool
+	_        [64]byte
 }
 
 // OverlayAccounts is a branch-local MVCC overlay over a parent account set: writes
@@ -107,15 +109,20 @@ func (o *OverlayAccounts) setAccountOnShard(shard *overlayAccountShard, pubkey [
 		shard.delta = make(map[[32]byte]*Account, o.shardCapacity)
 	}
 	shard.delta[pubkey] = acct
+	if !shard.hasDelta.Load() {
+		shard.hasDelta.Store(true)
+	}
 }
 
 func (o *OverlayAccounts) GetAccount(pubkey *[32]byte) (*Account, error) {
 	shard := o.shardForKey(*pubkey)
-	spinlock.RLock(&shard.mu)
-	acct, ok := shard.delta[*pubkey]
-	shard.mu.RUnlock()
-	if ok {
-		return acct, nil
+	if shard.hasDelta.Load() {
+		spinlock.RLock(&shard.mu)
+		acct, ok := shard.delta[*pubkey]
+		shard.mu.RUnlock()
+		if ok {
+			return acct, nil
+		}
 	}
 	// The shard lock guards only the delta map. Overlay writes never reach the
 	// parent, so the parent value read after a delta miss is the value the key
@@ -129,6 +136,9 @@ func (o *OverlayAccounts) GetAccount(pubkey *[32]byte) (*Account, error) {
 // removed, so an unchanged result means no store to the key happened in between.
 func (o *OverlayAccounts) DeltaVersion(pubkey [32]byte) *Account {
 	shard := o.shardForKey(pubkey)
+	if !shard.hasDelta.Load() {
+		return nil
+	}
 	shard.mu.RLock()
 	acct := shard.delta[pubkey]
 	shard.mu.RUnlock()
@@ -138,11 +148,13 @@ func (o *OverlayAccounts) DeltaVersion(pubkey [32]byte) *Account {
 // GetAccountByValue keeps the pinned overlay's shard locking and parent lookup order.
 func (o *OverlayAccounts) GetAccountByValue(pubkey solana.PublicKey) (*Account, error) {
 	shard := o.shardForKey(pubkey)
-	spinlock.RLock(&shard.mu)
-	acct, ok := shard.delta[pubkey]
-	shard.mu.RUnlock()
-	if ok {
-		return acct, nil
+	if shard.hasDelta.Load() {
+		spinlock.RLock(&shard.mu)
+		acct, ok := shard.delta[pubkey]
+		shard.mu.RUnlock()
+		if ok {
+			return acct, nil
+		}
 	}
 	return GetAccountByValue(o.parent, pubkey)
 }

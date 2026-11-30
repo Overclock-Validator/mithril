@@ -452,7 +452,7 @@ func (exec *blockExecution) loadTransactionAccounts(view *b.Block) error {
 	if exec.parentAccts.Map != nil {
 		filtered := dedupedAccts[:0]
 		for _, key := range dedupedAccts {
-			if _, loaded := exec.parentAccts.Map[key]; !loaded {
+			if !exec.parentAccts.Has(key) {
 				filtered = append(filtered, key)
 			}
 		}
@@ -478,7 +478,7 @@ func (exec *blockExecution) loadTransactionAccounts(view *b.Block) error {
 		if acct == nil {
 			continue
 		}
-		if _, loaded := exec.parentAccts.Map[acct.Key]; loaded {
+		if exec.parentAccts.Has(acct.Key) {
 			continue
 		}
 		key := [32]byte(acct.Key)

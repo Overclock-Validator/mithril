@@ -83,7 +83,7 @@ func (instrCtx *InstructionCtx) BorrowAccount(txCtx *TransactionCtx, idxInTx uin
 	}
 
 	if txCtx.BorrowedAccountArena != nil {
-		borrowedAcct, _ := txCtx.BorrowedAccountArena.Alloc()
+		borrowedAcct, _ := txCtx.BorrowedAccountArena.AllocLocal()
 		*borrowedAcct = BorrowedAccount{Account: account, TxCtx: txCtx, InstrCtx: instrCtx, IndexInTransaction: idxInTx, IndexInInstruction: idxInInstr}
 		return borrowedAcct, nil
 	} else {

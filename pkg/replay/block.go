@@ -1067,6 +1067,7 @@ func loadBlockAccountsAndUpdateSysvars(
 	}
 
 	metrics.GlobalBlockReplay.AccountLoader.SysvarUpdates.AddTimingSince(phaseStart)
+	parentAccts.Seal()
 	return accts, parentAccts, publicationCapacity, bankSysvars, nil
 }
 
