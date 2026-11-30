@@ -34,6 +34,8 @@ type prefetchedShredBatch struct {
 	raw              []byte
 	entries          []Entry
 	transactions     []*solana.Transaction // immutable pointer view, built once before ready closes
+	refs             *StreamAccountRefs    // immutable account-ref summary, built once before ready closes
+	refsDelivered    bool                  // true when refs was already delivered to streamRefsHook
 	parent           *AlpenglowParentInfo
 	footer           *BlockFooter
 	marker           bool
@@ -139,6 +141,8 @@ func (p *entryPrefetchPool) run() {
 		var batch *prefetchedShredBatch
 		var shreds []*Shred
 		var rawSize int
+		shredVer := s.shredVer
+		parentSlot := s.parentSlot
 		for f.next < len(s.completeBatches) {
 			r := s.completeBatches[f.next]
 			size := 0
@@ -191,6 +195,14 @@ func (p *entryPrefetchPool) run() {
 		batch.raw, batch.entries = decoded.raw, decoded.entries
 		batch.parent, batch.footer, batch.marker = decoded.parent, decoded.footer, decoded.marker
 		batch.parseDuration, batch.err = decoded.parseDuration, decoded.err
+		if batch.err == nil && batch.footer != nil {
+			notifyFooterCert(s.slot, shredVer, batch.footer)
+			effParent := parentSlot
+			if batch.parent != nil && batch.parent.ParentSlot < s.slot {
+				effParent = batch.parent.ParentSlot
+			}
+			notifyFooterVotePrecompute(s.slot, effParent, shredVer, batch.footer)
+		}
 		if s.pipelineTrace != nil {
 			batch.traceDecodeEnd = entryTraceNow()
 		}
@@ -201,7 +213,10 @@ func (p *entryPrefetchPool) run() {
 		// may resolve address tables into these messages, and the hook must have
 		// seen every batch of a block before the block can be emitted.
 		if refsHook := streamRefsHook.Load(); refsHook != nil && batch.err == nil && !batch.marker && len(batch.transactions) > 0 {
-			(*refsHook)(s.slot, SummarizeAccountRefs(batch.transactions))
+			refs := SummarizeAccountRefs(batch.transactions)
+			batch.refs = refs
+			batch.refsDelivered = true
+			(*refsHook)(s.slot, refs)
 		}
 		if batch.err == nil && !batch.marker && f.ctx.Err() == nil {
 			txs := batch.transactions

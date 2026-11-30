@@ -110,6 +110,10 @@ type SlotCtx struct {
 	TotalEpochStake           uint64
 	FinalBankhash             []byte
 	AcctsLtHash               *lthash.LtHash
+	PrehashedLtDeltas         map[*accounts.Account]*lthash.LtHash
+	PrehashedBaseDelta        *lthash.LtHash
+	PrehashedSkip             map[*accounts.Account]struct{}
+	PrehashedVotePublished    map[*accounts.Account]*accounts.Account
 	EpochsAcctHash            []byte
 	Replay                    bool
 	LamportsBurnt             uint64
@@ -661,6 +665,21 @@ func (slotCtx *SlotCtx) RecordModifiedAcct(pubkey solana.PublicKey) {
 		slotCtx.WritableAccts[pubkey] = true
 	}
 	slotCtx.ModifiedAccts[pubkey] = true
+}
+
+func (slotCtx *SlotCtx) RecordModifiedAcctsBatch(pubkeys []solana.PublicKey) {
+	if len(pubkeys) == 0 {
+		return
+	}
+	slotCtx.AcctMapsMu.Lock()
+	defer slotCtx.AcctMapsMu.Unlock()
+	recordWritable := slotCtx.Features == nil || !slotCtx.Features.IsActive(features.RemoveAccountsDeltaHash)
+	for _, pubkey := range pubkeys {
+		if recordWritable {
+			slotCtx.WritableAccts[pubkey] = true
+		}
+		slotCtx.ModifiedAccts[pubkey] = true
+	}
 }
 
 func (slotCtx *SlotCtx) RecordModifiedAccountStates(accountStates []*accounts.Account, touched []bool) {

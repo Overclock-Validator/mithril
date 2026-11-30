@@ -1,9 +1,11 @@
 package replay
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
@@ -208,28 +210,105 @@ func applyAlpenglowFooterClockWithCache(slotCtx *sealevel.SlotCtx, block *b.Bloc
 // ingestAlpenglowFooterCertificate decodes a block-footer final_cert and feeds the
 // verified certificate(s) to the observer engine's chain tracker (the unstaked
 // finality path). No-op unless the engine accepts footer certificates.
+const footerCertDecodeCacheCap = 64
+
+type footerCertDecodeResult struct {
+	certs []alpenglow.Certificate
+	err   error
+	stage string
+	slot  uint64
+}
+
+type footerCertDecodeInflight struct {
+	done chan struct{}
+	res  footerCertDecodeResult
+}
+
+var footerCertDecodeCache = struct {
+	mu       sync.Mutex
+	entries  map[[32]byte]footerCertDecodeResult
+	ring     [footerCertDecodeCacheCap][32]byte
+	nextIdx  int
+	count    int
+	inflight map[[32]byte]*footerCertDecodeInflight
+}{
+	entries:  make(map[[32]byte]footerCertDecodeResult, footerCertDecodeCacheCap),
+	inflight: make(map[[32]byte]*footerCertDecodeInflight),
+}
+
+// decodeAlpenglowFooterCertificates parses raw footer certificate bytes and
+// decompresses BLS G2 aggregate signatures once per unique payload across the
+// early footer hook, assembly-time sink, and replay-time ingestion path.
+func decodeAlpenglowFooterCertificates(raw []byte) footerCertDecodeResult {
+	key := sha256.Sum256(raw)
+	footerCertDecodeCache.mu.Lock()
+	if res, ok := footerCertDecodeCache.entries[key]; ok {
+		footerCertDecodeCache.mu.Unlock()
+		return res
+	}
+	if call, ok := footerCertDecodeCache.inflight[key]; ok {
+		footerCertDecodeCache.mu.Unlock()
+		<-call.done
+		return call.res
+	}
+	call := &footerCertDecodeInflight{done: make(chan struct{})}
+	footerCertDecodeCache.inflight[key] = call
+	footerCertDecodeCache.mu.Unlock()
+
+	var res footerCertDecodeResult
+	fc, err := turbine.UnmarshalFinalCertificate(raw)
+	if err != nil {
+		res = footerCertDecodeResult{err: err, stage: "decode"}
+	} else {
+		var notarSig, notarBitmap []byte
+		if fc.NotarAggregate != nil {
+			notarSig = fc.NotarAggregate.Signature[:]
+			notarBitmap = fc.NotarAggregate.Bitmap
+		}
+		certs, cerr := alpenglow.FinalCertToCertificates(fc.Slot, fc.BlockID,
+			fc.FinalAggregate.Signature[:], fc.FinalAggregate.Bitmap, notarSig, notarBitmap)
+		if cerr != nil {
+			res = footerCertDecodeResult{err: cerr, stage: "convert", slot: fc.Slot}
+		} else {
+			res = footerCertDecodeResult{certs: certs, slot: fc.Slot}
+		}
+	}
+
+	call.res = res
+	footerCertDecodeCache.mu.Lock()
+	delete(footerCertDecodeCache.inflight, key)
+	if res.err == nil {
+		if _, exists := footerCertDecodeCache.entries[key]; !exists {
+			if footerCertDecodeCache.count == footerCertDecodeCacheCap {
+				delete(footerCertDecodeCache.entries, footerCertDecodeCache.ring[footerCertDecodeCache.nextIdx])
+			} else {
+				footerCertDecodeCache.count++
+			}
+			footerCertDecodeCache.ring[footerCertDecodeCache.nextIdx] = key
+			footerCertDecodeCache.nextIdx = (footerCertDecodeCache.nextIdx + 1) % footerCertDecodeCacheCap
+			footerCertDecodeCache.entries[key] = res
+		}
+	}
+	footerCertDecodeCache.mu.Unlock()
+	close(call.done)
+	return res
+}
+
 func ingestAlpenglowFooterCertificate(consensusEngine consensusengine.Engine, raw []byte) []alpenglow.BlockID {
 	sink, ok := consensusEngine.(consensusengine.AlpenglowFooterCertificateSink)
 	if !ok {
 		return nil
 	}
-	fc, err := turbine.UnmarshalFinalCertificate(raw)
-	if err != nil {
-		mlog.Log.FileOnlyf("ALPENGLOW footer cert decode: %v", err)
+	res := decodeAlpenglowFooterCertificates(raw)
+	if res.err != nil {
+		if res.stage == "convert" {
+			mlog.Log.FileOnlyf("ALPENGLOW footer cert convert (slot %d): %v", res.slot, res.err)
+		} else {
+			mlog.Log.FileOnlyf("ALPENGLOW footer cert decode: %v", res.err)
+		}
 		return nil
 	}
-	var notarSig, notarBitmap []byte
-	if fc.NotarAggregate != nil {
-		notarSig = fc.NotarAggregate.Signature[:]
-		notarBitmap = fc.NotarAggregate.Bitmap
-	}
-	certs, err := alpenglow.FinalCertToCertificates(fc.Slot, fc.BlockID,
-		fc.FinalAggregate.Signature[:], fc.FinalAggregate.Bitmap, notarSig, notarBitmap)
-	if err != nil {
-		mlog.Log.FileOnlyf("ALPENGLOW footer cert convert (slot %d): %v", fc.Slot, err)
-		return nil
-	}
-	return sink.ObserveFooterCertificates(certs)
+	return sink.ObserveFooterCertificates(res.certs)
 }
 
 // AlpenglowFinalityMismatch reports an executed block that contradicts the

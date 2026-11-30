@@ -73,6 +73,45 @@ func calculateDeltaLtHash(slotCtx *sealevel.SlotCtx, modifiedAccts []*accounts.A
 		return &lthash.LtHash{}
 	}
 
+	var preDelta lthash.LtHash
+	prehashed := slotCtx.PrehashedLtDeltas
+	skipSet := slotCtx.PrehashedSkip
+	baseDelta := slotCtx.PrehashedBaseDelta
+	if len(prehashed) > 0 || (baseDelta != nil && len(skipSet) > 0) {
+		remaining := make([]*accounts.Account, 0, len(modifiedAccts))
+		skipHits := 0
+		var skipFallback []*accounts.Account
+		for _, a := range modifiedAccts {
+			if len(skipSet) > 0 {
+				if _, ok := skipSet[a]; ok {
+					skipHits++
+					skipFallback = append(skipFallback, a)
+					continue
+				}
+			}
+			if prehashed != nil {
+				if pre := prehashed[a]; pre != nil {
+					preDelta.Add(pre)
+					continue
+				}
+			}
+			remaining = append(remaining, a)
+		}
+		if len(skipSet) > 0 {
+			if skipHits == len(skipSet) && baseDelta != nil {
+				preDelta.Add(baseDelta)
+			} else {
+				// A skipped account was replaced by a later duplicate (e.g. rent/sysvar);
+				// fall back to hashing all skipped accounts normally.
+				remaining = append(remaining, skipFallback...)
+			}
+		}
+		modifiedAccts = remaining
+		if len(modifiedAccts) == 0 {
+			return &preDelta
+		}
+	}
+
 	// Workers take short runs of accounts as they free up. With one fixed share
 	// each, the step lasted as long as its slowest share: the one holding a
 	// multi-megabyte account, or the one whose goroutine started last.
@@ -121,7 +160,7 @@ func calculateDeltaLtHash(slotCtx *sealevel.SlotCtx, modifiedAccts []*accounts.A
 	if recordMetrics {
 		reduceStart = time.Now()
 	}
-	var deltaHash lthash.LtHash
+	deltaHash := preDelta
 	var totals ltHashWorkerStats
 	for i := range partials {
 		deltaHash.Add(&partials[i])

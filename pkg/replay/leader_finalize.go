@@ -240,6 +240,15 @@ func ensureParentAccountsForModified(slotCtx *sealevel.SlotCtx, modified []*acco
 	if slotCtx.Features == nil || !slotCtx.Features.IsActive(features.AccountsLtHash) {
 		return nil
 	}
+	if mem, ok := slotCtx.ParentAccts.(accounts.MemAccounts); ok {
+		missing := mem.MissingAccountKeys(modified)
+		for _, k := range missing {
+			if err := retainLeaderParentImage(slotCtx, solana.PublicKeyFromBytes(k[:])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, modifiedAcct := range modified {
 		if modifiedAcct == nil {
 			continue
