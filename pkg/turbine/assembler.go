@@ -1808,6 +1808,9 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if footer != nil {
+		notifyFooterCert(s.slot, s.shredVer, footer)
+	}
 	effectiveParentSlot := s.parentSlot
 	if parentInfo != nil {
 		if parentInfo.FromUpdateParent && s.slot%defaultBroadcastLeaderSlots != 0 {
@@ -1817,6 +1820,9 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 			return nil, nil, nil, fmt.Errorf("slot %d alpenglow parent marker points to non-ancestor slot %d", s.slot, parentInfo.ParentSlot)
 		}
 		effectiveParentSlot = parentInfo.ParentSlot
+	}
+	if footer != nil {
+		notifyFooterVotePrecompute(s.slot, effectiveParentSlot, s.shredVer, footer)
 	}
 
 	blk := BlockFromEntries(s.slot, effectiveParentSlot, entries)
@@ -1829,11 +1835,20 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 	// copies (block.ExecutionCopies) and never mutate these objects, and the
 	// block is not yet published to replay, so reading them here is safe.
 	if refsHook := streamRefsHook.Load(); refsHook != nil && len(blk.Transactions) > 0 {
-		refs := SummarizeAccountRefs(blk.Transactions)
+		var refs *StreamAccountRefs
+		var reused bool
+		if timings != nil && len(timings.retained) > 0 {
+			refs, reused = mergeStreamAccountRefs(timings.retained)
+		}
+		if !reused {
+			refs = SummarizeAccountRefs(blk.Transactions)
+		}
 		// Retain the same immutable summary with the completed block. Decode
 		// can run farther ahead than the prefetcher's bounded live-batch map.
 		blk.SetAccountPrefetchRefs(refs)
-		(*refsHook)(s.slot, refs)
+		if !reused {
+			(*refsHook)(s.slot, refs)
+		}
 	}
 	if footer != nil {
 		blk.HasAlpenglowFooter = true

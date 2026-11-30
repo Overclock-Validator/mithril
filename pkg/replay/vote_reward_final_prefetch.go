@@ -40,9 +40,21 @@ func startFinalCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpochS
 		pendingFinalCert.Store(nil)
 		return
 	}
-	fc, err := rewardcerts.DecodeFinalCertificate(block.BlockFinalCert)
+	startFinalCertPrefetchRaw(block.Slot, block.BlockFinalCert, epochSchedule, shredVersion, true)
+}
+
+func startFinalCertPrefetchRaw(slot uint64, raw []byte, epochSchedule *sealevel.SysvarEpochSchedule, shredVersion uint16, clearOnDecodeErr bool) {
+	if len(raw) == 0 || epochSchedule == nil {
+		return
+	}
+	if cur := pendingFinalCert.Load(); cur != nil && cur.slot == slot && bytes.Equal(cur.raw, raw) {
+		return
+	}
+	fc, err := rewardcerts.DecodeFinalCertificate(raw)
 	if err != nil {
-		pendingFinalCert.Store(nil) // the reward step reports decode errors itself
+		if clearOnDecodeErr {
+			pendingFinalCert.Store(nil) // the reward step reports decode errors itself
+		}
 		return
 	}
 	if !finalCertPrefetchRunning.CompareAndSwap(false, true) {
@@ -51,8 +63,8 @@ func startFinalCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpochS
 		return
 	}
 	p := &finalCertPrefetch{
-		slot:  block.Slot,
-		raw:   bytes.Clone(block.BlockFinalCert),
+		slot:  slot,
+		raw:   bytes.Clone(raw),
 		epoch: epochSchedule.GetEpoch(fc.Slot),
 		done:  make(chan struct{}),
 	}

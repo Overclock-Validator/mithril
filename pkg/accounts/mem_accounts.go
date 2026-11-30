@@ -107,3 +107,33 @@ func (m MemAccounts) AllAccounts() []*Account {
 
 	return accts
 }
+
+// MissingAccountKeys returns the subset of non-nil accounts whose keys are not
+// currently present in m, acquiring the read lock once for the entire batch.
+func (m MemAccounts) MissingAccountKeys(accts []*Account) [][32]byte {
+	m.mu.RLock()
+	var missing [][32]byte
+	for _, a := range accts {
+		if a == nil {
+			continue
+		}
+		k := [32]byte(a.Key)
+		if _, ok := m.Map[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	m.mu.RUnlock()
+	return missing
+}
+
+// SetAccountsIfMissing inserts each (key, acct) whose key is not yet in m,
+// acquiring the write lock once for the entire batch.
+func (m MemAccounts) SetAccountsIfMissing(keys [][32]byte, accts []*Account) {
+	m.mu.Lock()
+	for i, k := range keys {
+		if _, exists := m.Map[k]; !exists {
+			m.Map[k] = accts[i]
+		}
+	}
+	m.mu.Unlock()
+}

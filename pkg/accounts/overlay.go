@@ -163,6 +163,20 @@ func (o *OverlayAccounts) SetAccount(pubkey *[32]byte, acct *Account) error {
 	return nil
 }
 
+// SetAccountIfAbsent stores acct in the overlay delta only if pubkey has not
+// already been written in this slot, returning true when installed.
+func (o *OverlayAccounts) SetAccountIfAbsent(pubkey [32]byte, acct *Account) bool {
+	shard := o.shardForKey(pubkey)
+	spinlock.WLock(&shard.mu)
+	if _, exists := shard.delta[pubkey]; exists {
+		shard.mu.Unlock()
+		return false
+	}
+	o.setAccountOnShard(shard, pubkey, acct)
+	shard.mu.Unlock()
+	return true
+}
+
 func (o *OverlayAccounts) SetTransactionAccounts(accountStates []*Account, touched []bool) error {
 	if err := validateTransactionAccountBatch(accountStates, touched); err != nil {
 		return err

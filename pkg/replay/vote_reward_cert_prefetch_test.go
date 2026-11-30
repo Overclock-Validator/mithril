@@ -60,14 +60,18 @@ func TestRewardCertPrefetchMatchesOnlyIdenticalInputs(t *testing.T) {
 	_, ok = c.take(1000, []byte{1}, []byte{2}, material)
 	require.False(t, ok, "a prefetch is consumed once")
 
-	for name, take := range map[string]func() bool{
-		"slot":     func() bool { _, ok := c.take(1002, []byte{1}, []byte{2}, material); return ok },
-		"skip":     func() bool { _, ok := c.take(1001, []byte{9}, []byte{2}, material); return ok },
-		"notar":    func() bool { _, ok := c.take(1001, []byte{1}, []byte{9}, material); return ok },
-		"material": func() bool { _, ok := c.take(1001, []byte{1}, []byte{2}, otherMaterial); return ok },
+	for _, tc := range []struct {
+		name string
+		slot uint64
+		take func(uint64) bool
+	}{
+		{"slot", 1010, func(s uint64) bool { _, ok := c.take(s+1, []byte{1}, []byte{2}, material); return ok }},
+		{"skip", 1020, func(s uint64) bool { _, ok := c.take(s, []byte{9}, []byte{2}, material); return ok }},
+		{"notar", 1030, func(s uint64) bool { _, ok := c.take(s, []byte{1}, []byte{9}, material); return ok }},
+		{"material", 1040, func(s uint64) bool { _, ok := c.take(s, []byte{1}, []byte{2}, otherMaterial); return ok }},
 	} {
-		offerAndWait(1001)
-		require.False(t, take(), "different %s must validate synchronously", name)
+		offerAndWait(tc.slot)
+		require.False(t, tc.take(tc.slot), "different %s must validate synchronously", tc.name)
 	}
 
 	// A failed background validation is never reused: the caller validates
@@ -151,4 +155,40 @@ func TestRewardCertPrefetchOffersAreBounded(t *testing.T) {
 	defer c.mu.Unlock()
 	require.LessOrEqual(t, len(c.bySlot), rewardCertPrefetchKeep)
 	require.Equal(t, len(c.bySlot), len(c.order))
+}
+
+// Early footer hooks (entry_prefetch / decodeBlock) and SetReplayEmitHook
+// deliver the same certificate bytes for the same slot. Duplicate offers must
+// not queue a second validation or overwrite an in-flight/finished one.
+func TestRewardCertPrefetchDeduplicatesIdenticalEarlyOffers(t *testing.T) {
+	material := &voteRewardVerifierMaterial{}
+	c, calls, started := testRewardCertPrefetcher(material, nil, nil)
+
+	c.offerRaw(1000, 7, []byte{1, 2}, []byte{3, 4}, rewardCertPrefetchTestSchedule)
+	require.EqualValues(t, 1000, <-started)
+	c.mu.Lock()
+	first := c.bySlot[1000]
+	c.mu.Unlock()
+	<-first.done
+
+	c.offerRaw(1000, 7, []byte{1, 2}, []byte{3, 4}, rewardCertPrefetchTestSchedule)
+	c.offer(&b.Block{
+		Slot:                  1000,
+		AlpenglowShredVersion: 7,
+		SkipRewardCert:        []byte{1, 2},
+		NotarRewardCert:       []byte{3, 4},
+	}, rewardCertPrefetchTestSchedule)
+	require.EqualValues(t, 1, calls.Load(), "identical early/emit offers must not re-validate")
+
+	got, ok := c.take(1000, []byte{1, 2}, []byte{3, 4}, material)
+	require.True(t, ok)
+	require.EqualValues(t, 1000, got.RewardSlot)
+
+	c.offerRaw(1001, 7, []byte{1}, []byte{2}, rewardCertPrefetchTestSchedule)
+	require.EqualValues(t, 1001, <-started)
+	c.offerRaw(1001, 7, []byte{9}, []byte{2}, rewardCertPrefetchTestSchedule)
+	require.EqualValues(t, 1001, <-started)
+	require.EqualValues(t, 3, calls.Load())
+	_, ok = c.take(1001, []byte{9}, []byte{2}, material)
+	require.True(t, ok)
 }

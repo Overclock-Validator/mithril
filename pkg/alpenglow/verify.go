@@ -383,66 +383,7 @@ func (v *CertificateVerifier) VerifyRewardCertificateForEpoch(epoch uint64, cert
 }
 
 func verifyRewardCertificateSignatureWithSet(set ValidatorSet, cert Certificate, bitmap SignerBitmap, shredVersion uint16) error {
-	primaryVote, fallbackVote, hasFallback, err := certificateVotePayloads(cert)
-	if err != nil {
-		return err
-	}
-	primaryPayload, err := EncodeVotePayloadToSign(primaryVote, shredVersion)
-	if err != nil {
-		return err
-	}
-	var fallbackPayload []byte
-	if bitmap.Encoding == SignerBitmapBase3 {
-		if !hasFallback {
-			return fmt.Errorf("alpenglow verifier: %s reward certificate for slot %d uses fallback signers without a fallback vote", cert.Type, cert.Slot)
-		}
-		if err := bitmap.CheckDisjoint(); err != nil {
-			return err
-		}
-		fallbackPayload, err = EncodeVotePayloadToSign(fallbackVote, shredVersion)
-		if err != nil {
-			return err
-		}
-	}
-	var (
-		signature bls12381.G2Affine
-		sigErr    error
-		fbTerm    blsVerifyTerm
-		fbOK      bool
-		fbErr     error
-		wg        sync.WaitGroup
-	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		signature, sigErr = decodeBLSSignature(cert.Signature)
-	}()
-	if bitmap.Encoding == SignerBitmapBase3 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fbTerm, fbOK, fbErr = aggregateVerificationTerm(set, bitmap.Fallback, fallbackPayload)
-		}()
-	}
-	baseTerm, baseOK, baseErr := aggregateVerificationTerm(set, bitmap.Base, primaryPayload)
-	wg.Wait()
-	if sigErr != nil {
-		return sigErr
-	}
-	if baseErr != nil {
-		return baseErr
-	}
-	if fbErr != nil {
-		return fbErr
-	}
-	terms := make([]blsVerifyTerm, 0, 2)
-	if baseOK {
-		terms = append(terms, baseTerm)
-	}
-	if fbOK {
-		terms = append(terms, fbTerm)
-	}
-	return verifyAggregateSignature(cert, terms, signature)
+	return verifyCertificateTermsAndSignatureParallel(set, cert, bitmap, shredVersion, cert.Signature, true)
 }
 
 func (v *CertificateVerifier) VerifyCertificateStakeForEpoch(epoch uint64, cert Certificate) (Certificate, CertificateVerifyResult, error) {
@@ -682,11 +623,21 @@ func verifyCertificateWithSet(set ValidatorSet, cert Certificate, verifySignatur
 }
 
 func verifyCertificateWithSetAndShredVersion(set ValidatorSet, cert Certificate, verifySignature bool, shredVersion uint16) (Certificate, CertificateVerifyResult, error) {
+	if verifySignature && len(cert.Signature) != BLSSignatureSize {
+		if err := validateChainCertificateForVerifier(cert); err != nil {
+			return cert, CertificateVerifyResult{}, err
+		}
+		return cert, CertificateVerifyResult{}, fmt.Errorf("alpenglow verifier: %s certificate for slot %d has invalid signature length %d", cert.Type, cert.Slot, len(cert.Signature))
+	}
+	return verifyCertificateWithSetAndSignatureBytes(set, cert, verifySignature, shredVersion, cert.Signature)
+}
+
+func verifyCertificateWithSetAndSignatureBytes(set ValidatorSet, cert Certificate, verifySignature bool, shredVersion uint16, sigBytes []byte) (Certificate, CertificateVerifyResult, error) {
 	if err := validateChainCertificateForVerifier(cert); err != nil {
 		return cert, CertificateVerifyResult{}, err
 	}
-	if verifySignature && len(cert.Signature) != BLSSignatureSize {
-		return cert, CertificateVerifyResult{}, fmt.Errorf("alpenglow verifier: %s certificate for slot %d has invalid signature length %d", cert.Type, cert.Slot, len(cert.Signature))
+	if verifySignature && len(sigBytes) != BLSSignatureSize && len(sigBytes) != BLSSignatureCompressedSize {
+		return cert, CertificateVerifyResult{}, fmt.Errorf("alpenglow verifier: %s certificate for slot %d has invalid signature length %d", cert.Type, cert.Slot, len(sigBytes))
 	}
 	bitmap, err := DecodeSignerStoreBitmap(cert.Bitmap, CertificateBitmapCapacity)
 	if err != nil {
@@ -719,7 +670,7 @@ func verifyCertificateWithSetAndShredVersion(set ValidatorSet, cert Certificate,
 		}, err
 	}
 	if verifySignature {
-		if err := verifyCertificateSignatureWithSet(set, cert, bitmap, shredVersion); err != nil {
+		if err := verifyCertificateTermsAndSignatureParallel(set, cert, bitmap, shredVersion, sigBytes, false); err != nil {
 			return cert, CertificateVerifyResult{
 				Epoch:         set.Epoch,
 				SignerCount:   countBool(includedRanks),
@@ -905,7 +856,7 @@ func decodeBLSSignature(data []byte) (bls12381.G2Affine, error) {
 }
 
 func verifyBLSSignature(pubkey bls12381.G1Affine, payload []byte, signature bls12381.G2Affine) error {
-	message, err := bls12381.HashToG2(payload, []byte(blsHashToPointDST))
+	message, err := hashToG2Cached(payload, blsHashToPointDST)
 	if err != nil {
 		return fmt.Errorf("hash vote payload to BLS G2: %w", err)
 	}
@@ -1019,7 +970,7 @@ func aggregateVerificationTerm(set ValidatorSet, ranks []bool, payload []byte) (
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			message, hashErr = bls12381.HashToG2(payload, []byte(blsHashToPointDST))
+			message, hashErr = hashToG2Cached(payload, blsHashToPointDST)
 		}()
 		aggregate, ok, aggErr := aggregatePubkeys(set, ranks)
 		wg.Wait()
@@ -1038,7 +989,7 @@ func aggregateVerificationTerm(set ValidatorSet, ranks []bool, payload []byte) (
 	if err != nil || !ok {
 		return blsVerifyTerm{}, ok, err
 	}
-	message, err := bls12381.HashToG2(payload, []byte(blsHashToPointDST))
+	message, err := hashToG2Cached(payload, blsHashToPointDST)
 	if err != nil {
 		return blsVerifyTerm{}, false, fmt.Errorf("alpenglow verifier: hash vote payload to BLS G2: %w", err)
 	}

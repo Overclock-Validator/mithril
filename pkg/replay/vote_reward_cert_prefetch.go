@@ -27,6 +27,8 @@ import (
 //
 // MITHRIL_REWARD_CERT_PREFETCH=0 turns it off.
 var rewardCertPrefetchEnabled = os.Getenv("MITHRIL_REWARD_CERT_PREFETCH") != "0"
+var earlyFooterCertPrefetchEnabled = os.Getenv("MITHRIL_EARLY_FOOTER_CERT_PREFETCH") != "0"
+var asyncObserverFooterCertsEnabled = os.Getenv("MITHRIL_ASYNC_OBSERVER_FOOTER_CERTS") != "0"
 
 // rewardCertPrefetchKeep bounds queued and finished validations. It covers the
 // blocks that can be queued ahead of replay; older entries (blocks that were
@@ -92,30 +94,53 @@ func offerRewardCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpoch
 	rewardCertPrefetches.offer(block, epochSchedule)
 }
 
-func (c *rewardCertPrefetcher) offer(block *b.Block, epochSchedule *sealevel.SysvarEpochSchedule) {
-	if block == nil || block.IsSkipped || epochSchedule == nil ||
-		(len(block.SkipRewardCert) == 0 && len(block.NotarRewardCert) == 0) {
+// offerRewardCertPrefetchRaw queues raw footer reward certificates for
+// background validation before the full block is assembled or emitted.
+func offerRewardCertPrefetchRaw(slot uint64, shredVersion uint16, skipRaw, notarRaw []byte, epochSchedule *sealevel.SysvarEpochSchedule) {
+	if !rewardCertPrefetchEnabled {
 		return
 	}
-	rewardSlot, ok := rewardcerts.RewardSlotForLeader(block.Slot)
+	rewardCertPrefetches.offerRaw(slot, shredVersion, skipRaw, notarRaw, epochSchedule)
+}
+
+func (c *rewardCertPrefetcher) offer(block *b.Block, epochSchedule *sealevel.SysvarEpochSchedule) {
+	if block == nil || block.IsSkipped {
+		return
+	}
+	c.offerRaw(block.Slot, block.AlpenglowShredVersion, block.SkipRewardCert, block.NotarRewardCert, epochSchedule)
+}
+
+func (c *rewardCertPrefetcher) offerRaw(slot uint64, shredVersion uint16, skipRaw, notarRaw []byte, epochSchedule *sealevel.SysvarEpochSchedule) {
+	if epochSchedule == nil || (len(skipRaw) == 0 && len(notarRaw) == 0) {
+		return
+	}
+	rewardSlot, ok := rewardcerts.RewardSlotForLeader(slot)
 	if !ok {
 		return // the preflight reports this itself
 	}
+	c.start.Do(func() { go c.run() })
+	c.mu.Lock()
+	if existing := c.bySlot[slot]; existing != nil &&
+		existing.shredVersion == shredVersion &&
+		bytes.Equal(existing.skipRaw, skipRaw) &&
+		bytes.Equal(existing.notarRaw, notarRaw) {
+		c.mu.Unlock()
+		return
+	}
 	p := &rewardCertPrefetch{
-		slot:         block.Slot,
-		skipRaw:      bytes.Clone(block.SkipRewardCert),
-		notarRaw:     bytes.Clone(block.NotarRewardCert),
+		slot:         slot,
+		skipRaw:      bytes.Clone(skipRaw),
+		notarRaw:     bytes.Clone(notarRaw),
 		epoch:        epochSchedule.GetEpoch(rewardSlot),
-		shredVersion: block.AlpenglowShredVersion,
+		shredVersion: shredVersion,
 		done:         make(chan struct{}),
 	}
-	c.start.Do(func() { go c.run() })
 	select {
 	case c.queue <- p:
 	default:
+		c.mu.Unlock()
 		return // far behind: these blocks validate synchronously
 	}
-	c.mu.Lock()
 	if _, replaced := c.bySlot[p.slot]; !replaced {
 		c.order = append(c.order, p.slot)
 	}

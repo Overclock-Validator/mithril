@@ -125,7 +125,7 @@ func validateRewardCertificates(
 			if measureTimings {
 				start = time.Now()
 			}
-			notarErr = verifyAndCollectRewardCert(verifier, validatorSet, notarCertToCertificate(*notarCert), notarValidators)
+			notarErr = verifyAndCollectRewardCertCompressed(verifier, validatorSet, notarCertToHeaderCertificate(*notarCert), notarCert.Signature, notarValidators)
 			if measureTimings {
 				notarDur = time.Since(start)
 			}
@@ -134,7 +134,7 @@ func validateRewardCertificates(
 		if measureTimings {
 			skipStart = time.Now()
 		}
-		skipErr = verifyAndCollectRewardCert(verifier, validatorSet, skipCertToCertificate(*skipCert), validators)
+		skipErr = verifyAndCollectRewardCertCompressed(verifier, validatorSet, skipCertToHeaderCertificate(*skipCert), skipCert.Signature, validators)
 		if measureTimings {
 			skipDur = time.Since(skipStart)
 		}
@@ -158,7 +158,7 @@ func validateRewardCertificates(
 			if measureTimings {
 				start = time.Now()
 			}
-			err := verifyAndCollectRewardCert(verifier, validatorSet, skipCertToCertificate(*skipCert), validators)
+			err := verifyAndCollectRewardCertCompressed(verifier, validatorSet, skipCertToHeaderCertificate(*skipCert), skipCert.Signature, validators)
 			if measureTimings {
 				timings.Skip += time.Since(start)
 			}
@@ -171,7 +171,7 @@ func validateRewardCertificates(
 			if measureTimings {
 				start = time.Now()
 			}
-			err := verifyAndCollectRewardCert(verifier, validatorSet, notarCertToCertificate(*notarCert), validators)
+			err := verifyAndCollectRewardCertCompressed(verifier, validatorSet, notarCertToHeaderCertificate(*notarCert), notarCert.Signature, validators)
 			if measureTimings {
 				timings.Notar += time.Since(start)
 			}
@@ -236,17 +236,31 @@ func verifyAndCollectRewardCert(verifier *alpenglow.CertificateVerifier, set alp
 	if err := verifier.VerifyRewardCertificateForEpoch(set.Epoch, cert); err != nil {
 		return err
 	}
-	bitmap, err := alpenglow.DecodeSignerStoreBitmap(cert.Bitmap, alpenglow.CertificateBitmapCapacity)
-	if err != nil {
+	return collectRewardCertValidators(set, cert.Bitmap, validators)
+}
+
+func skipCertToHeaderCertificate(cert SkipRewardCertificate) alpenglow.Certificate {
+	return alpenglow.Certificate{
+		Type:   alpenglow.CertificateSkip,
+		Slot:   cert.Slot,
+		Bitmap: cert.Bitmap,
+	}
+}
+
+func notarCertToHeaderCertificate(cert NotarRewardCertificate) alpenglow.Certificate {
+	return alpenglow.Certificate{
+		Type:      alpenglow.CertificateNotarize,
+		Slot:      cert.Slot,
+		BlockHash: cert.BlockID,
+		Bitmap:    cert.Bitmap,
+	}
+}
+
+func verifyAndCollectRewardCertCompressed(verifier *alpenglow.CertificateVerifier, set alpenglow.ValidatorSet, cert alpenglow.Certificate, compressedSig [blsSignatureCompressedSize]byte, validators map[solana.PublicKey]struct{}) error {
+	if err := verifier.VerifyRewardCertificateCompressedForEpoch(set.Epoch, cert, compressedSig); err != nil {
 		return err
 	}
-	for rank, included := range bitmap.Union() {
-		if !included || rank >= len(set.Validators) {
-			continue
-		}
-		validators[set.Validators[rank].VoteAccount] = struct{}{}
-	}
-	return nil
+	return collectRewardCertValidators(set, cert.Bitmap, validators)
 }
 
 func decompressRewardCertSignature(compressed [blsSignatureCompressedSize]byte) ([]byte, error) {
