@@ -47,7 +47,7 @@ var (
 	accountPrefetchWorkers = func() int {
 		n, err := strconv.Atoi(os.Getenv("MITHRIL_ACCOUNT_PREFETCH_WORKERS"))
 		if err != nil || n < 1 || n > 8 {
-			return 2
+			return 4
 		}
 		return n
 	}()
@@ -55,7 +55,7 @@ var (
 
 const (
 	// accountPrefetchAhead is how many slots past the executing one are warmed.
-	accountPrefetchAhead        = 1
+	accountPrefetchAhead        = 4
 	accountPrefetchQueue        = 128
 	accountPrefetchPartialQueue = 1024
 	accountPrefetchMergeMax     = 64 // queued batches of one slot merged into one read

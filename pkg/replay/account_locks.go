@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"github.com/Overclock-Validator/mithril/pkg/features"
@@ -59,22 +60,48 @@ func ValidateAccountLocks(tx *solana.Transaction, f *features.Features) *Transac
 }
 
 func hasDuplicateAccountKeys(keys solana.PublicKeySlice) bool {
-	if len(keys) >= accountLockSetThreshold {
-		seen := make(map[solana.PublicKey]struct{}, len(keys))
-		for _, key := range keys {
-			if _, ok := seen[key]; ok {
-				return true
+	n := len(keys)
+	if n <= 1 {
+		return false
+	}
+	if n <= 8 {
+		for i := 1; i < n; i++ {
+			ki := keys[i]
+			for j := 0; j < i; j++ {
+				if ki == keys[j] {
+					return true
+				}
 			}
-			seen[key] = struct{}{}
 		}
 		return false
 	}
-	for i := 1; i < len(keys); i++ {
-		for j := 0; j < i; j++ {
-			if keys[i] == keys[j] {
-				return true
+	if n <= 64 {
+		// Stack-resident 128-slot open-addressing hash table: O(N), zero allocs.
+		var tab [128]uint8 // stores idx+1 (0 = empty)
+		for i := 0; i < n; i++ {
+			k := keys[i]
+			h := (binary.LittleEndian.Uint64(k[0:8]) ^ binary.LittleEndian.Uint64(k[24:32])) * 0x9e3779b97f4a7c15
+			pos := (h >> 57) & 127
+			for {
+				e := tab[pos]
+				if e == 0 {
+					tab[pos] = uint8(i + 1)
+					break
+				}
+				if keys[e-1] == k {
+					return true
+				}
+				pos = (pos + 1) & 127
 			}
 		}
+		return false
+	}
+	seen := make(map[solana.PublicKey]struct{}, n)
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		seen[key] = struct{}{}
 	}
 	return false
 }

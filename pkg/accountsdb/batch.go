@@ -305,18 +305,7 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 		}
 		publicationJobs = append(publicationJobs, idx)
 	}
-	publicationResults := make([]batchCacheAdmission, len(publicationJobs))
-	publicationWaits := make([]uint64, len(publicationJobs))
-	err = runBatchWorkers(ctx, len(publicationJobs), func(job int) error {
-		idx := publicationJobs[job]
-		acct := decodedForCache[idx]
-		publicationResults[job], publicationWaits[job] = db.cacheBatchReadAccount(
-			pks[idx], acct, admitCommon[idx], cacheEpoch,
-		)
-		return nil
-	})
-	for idx, result := range publicationResults {
-		stats.CachePublicationWaitNanoseconds += publicationWaits[idx]
+	recordAdmission := func(result batchCacheAdmission) {
 		switch result {
 		case batchCacheVote:
 			stats.VoteCacheAdmissions++
@@ -330,6 +319,44 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 			stats.CachePublicationEpochRejects++
 		}
 	}
+	if len(publicationJobs) > 0 && db.batchHooks.beforeCacheAdmission == nil {
+		waitStart := time.Now()
+		db.readCacheEpochMu.RLock()
+		stats.CachePublicationWaitNanoseconds += uint64(time.Since(waitStart).Nanoseconds())
+		if cacheEpoch != db.readCacheEpoch {
+			stats.CachePublicationEpochRejects += uint64(len(publicationJobs))
+		} else if len(publicationJobs) <= 64 {
+			for _, idx := range publicationJobs {
+				recordAdmission(db.cacheBatchReadAccountLocked(pks[idx], decodedForCache[idx], admitCommon[idx], cacheEpoch))
+			}
+		} else {
+			publicationResults := make([]batchCacheAdmission, len(publicationJobs))
+			err = runBatchWorkers(ctx, len(publicationJobs), func(job int) error {
+				idx := publicationJobs[job]
+				publicationResults[job] = db.cacheBatchReadAccountLocked(pks[idx], decodedForCache[idx], admitCommon[idx], cacheEpoch)
+				return nil
+			})
+			for _, result := range publicationResults {
+				recordAdmission(result)
+			}
+		}
+		db.readCacheEpochMu.RUnlock()
+	} else if len(publicationJobs) > 0 {
+		publicationResults := make([]batchCacheAdmission, len(publicationJobs))
+		publicationWaits := make([]uint64, len(publicationJobs))
+		err = runBatchWorkers(ctx, len(publicationJobs), func(job int) error {
+			idx := publicationJobs[job]
+			acct := decodedForCache[idx]
+			publicationResults[job], publicationWaits[job] = db.cacheBatchReadAccount(
+				pks[idx], acct, admitCommon[idx], cacheEpoch,
+			)
+			return nil
+		})
+		for idx, result := range publicationResults {
+			stats.CachePublicationWaitNanoseconds += publicationWaits[idx]
+			recordAdmission(result)
+		}
+	}
 	stats.CachePublicationNanoseconds = uint64(time.Since(phaseStart).Nanoseconds())
 	if err != nil {
 		return nil, stats, err
@@ -340,7 +367,7 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 // batchCacheProbeChunk is the run of keys one goroutine probes at a time, and
 // the fewest keys worth a goroutine of their own: a probe costs a few hundred
 // nanoseconds, so smaller batches stay on the caller.
-const batchCacheProbeChunk = 256
+const batchCacheProbeChunk = 64
 
 // probeBatchCachesLocked answers every key the pending fold, the account
 // caches or the negative cache can, writing those results to out, and returns

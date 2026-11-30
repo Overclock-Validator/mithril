@@ -103,6 +103,11 @@ func (m MemAccounts) Has(pubkey [32]byte) bool {
 	return ok
 }
 
+// IsSealed reports whether Seal was called.
+func (m MemAccounts) IsSealed() bool {
+	return m.sync != nil && m.sync.sealed.Load()
+}
+
 func (m MemAccounts) GetAccount(pubkey *[32]byte) (*Account, error) {
 	acct, ok := m.lookup(pubkey)
 	if !ok {
@@ -180,20 +185,39 @@ func (m MemAccounts) AllAccounts() []*Account {
 }
 
 // MissingAccountKeys returns the subset of non-nil accounts whose keys are not
-// currently present in m, acquiring the read lock once for the entire batch.
+// currently present in m, under one read lock for the entire batch.
 func (m MemAccounts) MissingAccountKeys(accts []*Account) [][32]byte {
 	m.mu.RLock()
-	var missing [][32]byte
-	for _, a := range accts {
-		if a == nil {
-			continue
+	defer m.mu.RUnlock()
+	missingIn := func(part []*Account) (missing [][32]byte) {
+		for _, a := range part {
+			if a == nil {
+				continue
+			}
+			k := [32]byte(a.Key)
+			if !m.hasLocked(&k) {
+				missing = append(missing, k)
+			}
 		}
-		k := [32]byte(a.Key)
-		if !m.hasLocked(&k) {
-			missing = append(missing, k)
-		}
+		return missing
 	}
-	m.mu.RUnlock()
+	if len(accts) < 256 {
+		return missingIn(accts)
+	}
+	const workers = 4
+	var parts [workers][][32]byte
+	chunk := (len(accts) + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 1; w < workers; w++ {
+		lo, hi := min(w*chunk, len(accts)), min((w+1)*chunk, len(accts))
+		wg.Go(func() { parts[w] = missingIn(accts[lo:hi]) })
+	}
+	parts[0] = missingIn(accts[:chunk])
+	wg.Wait()
+	missing := parts[0]
+	for _, part := range parts[1:] {
+		missing = append(missing, part...)
+	}
 	return missing
 }
 

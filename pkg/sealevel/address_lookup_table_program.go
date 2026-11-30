@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"os"
+	"unsafe"
 
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/cu"
@@ -233,6 +234,49 @@ func (lookupTableMeta *LookupTableMeta) MarshalWithEncoder(encoder *bin.Encoder)
 // Reserve the decoded address slice at its validated length (on by default;
 // MITHRIL_ALT_EXACT_CAPACITY=0 restores append growth for comparisons).
 var exactAddressLookupTableCapacity = os.Getenv("MITHRIL_ALT_EXACT_CAPACITY") != "0"
+
+// UnmarshalAddressLookupTableReadOnly decodes an address lookup table without
+// allocating or copying its address payload. Callers must treat the returned
+// slice as read-only and must not retain it past data's immutable lifetime.
+func UnmarshalAddressLookupTableReadOnly(data []byte) (LookupTableMeta, solana.PublicKeySlice, error) {
+	var meta LookupTableMeta
+	if len(data) < AddressLookupTableMetaSize {
+		if len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == AddressLookupTableProgramStateUninitialized {
+			return meta, nil, InstrErrUninitializedAccount
+		}
+		return meta, nil, InstrErrInvalidAccountData
+	}
+	state := binary.LittleEndian.Uint32(data[0:4])
+	if state == AddressLookupTableProgramStateUninitialized {
+		return meta, nil, InstrErrUninitializedAccount
+	}
+	if state != AddressLookupTableProgramStateLookupTable {
+		return meta, nil, InstrErrInvalidAccountData
+	}
+	meta.DeactivationSlot = binary.LittleEndian.Uint64(data[4:12])
+	meta.LastExtendedSlot = binary.LittleEndian.Uint64(data[12:20])
+	meta.LastExtendedSlotStartIndex = data[20]
+	hasAuthority := data[21]
+	if hasAuthority > 1 {
+		return meta, nil, InstrErrInvalidAccountData
+	}
+	off := 22
+	if hasAuthority == 1 {
+		off += solana.PublicKeyLength
+	}
+	meta.Padding = binary.LittleEndian.Uint16(data[off : off+2])
+
+	rawAddrData := data[AddressLookupTableMetaSize:]
+	if (len(rawAddrData) % solana.PublicKeyLength) != 0 {
+		return meta, nil, InstrErrInvalidAccountData
+	}
+	if len(rawAddrData) == 0 {
+		return meta, nil, nil
+	}
+	n := len(rawAddrData) / solana.PublicKeyLength
+	addrs := unsafe.Slice((*solana.PublicKey)(unsafe.Pointer(unsafe.SliceData(rawAddrData))), n)
+	return meta, solana.PublicKeySlice(addrs), nil
+}
 
 func UnmarshalAddressLookupTable(data []byte) (*AddressLookupTable, error) {
 	return unmarshalAddressLookupTable(data, exactAddressLookupTableCapacity)

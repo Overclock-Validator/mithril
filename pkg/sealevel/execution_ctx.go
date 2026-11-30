@@ -547,6 +547,14 @@ func (slotCtx *SlotCtx) GetAccountShared(pubkey solana.PublicKey) (*accounts.Acc
 	return accounts.GetAccountByValue(slotCtx.Accounts, pubkey)
 }
 
+func (slotCtx *SlotCtx) GetAccountSharedWithOrigin(pubkey solana.PublicKey) (*accounts.Account, bool, error) {
+	if ov, ok := slotCtx.Accounts.(*accounts.OverlayAccounts); ok {
+		return ov.GetAccountSharedWithOrigin(pubkey)
+	}
+	acct, err := accounts.GetAccountByValue(slotCtx.Accounts, pubkey)
+	return acct, false, err
+}
+
 func (slotCtx *SlotCtx) GetParentAccount(pubkey solana.PublicKey) (*accounts.Account, error) {
 	if slotCtx.ParentReadHook != nil {
 		slotCtx.ParentReadHook(pubkey)
