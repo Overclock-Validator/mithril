@@ -26,3 +26,11 @@ func TestVotePrecomputeRequiresSameVerifierMaterial(t *testing.T) {
 		require.Equal(t, tc.want, job.matches(u, 4), tc.name)
 	}
 }
+
+func TestNearReplay(t *testing.T) {
+	require.False(t, nearReplay(10, 10))
+	require.True(t, nearReplay(11, 10))
+	require.True(t, nearReplay(10+footerPrefetchAhead, 10))
+	require.False(t, nearReplay(11+footerPrefetchAhead, 10))
+	require.False(t, nearReplay(9, 10))
+}

@@ -2791,9 +2791,14 @@ func ReplayBlocks(
 		// Offline replay feeds the engine as it admits each block, so finality
 		// does not run ahead of the blocks it decides about.
 		turbine.SetFooterCertHook(func(slot uint64, shredVersion uint16, skipRaw, notarRaw, finalRaw []byte) {
-			offerRewardCertPrefetchRaw(slot, shredVersion, skipRaw, notarRaw, epochSchedule)
+			near := nearReplay(slot, global.ReplayFrontier())
+			if near {
+				offerRewardCertPrefetchRaw(slot, shredVersion, skipRaw, notarRaw, epochSchedule)
+			}
 			if len(finalRaw) > 0 {
-				startFinalCertPrefetchRaw(slot, finalRaw, epochSchedule, shredVersion, false)
+				if near {
+					startFinalCertPrefetchRaw(slot, finalRaw, epochSchedule, shredVersion, false)
+				}
 				if observerFooterCh != nil {
 					select {
 					case observerFooterCh <- bytes.Clone(finalRaw):
