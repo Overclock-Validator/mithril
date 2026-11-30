@@ -118,5 +118,152 @@ const (
 	asmJeqImmJcc
 	asmJneImmJcc
 	asmJltRegJcc
+	asmJeqRegJcc
+	asmJneRegJcc
+	asmJgtImmJcc
+	asmJgtRegJcc
+	asmJgeImmJcc
+	asmJgeRegJcc
+	asmJltImmJcc
+	asmJleImmJcc
+	asmJleRegJcc
+	asmJsgtImmJcc
+	asmJsgtRegJcc
+	asmJsgeImmJcc
+	asmJsgeRegJcc
+	asmJsltImmJcc
+	asmJsltRegJcc
+	asmJsleImmJcc
+	asmJsleRegJcc
+	asmLdxdwStack
+	asmLdxwStack
+	asmLdxbStack
+	asmStxdwStack
+	asmStxwStack
+	asmStxbStack
+	asmStdwStack
+	asmCallDirectFixed
+	asmCallDirectDyn
+	asmPair_Mov64Reg_Add64Reg
+	asmPair_Mov64Reg_Add64Imm
+	asmPair_Mov64Reg_Mov64Reg
+	asmPair_Mov64Reg_Rsh64Imm
+	asmPair_Mov64Reg_Lsh64Imm
+	asmPair_Mov64Reg_LdxdwNoGap
+	asmPair_Mov64Reg_LdxdwStack
+	asmPair_Mov64Reg_Exit
+	asmPair_LdxdwStack_StxdwStack
+	asmPair_LdxdwNoGap_StxdwStack
+	asmPair_LdxdwStack_StxdwNoGap
+	asmPair_LdxdwNoGap_StxdwNoGap
+	asmPair_StxdwStack_LdxdwStack
+	asmPair_StxdwNoGap_LdxdwStack
+	asmPair_StxdwStack_LdxdwNoGap
+	asmPair_StxdwNoGap_LdxdwNoGap
+	asmPair_LdxdwStack_LdxdwStack
+	asmPair_LdxdwNoGap_LdxdwNoGap
+	asmPair_StxdwStack_StxdwStack
+	asmPair_StxdwNoGap_StxdwNoGap
+	asmPair_StxdwStack_Mov64Reg
+	asmPair_StxdwNoGap_Mov64Reg
+	asmPair_StxdwNoGap_Add64Imm
+	asmPair_LdxdwStack_Mov64Reg
+	asmPair_LdxdwNoGap_Mov64Reg
+	asmPair_LdxdwNoGap_JeqImmJcc
+	asmPair_LdxdwNoGap_JneImmJcc
+	asmPair_LdxdwNoGap_Add64Imm
+	asmPair_LdxdwNoGap_Add64Reg
+	asmPair_Add64Reg_LdxbNoGap
+	asmPair_StxbNoGap_Add64Imm
+	asmPair_And64Imm_JneImmJcc
+	asmPair_Mov64Imm_Mov64Imm
+	asmPair_Mov64Imm_StxdwStack
+	asmPair_Mov64Imm_StxdwNoGap
+	asmPair_Mov64Imm_LdxdwNoGap
+	asmPair_Mov64Imm_Add64Imm
+	asmPair_Mov64Imm_And64Imm
+	asmPair_Mov64Imm_JltRegJcc
+	asmPair_Mov64Imm_CallDirectFixed
+	asmPair_Add64Imm_StxdwNoGap
+	asmPair_Add64Imm_StxdwStack
+	asmPair_Add64Imm_Add64Imm
+	asmPair_Add64Imm_Mov64Imm
+	asmPair_Add64Reg_Mov64Reg
+	asmPair_Add64Imm_Mov64Reg
+	asmPair_LdxbNoGap_JeqImmJcc
+	asmPair_Rsh64Imm_Mov64Reg
+	asmPair_Lsh64Imm_Rsh64Imm
+	asmPair_LdxwStack_Lsh64Imm
+	asmPair_JneImmJcc_Mov64Imm
+	asmPair_JneImmJcc_Mov64Reg
+	asmPair_JneImmJcc_LdxdwNoGap
+	asmPair_JneImmJcc_LdxdwStack
+	asmPair_JeqImmJcc_Mov64Reg
+	asmPair_JeqImmJcc_LdxdwNoGap
+	asmPair_JeqImmJcc_LdxdwStack
 	numAsmHandlers
 )
+
+type asmPairEntry struct {
+	op1, op2, pair uint8
+}
+
+var asmPairSpecs = [...]asmPairEntry{
+	{asmMov64Reg, asmAdd64Reg, asmPair_Mov64Reg_Add64Reg},
+	{asmMov64Reg, asmAdd64Imm, asmPair_Mov64Reg_Add64Imm},
+	{asmMov64Reg, asmMov64Reg, asmPair_Mov64Reg_Mov64Reg},
+	{asmMov64Reg, asmRsh64Imm, asmPair_Mov64Reg_Rsh64Imm},
+	{asmMov64Reg, asmLsh64Imm, asmPair_Mov64Reg_Lsh64Imm},
+	{asmMov64Reg, asmLdxdwNoGap, asmPair_Mov64Reg_LdxdwNoGap},
+	{asmMov64Reg, asmLdxdwStack, asmPair_Mov64Reg_LdxdwStack},
+	{asmMov64Reg, asmExit, asmPair_Mov64Reg_Exit},
+	{asmLdxdwStack, asmStxdwStack, asmPair_LdxdwStack_StxdwStack},
+	{asmLdxdwNoGap, asmStxdwStack, asmPair_LdxdwNoGap_StxdwStack},
+	{asmLdxdwStack, asmStxdwNoGap, asmPair_LdxdwStack_StxdwNoGap},
+	{asmLdxdwNoGap, asmStxdwNoGap, asmPair_LdxdwNoGap_StxdwNoGap},
+	{asmStxdwStack, asmLdxdwStack, asmPair_StxdwStack_LdxdwStack},
+	{asmStxdwNoGap, asmLdxdwStack, asmPair_StxdwNoGap_LdxdwStack},
+	{asmStxdwStack, asmLdxdwNoGap, asmPair_StxdwStack_LdxdwNoGap},
+	{asmStxdwNoGap, asmLdxdwNoGap, asmPair_StxdwNoGap_LdxdwNoGap},
+	{asmLdxdwStack, asmLdxdwStack, asmPair_LdxdwStack_LdxdwStack},
+	{asmLdxdwNoGap, asmLdxdwNoGap, asmPair_LdxdwNoGap_LdxdwNoGap},
+	{asmStxdwStack, asmStxdwStack, asmPair_StxdwStack_StxdwStack},
+	{asmStxdwNoGap, asmStxdwNoGap, asmPair_StxdwNoGap_StxdwNoGap},
+	{asmStxdwStack, asmMov64Reg, asmPair_StxdwStack_Mov64Reg},
+	{asmStxdwNoGap, asmMov64Reg, asmPair_StxdwNoGap_Mov64Reg},
+	{asmStxdwNoGap, asmAdd64Imm, asmPair_StxdwNoGap_Add64Imm},
+	{asmLdxdwStack, asmMov64Reg, asmPair_LdxdwStack_Mov64Reg},
+	{asmLdxdwNoGap, asmMov64Reg, asmPair_LdxdwNoGap_Mov64Reg},
+	{asmLdxdwNoGap, asmJeqImmJcc, asmPair_LdxdwNoGap_JeqImmJcc},
+	{asmLdxdwNoGap, asmJneImmJcc, asmPair_LdxdwNoGap_JneImmJcc},
+	{asmLdxdwNoGap, asmAdd64Imm, asmPair_LdxdwNoGap_Add64Imm},
+	{asmLdxdwNoGap, asmAdd64Reg, asmPair_LdxdwNoGap_Add64Reg},
+	{asmAdd64Reg, asmLdxbNoGap, asmPair_Add64Reg_LdxbNoGap},
+	{asmStxbNoGap, asmAdd64Imm, asmPair_StxbNoGap_Add64Imm},
+	{asmAnd64Imm, asmJneImmJcc, asmPair_And64Imm_JneImmJcc},
+	{asmMov64Imm, asmMov64Imm, asmPair_Mov64Imm_Mov64Imm},
+	{asmMov64Imm, asmStxdwStack, asmPair_Mov64Imm_StxdwStack},
+	{asmMov64Imm, asmStxdwNoGap, asmPair_Mov64Imm_StxdwNoGap},
+	{asmMov64Imm, asmLdxdwNoGap, asmPair_Mov64Imm_LdxdwNoGap},
+	{asmMov64Imm, asmAdd64Imm, asmPair_Mov64Imm_Add64Imm},
+	{asmMov64Imm, asmAnd64Imm, asmPair_Mov64Imm_And64Imm},
+	{asmMov64Imm, asmJltRegJcc, asmPair_Mov64Imm_JltRegJcc},
+	{asmMov64Imm, asmCallDirectFixed, asmPair_Mov64Imm_CallDirectFixed},
+	{asmAdd64Imm, asmStxdwNoGap, asmPair_Add64Imm_StxdwNoGap},
+	{asmAdd64Imm, asmStxdwStack, asmPair_Add64Imm_StxdwStack},
+	{asmAdd64Imm, asmAdd64Imm, asmPair_Add64Imm_Add64Imm},
+	{asmAdd64Imm, asmMov64Imm, asmPair_Add64Imm_Mov64Imm},
+	{asmAdd64Reg, asmMov64Reg, asmPair_Add64Reg_Mov64Reg},
+	{asmAdd64Imm, asmMov64Reg, asmPair_Add64Imm_Mov64Reg},
+	{asmLdxbNoGap, asmJeqImmJcc, asmPair_LdxbNoGap_JeqImmJcc},
+	{asmRsh64Imm, asmMov64Reg, asmPair_Rsh64Imm_Mov64Reg},
+	{asmLsh64Imm, asmRsh64Imm, asmPair_Lsh64Imm_Rsh64Imm},
+	{asmLdxwStack, asmLsh64Imm, asmPair_LdxwStack_Lsh64Imm},
+	{asmJneImmJcc, asmMov64Imm, asmPair_JneImmJcc_Mov64Imm},
+	{asmJneImmJcc, asmMov64Reg, asmPair_JneImmJcc_Mov64Reg},
+	{asmJneImmJcc, asmLdxdwNoGap, asmPair_JneImmJcc_LdxdwNoGap},
+	{asmJneImmJcc, asmLdxdwStack, asmPair_JneImmJcc_LdxdwStack},
+	{asmJeqImmJcc, asmMov64Reg, asmPair_JeqImmJcc_Mov64Reg},
+	{asmJeqImmJcc, asmLdxdwNoGap, asmPair_JeqImmJcc_LdxdwNoGap},
+	{asmJeqImmJcc, asmLdxdwStack, asmPair_JeqImmJcc_LdxdwStack},
+}

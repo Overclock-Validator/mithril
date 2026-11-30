@@ -3,6 +3,7 @@ package sbpf
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -23,8 +24,17 @@ type Program struct {
 	// `call imm` slot at pc (non-static-syscall versions), or -1.
 	CallTargets []int32
 
+	// callTargetImms holds the unique immediates of CallTargets >= 0 so
+	// unshadowedCallTargets checks only call targets instead of all slots.
+	callTargetImms []uint32
+
 	// callCheck remembers the last answer of unshadowedCallTargets.
 	callCheck atomic.Pointer[callCheck]
+
+	// asmOnce/asmSlots cache pre-decoded, specialized asmText slices for NoGap
+	// amd64 execution, indexed by [dynamicStackFrames][hasFastCalls].
+	asmOnce  [2][2]sync.Once
+	asmSlots [2][2][]Slot
 }
 
 // callCheck is the result of checking a program's internal call targets
@@ -51,13 +61,22 @@ func (p *Program) unshadowedCallTargets(id any, gen uint64, registry SyscallRegi
 	c := p.callCheck.Load()
 	if c == nil || c.gen != gen || c.id != id {
 		c = &callCheck{id: id, gen: gen, clean: true}
-		for pc, target := range p.CallTargets {
-			if target < 0 {
-				continue
+		if p.callTargetImms != nil {
+			for _, imm := range p.callTargetImms {
+				if _, isSyscall := registry(imm); isSyscall {
+					c.clean = false
+					break
+				}
 			}
-			if _, isSyscall := registry(p.Text[pc].Uimm()); isSyscall {
-				c.clean = false
-				break
+		} else {
+			for pc, target := range p.CallTargets {
+				if target < 0 {
+					continue
+				}
+				if _, isSyscall := registry(p.Text[pc].Uimm()); isSyscall {
+					c.clean = false
+					break
+				}
 			}
 		}
 		p.callCheck.Store(c)
@@ -76,23 +95,35 @@ func (p *Program) ResolveCallTargets() {
 		return
 	}
 	targets := make([]int32, len(p.Text))
+	seenImms := make(map[uint32]struct{})
+	var imms []uint32
 	for pc, slot := range p.Text {
 		targets[pc] = -1
 		if slot.Op() == OpCall {
-			if t, ok := p.Funcs[slot.Uimm()]; ok {
+			imm := slot.Uimm()
+			if t, ok := p.Funcs[imm]; ok {
 				// Loaded ELF targets fit. Keep the map path available for
 				// programs constructed with a wider instruction index.
 				if t > math.MaxInt32 {
 					p.CallTargets = nil
+					p.callTargetImms = nil
 					return
 				}
 				if t >= 0 {
 					targets[pc] = int32(t)
+					if _, dup := seenImms[imm]; !dup {
+						seenImms[imm] = struct{}{}
+						imms = append(imms, imm)
+					}
 				}
 			}
 		}
 	}
 	p.CallTargets = targets
+	if imms == nil {
+		imms = []uint32{}
+	}
+	p.callTargetImms = imms
 }
 
 // SetLoadedText installs loader-owned instruction bytes after all relocations.
@@ -134,6 +165,12 @@ func (p *Program) MemoryBytes() uint64 {
 	}
 	if len(p.Funcs) > 0 {
 		total += uint64(len(p.Funcs)) * 32
+	}
+	total += uint64(len(p.callTargetImms)) * 4
+	// The assembly loop keeps its own copy of the text, built at the first
+	// execution, after the cache has weighed the program: count it up front.
+	if useAsmLoop && asmLoopAvailable() && len(p.Text) > 0 {
+		total += uint64(len(p.Text)+1) * SlotSize
 	}
 	return total
 }

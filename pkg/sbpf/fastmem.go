@@ -13,14 +13,14 @@ import "unsafe"
 // A window that needs special handling (VASA input regions, ...) has
 // rlen = wlen = 0 and falls back to translateInternal.
 type memRegion struct {
-	base    unsafe.Pointer // host address of window offset `start`
-	start   uint64         // offset of the region within its 4 GiB window
-	rlen    uint64
-	wlen    uint64
-	gapBit  uint64
-	gapMask uint64
-	dirty   uint64 // 4 KiB page bitmap of fast-path writes (stack/heap only matter)
-	_       uint64 // pads the record to 64 bytes, so indexing the table is a shift
+	base      unsafe.Pointer // host address of window offset `start`
+	start     uint64         // offset of the region within its 4 GiB window
+	rlen      uint64
+	wlen      uint64
+	gapBit    uint64
+	gapMask   uint64
+	dirty     uint64 // 4 KiB page bitmap of fast-path writes (stack/heap only matter)
+	fullStart uint64 // (window<<32) | start; keeps record at 64 bytes
 }
 
 // emptyRegion never matches any access.

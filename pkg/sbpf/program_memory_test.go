@@ -19,3 +19,20 @@ func TestWideCallTargetUsesFunctionMap(t *testing.T) {
 		t.Fatal("wide call target must use the function map")
 	}
 }
+
+// The assembly loop copies the text at the first execution, after the program
+// cache has weighed the program.
+func TestProgramMemoryCountsAssemblyText(t *testing.T) {
+	defer func(on bool) { useAsmLoop = on }(useAsmLoop)
+	p := &Program{Text: make([]Slot, 20)}
+	useAsmLoop = false
+	without := p.MemoryBytes()
+	useAsmLoop = true
+	want := uint64(0)
+	if asmLoopAvailable() {
+		want = 21 * SlotSize
+	}
+	if got := p.MemoryBytes() - without; got != want {
+		t.Fatalf("assembly text bytes = %d, want %d", got, want)
+	}
+}
