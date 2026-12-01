@@ -3463,7 +3463,7 @@ func ReplayBlocks(
 					break
 				}
 				if len(block.AlpenglowFinalCert) > 0 {
-					if !block.IsSkipped && earlyFooterCertPrefetchEnabled && asyncObserverFooterCertsEnabled {
+					if !block.IsSkipped && footerCertBesideExecution(block.Slot, currentEpoch, epochSchedule) {
 						rawCert := bytes.Clone(block.AlpenglowFinalCert)
 						ch := make(chan []alpenglow.BlockID, 1)
 						footerIngest.Add(1)
