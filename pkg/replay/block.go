@@ -4704,8 +4704,12 @@ func appendModifiedAccountCopiesWithPrehash(dst []*accounts.Account, slotCtx *se
 					// BPF deserialization aliases SerializedParameterArena into Account.Data,
 					// and replay has joined all slot writers before finalization. Wrap a
 					// frozen header with cap==len instead of cloning every payload.
+					// Data that was cut short is copied: the retained bytes count
+					// its length, not the buffer it would keep.
 					acct, err = slotCtx.GetAccountShared(key)
-					if err == nil {
+					if err == nil && cap(acct.Data)-len(acct.Data) > len(acct.Data)/8 {
+						acct = acct.CloneLarge(modifiedAccountCopyMaxWorkers)
+					} else if err == nil {
 						header := *acct
 						header.Data = acct.Data[:len(acct.Data):len(acct.Data)]
 						acct = &header

@@ -12,7 +12,7 @@ import (
 // of the block replaced it (by an early execution that started before, or by a
 // query on the bank). Its data must not be handed to another transaction.
 func TestPublishedAccountDataIsNotReused(t *testing.T) {
-	const size = 40 << 10
+	const size = 46 << 10 // close below a bucket, so the buffers are pooled
 	key := [32]byte{1}
 	parent := accounts.NewMemAccounts()
 	require.NoError(t, parent.SetAccount(&key, &accounts.Account{Key: key, Lamports: 1, Data: make([]byte, size)}))
@@ -24,6 +24,7 @@ func TestPublishedAccountDataIsNotReused(t *testing.T) {
 		tx := NewTransactionAccountsFromRefs([]*accounts.Account{cur}, []bool{true})
 		acct, err := tx.Touch(0)
 		require.NoError(t, err)
+		require.Len(t, tx.pooledCowBufs, 1)
 		for i := range acct.Data {
 			acct.Data[i] = fill
 		}
@@ -51,7 +52,7 @@ func TestPublishedAccountDataIsNotReused(t *testing.T) {
 // A buffer a resize replaced within the transaction is not published, so it can
 // be used again; the published one cannot.
 func TestReplacedBufferIsReusedPublishedOneIsNot(t *testing.T) {
-	const size = 100 << 10 // a size no other test uses
+	const size = 120 << 10 // a bucket no other test uses
 	tx := NewTransactionAccountsFromRefs([]*accounts.Account{{Lamports: 1, Data: make([]byte, size)}}, []bool{true})
 	acct, err := tx.Touch(0)
 	require.NoError(t, err)
@@ -68,4 +69,14 @@ func TestReplacedBufferIsReusedPublishedOneIsNot(t *testing.T) {
 		found = found || replaced == &(*holder)[0]
 	}
 	require.True(t, found)
+}
+
+// Retained bytes count an account's data, so a buffer much larger than it must
+// not back it.
+func TestPooledBufferIsCloseToAccountSize(t *testing.T) {
+	for _, n := range []int{32 << 10, 33 << 10, 40 << 10, 47 << 10, 100 << 10, 1<<20 + 1, 10 << 20} {
+		if holder, _ := allocCowBuf(n); holder != nil {
+			require.LessOrEqual(t, len(*holder)-n, n/8)
+		}
+	}
 }
