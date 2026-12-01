@@ -21,8 +21,6 @@ import (
 	//"github.com/Overclock-Validator/mithril/pkg/mlog"
 )
 
-const numInputCache = 16
-
 // Interpreter implements the SBF core in pure Go.
 type Interpreter struct {
 	program        *Program
@@ -64,9 +62,7 @@ type Interpreter struct {
 	fastCalls []int32
 
 	// Fast-path translation table indexed by (vaddr >> 32); see fastmem.go.
-	regions      [numFastRegions]memRegion
-	inCache      [numInputCache]memRegion
-	inCacheCount uint64
+	regions [numFastRegions]memRegion
 	// dirtyLo/dirtyHi: byte range written through translateInternal;
 	// memRegion.dirty: 4 KiB page bitmap of writes through the fast path.
 	dirtyLo [numFastRegions]uint64
@@ -76,7 +72,6 @@ type Interpreter struct {
 	// hits (MRU) so multi-account programs avoid binary search on switches.
 	inputRegionHint  int
 	inputRegionHints [3]int
-	needReprime      bool
 }
 
 // dirtyRange returns the union of the byte ranges that may have been written
@@ -139,72 +134,36 @@ func (ip *Interpreter) Init(p *Program, opts *VMOpts) {
 	}
 
 	rem := opts.ComputeMeter.Remaining()
-	ip.program = p
-	ip.textVA = p.TextVA
-	ip.textBytes = p.TextBytes
-	ip.text = p.Text
-	ip.ro = p.RO
-	ip.stack = NewStack(p.SbpfVersion, opts.DisableStackFrameGaps)
-	ip.heap = heap
-	ip.heapBuffer = hb
-	ip.input = opts.Input
-	ip.inputRegions = opts.InputRegions
-	ip.inputOnWrite = opts.InputOnWrite
-	ip.inputDataVaddr = opts.InputDataVaddr
-	ip.entry = p.Entrypoint
-	ip.heapSize = 0
-	ip.syscalls = opts.Syscalls
-	ip.funcs = p.Funcs
-	ip.vmContext = opts.Context
-	ip.cancel = opts.Cancel
-	ip.trace = opts.Tracer
-	ip.computeMeter = opts.ComputeMeter
-	ip.dueInstrCount = 0
-	ip.prevInstrMeter = rem
-	ip.initialInstrMeter = rem
-	ip.enableTracing = opts.EnableTracing
-	ip.sbpfVersion = p.SbpfVersion
-	ip.programId = opts.ProgramId
-	ip.txSignature = opts.TxSignature
-	ip.callTargets = p.CallTargets
-	ip.fastCalls = p.unshadowedCallTargets(opts.SyscallsID, opts.SyscallsGen, opts.Syscalls)
-	ip.regions = [numFastRegions]memRegion{}
-	clear(ip.inCache[:ip.inCacheCount])
-	ip.inCacheCount = 0
-	ip.inputRegionHint = 0
-	ip.inputRegionHints = [3]int{}
-	ip.needReprime = false
+	*ip = Interpreter{
+		program:           p,
+		textVA:            p.TextVA,
+		textBytes:         p.TextBytes,
+		text:              p.Text,
+		ro:                p.RO,
+		stack:             NewStack(p.SbpfVersion, opts.DisableStackFrameGaps),
+		heap:              heap,
+		heapBuffer:        hb,
+		input:             opts.Input,
+		inputRegions:      opts.InputRegions,
+		inputOnWrite:      opts.InputOnWrite,
+		inputDataVaddr:    opts.InputDataVaddr,
+		entry:             p.Entrypoint,
+		syscalls:          opts.Syscalls,
+		funcs:             p.Funcs,
+		vmContext:         opts.Context,
+		cancel:            opts.Cancel,
+		trace:             opts.Tracer,
+		computeMeter:      opts.ComputeMeter,
+		prevInstrMeter:    rem,
+		initialInstrMeter: rem,
+		enableTracing:     opts.EnableTracing,
+		sbpfVersion:       p.SbpfVersion,
+		programId:         opts.ProgramId,
+		txSignature:       opts.TxSignature,
+		callTargets:       p.CallTargets,
+		fastCalls:         p.unshadowedCallTargets(opts.SyscallsID, opts.SyscallsGen, opts.Syscalls),
+	}
 	ip.initRegions()
-}
-
-// Release clears pointer-bearing fields of a pooled Interpreter so GC does not
-// retain transaction/program state, without zeroing the full ~1.7 KB struct.
-func (ip *Interpreter) Release() {
-	ip.program = nil
-	ip.cancel = nil
-	ip.textBytes = nil
-	ip.text = nil
-	ip.ro = nil
-	ip.stack = Stack{}
-	ip.heap = nil
-	ip.heapBuffer = nil
-	ip.input = nil
-	ip.inputRegions = nil
-	ip.inputOnWrite = nil
-	ip.syscalls = nil
-	ip.funcs = nil
-	ip.vmContext = nil
-	ip.trace = nil
-	ip.computeMeter = nil
-	ip.callTargets = nil
-	ip.fastCalls = nil
-	for i := range ip.regions {
-		ip.regions[i].base = nil
-	}
-	for i := uint64(0); i < ip.inCacheCount; i++ {
-		ip.inCache[i].base = nil
-	}
-	ip.inCacheCount = 0
 }
 
 // initRegions fills the fast-path translation table. Windows that need the
@@ -245,59 +204,6 @@ func (ip *Interpreter) initRegions() {
 	if len(ip.inputRegions) == 0 && len(ip.input) != 0 {
 		ip.regions[VaddrInput>>32] = memRegion{base: unsafe.Pointer(&ip.input[0]), rlen: uint64(len(ip.input)), wlen: uint64(len(ip.input))}
 	}
-}
-
-// primeInputCache caches the first mapped regions for interpreter and syscall reads.
-func (ip *Interpreter) primeInputCache() {
-	regs := ip.inputRegions
-	if len(regs) == 0 {
-		return
-	}
-	primarySet := false
-	cnt := 0
-	for i := range regs {
-		r := &regs[i]
-		cacheLen := min(r.RegionSize, r.AddressSpaceReserved)
-		if cacheLen == 0 {
-			continue
-		}
-		var base unsafe.Pointer
-		if r.Data != nil {
-			if uint64(len(r.Data)) < cacheLen {
-				cacheLen = uint64(len(r.Data))
-			}
-			if cacheLen == 0 {
-				continue
-			}
-			base = unsafe.Pointer(unsafe.SliceData(r.Data))
-		} else {
-			if r.HostOffset >= uint64(len(ip.input)) {
-				continue
-			}
-			if avail := uint64(len(ip.input)) - r.HostOffset; avail < cacheLen {
-				cacheLen = avail
-			}
-			if cacheLen == 0 {
-				continue
-			}
-			base = unsafe.Pointer(&ip.input[r.HostOffset])
-		}
-		mr := memRegion{base: base, start: r.Offset, rlen: cacheLen}
-		if r.Writable {
-			mr.wlen = cacheLen
-		}
-		if !primarySet {
-			ip.regions[VaddrInput>>32] = mr
-			primarySet = true
-		} else {
-			ip.inCache[cnt] = mr
-			cnt++
-			if cnt == numInputCache {
-				break
-			}
-		}
-	}
-	ip.inCacheCount = uint64(cnt)
 }
 
 // clearDirtyPages zeroes only the 4 KiB pages set in pages (bounded by size).
@@ -482,13 +388,12 @@ func (ip *Interpreter) Run() (ret uint64, cuConsumed uint64, err error) {
 		}
 		due = 0
 		nextPoll = 0
-		// Only CPI (via SetInputRegionData) mutates inputRegions externally;
-		// translateInputRegion's OnWrite already invalidates on COW/growth.
-		// Keep regions[4] and inCache warm across ordinary syscalls, and
-		// re-prime immediately after CPI invalidations.
-		if ip.needReprime {
-			ip.needReprime = false
-			ip.primeInputCache()
+		// A syscall (CPI in particular) may have changed the input regions;
+		// drop the cached input-region fast path entry, it is re-populated on
+		// the next slow-path translation. (With a plain, region-less input the
+		// entry is static and stays.)
+		if len(ip.inputRegions) != 0 {
+			ip.regions[VaddrInput>>32] = emptyRegion
 		}
 	}
 	flushDue := func() {
@@ -498,9 +403,6 @@ func (ip *Interpreter) Run() (ret uint64, cuConsumed uint64, err error) {
 		}
 	}
 	reloadBudget()
-	if len(ip.inputRegions) != 0 {
-		ip.primeInputCache()
-	}
 
 mainLoop:
 	for i := 0; true; i++ {
@@ -1250,29 +1152,6 @@ func (ip *Interpreter) translateInternal(addr uint64, size uint64, write bool) (
 			return emptySlice, nil
 		}
 		if len(ip.inputRegions) != 0 {
-			// Check recently mapped regions before searching the region table.
-			reg := &ip.regions[VaddrInput>>32]
-			limit := reg.rlen
-			if write {
-				limit = reg.wlen
-			}
-			if limit != 0 && lo >= reg.start {
-				if off := lo - reg.start; off+size >= off && off+size <= limit {
-					return unsafe.Add(reg.base, off), nil
-				}
-			}
-			for i := uint64(0); i < ip.inCacheCount; i++ {
-				c := &ip.inCache[i]
-				clim := c.rlen
-				if write {
-					clim = c.wlen
-				}
-				if clim != 0 && lo >= c.start {
-					if off := lo - c.start; off+size >= off && off+size <= clim {
-						return unsafe.Add(c.base, off), nil
-					}
-				}
-			}
 			return ip.translateInputRegion(lo, size, write)
 		}
 		if lo+size < lo || lo+size > uint64(len(ip.input)) {
@@ -1355,21 +1234,6 @@ func (ip *Interpreter) inputRegionIndex(offset uint64) int {
 	return -1
 }
 
-func (ip *Interpreter) evictInputCache(start uint64) {
-	if ip.regions[VaddrInput>>32].start == start {
-		ip.regions[VaddrInput>>32] = emptyRegion
-	}
-	for i := 0; i < int(ip.inCacheCount); i++ {
-		if ip.inCache[i].start == start {
-			last := int(ip.inCacheCount) - 1
-			ip.inCache[i] = ip.inCache[last]
-			ip.inCache[last] = emptyRegion
-			ip.inCacheCount = uint64(last)
-			return
-		}
-	}
-}
-
 func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (unsafe.Pointer, error) {
 	idx := ip.inputRegionIndex(offset)
 	if idx < 0 {
@@ -1384,13 +1248,13 @@ func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (un
 	}
 	if write && (!region.Writable || requestedLen > region.RegionSize) {
 		if region.OnWrite != nil {
-			// Evict only this region so the other primed accounts stay hot in inCache.
-			ip.evictInputCache(region.Offset)
+			// The callback may replace region.Data / grow the region: drop the cache.
+			ip.regions[VaddrInput>>32] = emptyRegion
 			if err := region.OnWrite(region, requestedLen); err != nil {
 				return nil, err
 			}
 		} else if region.CanWrite && ip.inputOnWrite != nil {
-			ip.evictInputCache(region.Offset)
+			ip.regions[VaddrInput>>32] = emptyRegion
 			if err := ip.inputOnWrite(ip.vmContext, region, requestedLen); err != nil {
 				return nil, err
 			}
@@ -1400,7 +1264,7 @@ func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (un
 		if !write || !region.Writable {
 			return nil, NewExcBadAccess(VaddrInput+offset, size, write, "out-of-bounds input access")
 		}
-		ip.evictInputCache(region.Offset)
+		ip.regions[VaddrInput>>32] = emptyRegion
 		region.RegionSize = region.AddressSpaceReserved
 	}
 	if write && !region.Writable {
@@ -1423,7 +1287,7 @@ func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (un
 	// same idea as Agave's MappingCache). Only the currently mapped
 	// RegionSize bytes are exposed; anything beyond takes the slow path
 	// again so that OnWrite / growth semantics are preserved.
-	cacheLen := min(region.RegionSize, region.AddressSpaceReserved)
+	cacheLen := region.RegionSize
 	if region.Data == nil {
 		cacheLen = min(cacheLen, uint64(len(ip.input))-region.HostOffset)
 	} else {
@@ -1433,35 +1297,6 @@ func (ip *Interpreter) translateInputRegion(offset, size uint64, write bool) (un
 		cached := memRegion{base: base, start: region.Offset, rlen: cacheLen}
 		if region.Writable {
 			cached.wlen = cacheLen
-		}
-		if old := ip.regions[VaddrInput>>32]; old.rlen != 0 && old.start != cached.start {
-			cnt := int(ip.inCacheCount)
-			placed := false
-			for i := 0; i < cnt; i++ {
-				if ip.inCache[i].start == old.start {
-					ip.inCache[i] = old
-					placed = true
-					break
-				}
-			}
-			if !placed {
-				if cnt < numInputCache {
-					ip.inCache[cnt] = old
-					ip.inCacheCount = uint64(cnt + 1)
-				} else {
-					copy(ip.inCache[1:], ip.inCache[:numInputCache-1])
-					ip.inCache[0] = old
-				}
-			}
-		}
-		for i := 0; i < int(ip.inCacheCount); i++ {
-			if ip.inCache[i].start == cached.start {
-				last := int(ip.inCacheCount) - 1
-				ip.inCache[i] = ip.inCache[last]
-				ip.inCache[last] = emptyRegion
-				ip.inCacheCount = uint64(last)
-				break
-			}
 		}
 		ip.regions[VaddrInput>>32] = cached
 	}
@@ -1524,9 +1359,6 @@ func (ip *Interpreter) SetInputRegionData(addr uint64, data []byte, length uint6
 	region.RegionSize = length
 	region.Writable = writable
 	ip.regions[VaddrInput>>32] = emptyRegion
-	clear(ip.inCache[:ip.inCacheCount])
-	ip.inCacheCount = 0
-	ip.needReprime = true
 	return true
 }
 

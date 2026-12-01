@@ -713,7 +713,7 @@ func releaseVMExecScratch(execCtx *ExecutionCtx, sc *vmExecScratch, inputRegions
 	sc.opts.InputOnWrite = nil
 	sc.opts.Cancel = nil
 	sc.opts.Tracer = nil
-	sc.interpreter.Release()
+	sc.interpreter = sbpf.Interpreter{}
 	vmExecPool.Put(sc)
 }
 

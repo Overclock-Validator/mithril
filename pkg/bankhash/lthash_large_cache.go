@@ -64,8 +64,8 @@ var ltHashLargeMode = func() int {
 // if it has one. Remembering smaller accounts costs more in bookkeeping than
 // the hashing it saves.
 const (
-	ltHashCacheMinBytes = 16 << 10
-	ltHashCacheEntries  = 512
+	ltHashCacheMinBytes = 128 << 10
+	ltHashCacheEntries  = 64
 	// ltHashSelfCheckEvery: one use in this many is verified in full.
 	ltHashSelfCheckEvery = 64
 )
@@ -83,7 +83,7 @@ const (
 var (
 	ltHashTreeInline = lthash.TreeAccelerated()
 	// ltHashTreeMinBytes is the data size from which an account gets a tree.
-	ltHashTreeMinBytes = map[bool]int{true: 64 << 10, false: 2 << 20}[ltHashTreeInline]
+	ltHashTreeMinBytes = map[bool]int{true: 256 << 10, false: 2 << 20}[ltHashTreeInline]
 	// A tree is updated only while at most one chunk in
 	// ltHashTreeMaxDirtyDivisor changed.
 	ltHashTreeMaxDirtyDivisor = map[bool]int{true: 3, false: 20}[ltHashTreeInline]
