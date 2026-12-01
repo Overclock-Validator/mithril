@@ -269,6 +269,9 @@ type TipPath struct {
 	// reaching consensus: from its kernel receive time when known (then it
 	// is ReceiveToFull + FullToReplayed), otherwise from full assembly.
 	LastShredToReplayed Timing
+	// FirstShredToReplayed runs from the slot's first accepted shred to the
+	// same end: whether the block is ready sooner, however its shreds arrive.
+	FirstShredToReplayed Timing
 	// Where the block's data shreds came from: DataShreds in the block,
 	// RepairedShreds delivered by repair, RecoveredShreds rebuilt from
 	// coding shreds.

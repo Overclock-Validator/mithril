@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
 	repairproto "github.com/Overclock-Validator/mithril/pkg/repair"
@@ -81,6 +83,19 @@ const (
 	repairMaxAttemptsHeadEndgame = 3
 	repairMaxAttemptsHead        = 1
 	repairMaxAttemptsBulk        = 1
+	// Repair of a node at the live tip (see liveTipRepair). Catch-up keeps the
+	// constants above.
+	liveTipMaxLag           = 8 // slots from the newest executed to the newest observed
+	liveTipScanInterval     = 25 * time.Millisecond
+	liveTipRetryHeadEndgame = 50 * time.Millisecond
+	liveTipRetryHeadNear    = 80 * time.Millisecond
+	liveTipRetryHeadFar     = 150 * time.Millisecond
+	liveTipRetryEdge        = 100 * time.Millisecond
+	liveTipMaxAttempts      = 2                     // a silent peer is replaced once
+	liveTipFECGrace         = 15 * time.Millisecond // a set Turbine is still filling
+	liveTipFirstFECGrace    = 10 * time.Millisecond
+	liveTipRankedCap        = 64 // peers with the best service records
+	liveTipExploreMod       = 16 // one request in this many goes to any peer
 	// Expired-request memory: (responder, nonce) keys of timed-out requests,
 	// two rotating generations. A response landing after expiry is matched
 	// here instead of vanishing into ignored_old — it counts as a LATE
@@ -209,6 +224,12 @@ type RepairStats struct {
 	// response latency driving it.
 	TimeoutMillis     int64
 	AvgResponseMillis int64
+	// Scans for missing shreds so far, and the time they held the assembler's
+	// lock: in all, and the longest since the last report.
+	Scans         uint64
+	ScanHeld      time.Duration
+	ScanHeldMax   time.Duration
+	LiveTipRepair bool
 }
 
 type repairRequestKind uint8
@@ -352,6 +373,7 @@ type repairClient struct {
 	expiredCur  map[repairResponseKey]outstandingRepairRequest
 	expiredPrev map[repairResponseKey]outstandingRepairRequest
 
+	liveTip       atomic.Bool // the last scan found the node at the live tip
 	requests      atomic.Uint64
 	responses     atomic.Uint64
 	timeouts      atomic.Uint64
@@ -393,7 +415,13 @@ func (c *repairClient) wakePriority() {
 }
 
 func (c *repairClient) run(ctx context.Context, conn *net.UDPConn, assembler *SlotAssembler) {
-	runRepairSchedule(ctx, c.priorityWake, repairScanInterval, 20*time.Millisecond, func() {
+	interval := func() time.Duration {
+		if c.liveTip.Load() {
+			return liveTipScanInterval
+		}
+		return repairScanInterval
+	}
+	runRepairSchedule(ctx, c.priorityWake, interval, 20*time.Millisecond, func() {
 		c.expireOutstanding(time.Now())
 		c.repairOnce(conn, assembler)
 	})
@@ -401,9 +429,11 @@ func (c *repairClient) run(ctx context.Context, conn *net.UDPConn, assembler *Sl
 
 // Keep periodic scans for retries/freshness. Coalesce urgent hints and bound
 // scan frequency; all sends still use the existing token bucket, admission,
-// retry, fanout and peer budgets. The loop remains the sole sender.
-func runRepairSchedule(ctx context.Context, wake <-chan struct{}, interval, minSpacing time.Duration, scan func()) {
-	ticker := time.NewTicker(interval)
+// retry, fanout and peer budgets. The loop remains the sole sender. interval is
+// asked again after every scan.
+func runRepairSchedule(ctx context.Context, wake <-chan struct{}, interval func() time.Duration, minSpacing time.Duration, scan func()) {
+	period := interval()
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	var timer *time.Timer
 	var urgent <-chan time.Time
@@ -422,6 +452,10 @@ func runRepairSchedule(ctx context.Context, wake <-chan struct{}, interval, minS
 		}
 		scan()
 		last = time.Now()
+		if next := interval(); next != period {
+			period = next
+			ticker.Reset(period)
+		}
 	}
 	schedule := func() {
 		if delay := minSpacing - time.Since(last); delay <= 0 {
@@ -450,9 +484,11 @@ func (c *repairClient) repairOnce(conn *net.UDPConn, assembler *SlotAssembler) {
 	if len(peers) == 0 {
 		return
 	}
-	priority, edge := assembler.RepairRequestsTiered(repairMaxSlotsPerScan, repairMaxMissingPerSlot)
+	now := time.Now()
+	priority, edge, live := assembler.repairRequestsTiered(repairMaxSlotsPerScan, repairMaxMissingPerSlot, now, global.ReplayFrontier())
+	c.liveTip.Store(live)
 	c.setRepairHead(priority)
-	child, haveChild := assembler.childRepairRequest(time.Now())
+	child, haveChild := assembler.childRepairRequest(now)
 	if len(priority)+len(edge) == 0 && !haveChild {
 		return
 	}
@@ -463,6 +499,9 @@ func (c *repairClient) repairOnce(conn *net.UDPConn, assembler *SlotAssembler) {
 	var headPol *retryPolicy
 	if len(priority) > 0 {
 		p := headPolicy(len(priority[0].MissingDataShreds))
+		if live {
+			p = liveTipHeadPolicy(len(priority[0].MissingDataShreds))
+		}
 		headPol = &p
 		// Head admission share: the head stays strictly first in line, but
 		// may hold at most its share of the admission window — the remainder
@@ -503,8 +542,12 @@ func (c *repairClient) repairOnce(conn *net.UDPConn, assembler *SlotAssembler) {
 	// competes with the head for budget against colder peers. The reserve is
 	// sized by the edge's actual demand, so a blocked head is never capped
 	// below what the edge can use; leftover head budget flows to the edge.
-	spent := c.sendTier(conn, peers, priority, splitRepairBudget(budget, edgeDemand), headPol, acct)
-	spent += c.sendTier(conn, peers, edge, budget-spent, nil, acct)
+	rest := bulkPolicy()
+	if live {
+		rest = liveTipEdgePolicy()
+	}
+	spent := c.sendTier(conn, peers, priority, splitRepairBudget(budget, edgeDemand), headPol, rest, acct)
+	spent += c.sendTier(conn, peers, edge, budget-spent, nil, rest, acct)
 	// Parent/normal repair and freshness keep first claim on every token.
 	if haveChild {
 		spent += c.sendChildRepair(conn, peers, child, budget-spent, acct)
@@ -545,11 +588,10 @@ func splitRepairBudget(budget, edgeDemand int) int {
 // how many packets went out. When headPol != nil the FIRST request (the
 // emission-gating head) uses that policy; every other request in the tier
 // (and the whole edge tier) uses the bulk policy.
-func (c *repairClient) sendTier(conn *net.UDPConn, peers []gossip.RepairPeer, requests []SlotRepairRequest, budget int, headPol *retryPolicy, acct time.Duration) int {
+func (c *repairClient) sendTier(conn *net.UDPConn, peers []gossip.RepairPeer, requests []SlotRepairRequest, budget int, headPol *retryPolicy, rest retryPolicy, acct time.Duration) int {
 	sent := 0
-	bulk := bulkPolicy()
 	for reqIdx, req := range requests {
-		pol := bulk
+		pol := rest
 		if headPol != nil && reqIdx == 0 {
 			pol = *headPol
 		}
@@ -754,6 +796,34 @@ func headPolicy(missing int) retryPolicy {
 	default:
 		return retryPolicy{repairRetryHeadFar, 1, repairMaxAttemptsHead}
 	}
+}
+
+// liveTipRepair tunes repair while the newest executed slot is within
+// liveTipMaxLag of the newest observed one: scans every 25 ms, a second peer
+// when the first stays silent, a short wait for sets Turbine is still filling,
+// and fewer, faster peers. MITHRIL_LIVE_TIP_REPAIR=0 turns it off.
+var liveTipRepair = os.Getenv("MITHRIL_LIVE_TIP_REPAIR") != "0"
+
+// atLiveTip reports whether replay is close to the newest slot observed. Both
+// are 0 until known. Replay may lead when shreds of its slot are older than
+// those of the newest one.
+func atLiveTip(frontier, newest uint64) bool {
+	return frontier != 0 && newest != 0 && newest <= frontier+liveTipMaxLag
+}
+
+func liveTipHeadPolicy(missing int) retryPolicy {
+	switch {
+	case missing <= repairHeadFanoutMaxMissing:
+		return retryPolicy{liveTipRetryHeadEndgame, 2, repairMaxAttemptsHeadEndgame}
+	case missing <= repairRetryHeadNearMissing:
+		return retryPolicy{liveTipRetryHeadNear, 1, liveTipMaxAttempts}
+	default:
+		return retryPolicy{liveTipRetryHeadFar, 1, liveTipMaxAttempts}
+	}
+}
+
+func liveTipEdgePolicy() retryPolicy {
+	return retryPolicy{liveTipRetryEdge, 1, liveTipMaxAttempts}
 }
 
 func bulkPolicy() retryPolicy {
@@ -1071,13 +1141,17 @@ func (c *repairClient) nextPeerForRequestLocked(peers []gossip.RepairPeer, reque
 	// a fixed number that throttles a small validator set.
 	cap := c.adaptivePerPeerCapLocked(len(peers))
 	c.gateCursor++
-	// 3 of 4 requests go to the quality-ranked responder set; every 4th
-	// round-robins the FULL set so new or newly-caught-up peers keep being
+	// 3 of 4 requests (15 of 16 at the live tip) go to the quality-ranked
+	// responder set; every other one round-robins the FULL set so new or newly-caught-up peers keep being
 	// discovered and the responder set can grow back after churn. Both
 	// rings skip SATURATED peers (per-peer inflight cap): a slow peer's
 	// admission slots recycle 5-8x slower than a fast one's, so unbounded
 	// per-peer queueing lets the slow population clog the whole window.
-	if c.gateCursor%4 != 0 {
+	explore := uint64(4)
+	if c.liveTip.Load() && len(c.ranked) >= repairRankedMinPeers {
+		explore = liveTipExploreMod
+	}
+	if c.gateCursor%explore != 0 {
 		if peer, ok := c.pickHeadResponderLocked(peers, cap, request); ok {
 			return peer, true
 		}
@@ -1170,6 +1244,9 @@ func (c *repairClient) rebuildRankedLocked(peers []gossip.RepairPeer, now time.T
 		} else {
 			keep = repairRankedMinPeers
 		}
+	}
+	if c.liveTip.Load() {
+		keep = min(keep, liveTipRankedCap)
 	}
 	c.ranked = c.ranked[:0]
 	for _, sp := range responders[:keep] {
@@ -1539,5 +1616,5 @@ func (c *repairClient) sendChildRepair(conn *net.UDPConn, peers []gossip.RepairP
 		return 0
 	}
 	req.NeedHighestDataShred = false
-	return c.sendTier(conn, peers, []SlotRepairRequest{req}, min(room, budget), nil, acct)
+	return c.sendTier(conn, peers, []SlotRepairRequest{req}, min(room, budget), nil, bulkPolicy(), acct)
 }
