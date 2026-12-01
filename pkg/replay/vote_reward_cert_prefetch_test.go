@@ -192,3 +192,15 @@ func TestRewardCertPrefetchDeduplicatesIdenticalEarlyOffers(t *testing.T) {
 	_, ok = c.take(1001, []byte{9}, []byte{2}, material)
 	require.True(t, ok)
 }
+
+// The certificate in the first block of an epoch is applied before the fold
+// through its parent, not beside the block's execution.
+func TestFooterCertBesideExecutionNotAtTheEpochBoundary(t *testing.T) {
+	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 432_000, LeaderScheduleSlotOffset: 432_000}
+	first := 1102 * schedule.SlotsPerEpoch
+	require.True(t, footerCertBesideExecution(first-1, 1101, schedule))
+	require.False(t, footerCertBesideExecution(first, 1101, schedule))
+	require.False(t, footerCertBesideExecution(first+3, 1101, schedule), "the first slots of the epoch can be skipped")
+	require.True(t, footerCertBesideExecution(first+1, 1102, schedule))
+	require.False(t, footerCertBesideExecution(first, 1102, nil))
+}

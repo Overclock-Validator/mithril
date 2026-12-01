@@ -30,6 +30,16 @@ var rewardCertPrefetchEnabled = os.Getenv("MITHRIL_REWARD_CERT_PREFETCH") != "0"
 var earlyFooterCertPrefetchEnabled = os.Getenv("MITHRIL_EARLY_FOOTER_CERT_PREFETCH") != "0"
 var asyncObserverFooterCertsEnabled = os.Getenv("MITHRIL_ASYNC_OBSERVER_FOOTER_CERTS") != "0"
 
+// footerCertBesideExecution reports whether the final certificate in the footer
+// of the block at slot may be verified while the block executes. Not for the
+// first block of an epoch: before it executes, replay folds through its parent,
+// and that certificate may be what makes the parent final. Read too late, it
+// leaves the parent unfolded and replay stops at the boundary.
+func footerCertBesideExecution(slot, currentEpoch uint64, epochSchedule *sealevel.SysvarEpochSchedule) bool {
+	return earlyFooterCertPrefetchEnabled && asyncObserverFooterCertsEnabled &&
+		epochSchedule != nil && epochSchedule.GetEpoch(slot) == currentEpoch
+}
+
 // rewardCertPrefetchKeep bounds queued and finished validations. It covers the
 // blocks that can be queued ahead of replay; older entries (blocks that were
 // discarded before replay reached them) are dropped first.
