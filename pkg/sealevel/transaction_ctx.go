@@ -38,6 +38,9 @@ type TransactionAccounts struct {
 	// Originals[idx]: the shared account idx referred to before its first write,
 	// kept only when RecordWriteOriginals is set (nil otherwise).
 	Originals []*accounts.Account
+	// NoPooledBuffers makes writes copy to the heap. A simulation sets it: it
+	// gives no buffer back, so it would empty the pools replay uses.
+	NoPooledBuffers bool
 	// pooledCowBufs tracks >=32 KiB COW buffers allocated from cowBufPools so
 	// failed transactions can recycle them without zeroing or GC churn.
 	pooledCowBufs []pooledCowBuf
@@ -503,7 +506,7 @@ func (txAccounts *TransactionAccounts) Touch(idx uint64) (*accounts.Account, err
 	if txAccounts.Shared[idx] {
 		original := txAccounts.Accounts[idx]
 		var clonedAcct *accounts.Account
-		if txAccounts.OnFirstWriteClone == nil && len(original.Data) >= cowPoolMinSize && !original.Executable && original.Owner != a.BpfLoaderUpgradeableAddr {
+		if txAccounts.OnFirstWriteClone == nil && !txAccounts.NoPooledBuffers && len(original.Data) >= cowPoolMinSize && !original.Executable && original.Owner != a.BpfLoaderUpgradeableAddr {
 			if holder, bucket := allocCowBuf(len(original.Data)); holder != nil {
 				newCopy := *original
 				dst := (*holder)[:len(original.Data):len(original.Data)]

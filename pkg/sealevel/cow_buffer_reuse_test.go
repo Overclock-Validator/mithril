@@ -80,3 +80,17 @@ func TestPooledBufferIsCloseToAccountSize(t *testing.T) {
 		}
 	}
 }
+
+// A simulation copies to the heap and leaves the pools alone.
+func TestNoPooledBuffersCopiesToTheHeap(t *testing.T) {
+	const size = 46 << 10
+	shared := &accounts.Account{Lamports: 1, Data: bytes.Repeat([]byte{7}, size)}
+	tx := NewTransactionAccountsFromRefs([]*accounts.Account{shared}, []bool{true})
+	tx.NoPooledBuffers = true
+	acct, err := tx.Touch(0)
+	require.NoError(t, err)
+	require.Empty(t, tx.pooledCowBufs)
+	require.Equal(t, shared.Data, acct.Data)
+	acct.Data[0] = 9
+	require.EqualValues(t, 7, shared.Data[0])
+}
