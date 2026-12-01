@@ -133,8 +133,10 @@ func cowPoolBucket(n int) (int, int) {
 }
 
 func allocCowBuf(n int) (*[]byte, int) {
+	// A buffer much larger than the account would stay with it, uncounted, for
+	// as long as the account is retained.
 	b, sz := cowPoolBucket(n)
-	if b < 0 {
+	if b < 0 || sz-n > n/8 {
 		return nil, -1
 	}
 	initCowPools()
