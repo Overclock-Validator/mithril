@@ -202,4 +202,10 @@ func TestLastShredToReplayed(t *testing.T) {
 	recordTipPath(&fromKernel, in)
 	require.Equal(t, uint64(13*ms), fromKernel.LastShredToReplayed.SumNanoseconds, "ReceiveToFull + FullToReplayed")
 	require.Equal(t, fromKernel.ReceiveToFull.SumNanoseconds+10*uint64(ms), fromKernel.LastShredToReplayed.SumNanoseconds)
+	require.Zero(t, fromKernel.FirstShredToReplayed.Count, "first shred unknown")
+
+	in.firstNanos = full - 200*ms
+	var fromFirst mmetrics.TipPath
+	recordTipPath(&fromFirst, in)
+	require.Equal(t, uint64(210*ms), fromFirst.FirstShredToReplayed.SumNanoseconds)
 }

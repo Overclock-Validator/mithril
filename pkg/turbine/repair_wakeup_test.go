@@ -45,7 +45,7 @@ func TestRepairScheduleWakeCoalescingAndCancellation(t *testing.T) {
 	go func() {
 		defer close(done)
 		first := true
-		runRepairSchedule(ctx, wake, time.Hour, 20*time.Millisecond, func() {
+		runRepairSchedule(ctx, wake, func() time.Duration { return time.Hour }, 20*time.Millisecond, func() {
 			calls <- time.Now()
 			if first {
 				first = false
@@ -94,7 +94,7 @@ func TestRepairSchedulePeriodicWithoutWake(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runRepairSchedule(ctx, nil, time.Millisecond, time.Millisecond, func() {
+		runRepairSchedule(ctx, nil, func() time.Duration { return time.Millisecond }, time.Millisecond, func() {
 			select {
 			case calls <- struct{}{}:
 			default:
@@ -108,4 +108,27 @@ func TestRepairSchedulePeriodicWithoutWake(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestRepairScheduleFollowsInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	scans := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// One short period, then a long one: the second scan must not come.
+		runRepairSchedule(ctx, nil, func() time.Duration {
+			if scans == 0 {
+				return time.Millisecond
+			}
+			return time.Hour
+		}, time.Millisecond, func() { scans++ })
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	if scans != 1 {
+		t.Fatalf("scans = %d, want 1", scans)
+	}
 }

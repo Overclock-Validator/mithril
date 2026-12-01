@@ -632,7 +632,12 @@ func (r *UDPReceiver) repairStats() RepairStats {
 	if r.repairClient == nil {
 		return RepairStats{}
 	}
-	return r.repairClient.stats()
+	stats := r.repairClient.stats()
+	stats.Scans = r.assembler.repairScans.Load()
+	stats.ScanHeld = time.Duration(r.assembler.repairScanHeld.Load())
+	stats.ScanHeldMax = time.Duration(r.assembler.repairScanHeldMax.Swap(0))
+	stats.LiveTipRepair = r.repairClient.liveTip.Load()
+	return stats
 }
 
 func (r *UDPReceiver) signalReady(err error) {
