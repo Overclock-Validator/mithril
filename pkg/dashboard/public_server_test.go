@@ -160,8 +160,8 @@ func testPublicHTTPAndWebSocket(t *testing.T, resources bool) {
 		{"GET", "/api/v1/cluster-map", "stats.example", "", "", 404},
 		{"GET", "/api/v1/cluster-versions", "stats.example", "", "", 404},
 		{"GET", "/api/v1/cluster-performance-history", "stats.example", "", "", 404},
-		{"GET", "/api/v1/node-display", "stats.example", "", "", 404},
 		{"GET", "/api/v1/details/network", "stats.example", "", "", 404},
+		{"GET", "/api/v1/details/production", "stats.example", "", "", 404},
 		{"GET", "/api/v1/status", "stats.example", "", "", 200},
 		{"GET", "/api/v1/status", "stats.example", "https://stats.example", "", 200},
 		{"GET", "/api/v1/status", "other.example", "", "", 403},
@@ -193,12 +193,11 @@ func testPublicHTTPAndWebSocket(t *testing.T, resources bool) {
 	featuresResponse := request("GET", "/api/v1/features", "stats.example", "", "")
 	var features struct {
 		Cluster        bool `json:"cluster"`
-		NodeDisplay    bool `json:"node_display"`
 		NetworkDetails bool `json:"network_details"`
 	}
 	err = json.NewDecoder(featuresResponse.Body).Decode(&features)
 	featuresResponse.Body.Close()
-	if err != nil || features.Cluster || features.NodeDisplay || features.NetworkDetails {
+	if err != nil || features.Cluster || features.NetworkDetails {
 		t.Fatalf("deferred features advertised: %+v, %v", features, err)
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

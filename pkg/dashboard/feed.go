@@ -40,7 +40,6 @@ type Feed struct {
 	closed     sync.Once
 	latest     atomic.Pointer[feedStatus]
 	network    *networkDetailSource
-	machine    *machineDetailSource
 	localPeers *localPeerSource
 }
 
@@ -56,7 +55,6 @@ type feedStatus struct {
 type DetailSamplers struct {
 	Network     NetworkDetailSampler
 	NodeNetwork NodeNetworkSampler
-	Machine     MachineDetailSampler
 	LocalPeers  LocalPeerSampler
 }
 
@@ -127,9 +125,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	if details.NodeNetwork != nil {
 		f.network = &networkDetailSource{nodeSample: details.NodeNetwork}
 	}
-	if details.Machine != nil {
-		f.machine = newMachineDetailSource(details.Machine)
-	}
 	if details.LocalPeers != nil {
 		f.localPeers = &localPeerSource{sample: details.LocalPeers, active: make(chan struct{}, 2), done: make(chan struct{})}
 	}
@@ -168,9 +163,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		f.latest.Store(&feedStatus{body: b, freshUntil: now.Add(StaleAfter)})
 		if f.network != nil {
 			f.network.update(s, now)
-		}
-		if f.machine != nil {
-			f.machine.update(ctx, s, now)
 		}
 		if rejected {
 			slog.Info("dashboard feed sampling recovered", "component", "dashboard", "operation", "feed_sample", "entrypoint", "private_feed")
@@ -213,16 +205,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 			next.ServeHTTP(w, r)
 		})
 	}
-	if f.machine != nil {
-		next := handler
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == machineDetailPath || strings.HasPrefix(r.URL.Path, machineDetailPath+"/") {
-				f.machine.serveHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
 	f.server = &http.Server{Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second,
 		WriteTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second, MaxHeaderBytes: 4096}
 	if f.localPeers != nil {
@@ -246,9 +228,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		for {
 			select {
 			case <-ctx.Done():
-				if f.machine != nil {
-					f.machine.close()
-				}
 				_ = f.server.Close()
 				return
 			case <-ticker.C:
@@ -308,9 +287,6 @@ func (f *Feed) Close() {
 		return
 	}
 	f.closed.Do(func() {
-		if f.machine != nil {
-			f.machine.close()
-		}
 		f.cancel()
 		_ = f.server.Close()
 		_ = f.listener.Close()

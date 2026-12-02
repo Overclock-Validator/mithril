@@ -17,33 +17,6 @@ type mainnetTestTransport func(*http.Request) (*http.Response, error)
 
 func (f mainnetTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestMainnetRPCSourceAllowlist(t *testing.T) {
-	now := time.Now().UTC()
-	c := collector{http: &http.Client{Transport: mainnetTestTransport(func(*http.Request) (*http.Response, error) {
-		r := httptest.NewRecorder()
-		r.WriteHeader(http.StatusForbidden)
-		return r.Result(), nil
-	})}, rpcURL: "https://example.invalid/", now: func() time.Time { return now }, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	s, err := c.collectMainnet(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		source string
-		valid  bool
-	}{
-		{"https://api.mainnet-beta.solana.com", true},
-		{"https://solana-rpc.publicnode.com", true},
-		{"https://solana-rpc.publicnode.com/?api-key=secret", false},
-		{"https://localhost/", false},
-	} {
-		provider(&s, "rpc").SourceURL = tc.source
-		if valid := Validate(s) == nil; valid != tc.valid {
-			t.Errorf("source %q accepted=%v, want %v", tc.source, valid, tc.valid)
-		}
-	}
-}
-
 func TestMainnetRejectedProviderIsUnavailable(t *testing.T) {
 	now := time.Now().UTC()
 	calls := 0
@@ -57,9 +30,27 @@ func TestMainnetRejectedProviderIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 || len(s.Validators) != 0 || provider(&s, "rpc").State != "unavailable" || provider(&s, "rpc").Reason != "rpc_unavailable" {
-		t.Fatalf("wrong rejection handling: calls=%d snapshot=%+v", calls, s)
-	}
+	t.Run("unavailable", func(t *testing.T) {
+		if calls != 1 || len(s.Validators) != 0 || provider(&s, "rpc").State != "unavailable" || provider(&s, "rpc").Reason != "rpc_unavailable" {
+			t.Fatalf("wrong rejection handling: calls=%d snapshot=%+v", calls, s)
+		}
+	})
+	t.Run("source_allowlist", func(t *testing.T) {
+		for _, tc := range []struct {
+			source string
+			valid  bool
+		}{
+			{"https://api.mainnet-beta.solana.com", true},
+			{"https://solana-rpc.publicnode.com", true},
+			{"https://solana-rpc.publicnode.com/?api-key=secret", false},
+			{"https://localhost/", false},
+		} {
+			provider(&s, "rpc").SourceURL = tc.source
+			if valid := Validate(s) == nil; valid != tc.valid {
+				t.Errorf("source %q accepted=%v, want %v", tc.source, valid, tc.valid)
+			}
+		}
+	})
 }
 
 func TestMainnetRowsRejectInvalidInputs(t *testing.T) {
@@ -112,6 +103,7 @@ func TestMainnetOptionalObservations(t *testing.T) {
 			client := &http.Client{Transport: mainnetTestTransport(func(r *http.Request) (*http.Response, error) {
 				var req struct {
 					Method string `json:"method"`
+					Params []int  `json:"params"`
 				}
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Fatal(err)
@@ -143,6 +135,9 @@ func TestMainnetOptionalObservations(t *testing.T) {
 					}
 					value = tc.contacts
 					if req.Method == "getRecentPerformanceSamples" {
+						if len(req.Params) != 1 || req.Params[0] != 1 {
+							t.Error("expected one provider sample")
+						}
 						close(performanceStarted)
 						value = tc.performance
 					} else {
@@ -162,7 +157,7 @@ func TestMainnetOptionalObservations(t *testing.T) {
 				return recorder.Result(), nil
 			})}
 			now := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
-			c := collector{http: client, rpcURL: "https://example.invalid/", now: func() time.Time { return now }, log: slog.New(slog.NewTextHandler(io.Discard, nil)), performanceSamples: true, performanceHistory: true}
+			c := collector{http: client, rpcURL: "https://example.invalid/", now: func() time.Time { return now }, log: slog.New(slog.NewTextHandler(io.Discard, nil)), performanceSamples: true}
 			s, err := c.collectMainnet(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -176,7 +171,7 @@ func TestMainnetOptionalObservations(t *testing.T) {
 			if (s.RPCNodes != nil) != tc.wantContacts || (s.Validators[0].Version != "") != tc.wantContacts {
 				t.Errorf("wrong optional contact admission: nodes=%+v row=%+v", s.RPCNodes, s.Validators[0])
 			}
-			if (s.Performance != nil) != tc.wantPerformance || (len(s.PerformanceHistory) > 0) != tc.wantPerformance {
+			if (s.Performance != nil) != tc.wantPerformance || len(s.PerformanceHistory) != 0 {
 				t.Errorf("wrong optional performance admission: sample=%+v history=%+v", s.Performance, s.PerformanceHistory)
 			}
 		})

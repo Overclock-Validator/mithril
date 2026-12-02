@@ -19,7 +19,6 @@ func main() {
 	profile := flag.String("profile", "alpenglow", "fixed public provider profile (alpenglow, mainnet, or mainnet-publicnode)")
 	output := flag.String("output", "", "atomic snapshot destination in an existing private/group-readable directory")
 	performance := flag.Bool("performance-sample", false, "Include one RPC performance sample; requires a compatible reader and client")
-	history := flag.Bool("performance-history", false, "Include up to 120 RPC performance samples; requires a compatible reader and client")
 	flag.Parse()
 	if !filepath.IsAbs(*output) || filepath.Clean(*output) != *output || flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "--output must be clean and absolute; positional arguments are not accepted")
@@ -28,9 +27,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	collect := cluster.Collect
-	if *history {
-		collect = cluster.CollectWithPerformanceHistory
-	} else if *performance {
+	if *performance {
 		collect = cluster.CollectWithPerformance
 	}
 	snapshot, err := collect(ctx, *profile)

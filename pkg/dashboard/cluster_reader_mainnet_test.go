@@ -35,17 +35,13 @@ func TestMainnetClusterProjection(t *testing.T) {
 	if view.metadata.Profile != "mainnet" || view.metadata.Network != "mainnet-beta" {
 		t.Fatalf("wrong network metadata: %+v", view.metadata)
 	}
-	var versions clusterVersions
-	if err := json.Unmarshal(view.versionsJSON, &versions); err != nil {
-		t.Fatal(err)
-	}
-	if versions.SourceRows != 2 || len(versions.Versions) != 1 || versions.Versions[0].Version != "4.1.0" || versions.Versions[0].Rows != 2 {
-		t.Fatalf("wrong version projection: %+v", versions)
-	}
 	response := httptest.NewRecorder()
-	testClusterReader(view).handler(func(*http.Request) bool { return true }, clusterVersionsRoute)(response, httptest.NewRequest("GET", "http://local/api/v1/cluster-versions", nil))
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &versions) != nil || versions.Network != "mainnet-beta" || versions.SourceRows != 2 {
-		t.Fatalf("wrong version response: %d %s", response.Code, response.Body.String())
+	identity := s.Validators[0].Identity
+	testClusterReader(view).handler(func(*http.Request) bool { return true }, clusterDirectoryRoute)(response, httptest.NewRequest("GET", "http://local/api/v1/cluster?generation=g&search="+identity, nil))
+	var directory clusterDirectory
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &directory) != nil || directory.Network != "mainnet-beta" ||
+		len(directory.Validators) != 1 || directory.Validators[0].Identity != identity || directory.Validators[0].Version != "4.1.0" {
+		t.Fatalf("wrong exact validator response: %d %s", response.Code, response.Body.String())
 	}
 	path := filepath.Join(t.TempDir(), "cluster.json")
 	if err := cluster.WriteFile(path, s); err != nil {

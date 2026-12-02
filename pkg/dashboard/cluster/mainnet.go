@@ -168,12 +168,8 @@ func (c *collector) collectMainnet(ctx context.Context) (Snapshot, error) {
 	var samples []rpcPerformanceSample
 	var samplesAt time.Time
 	if c.performanceSamples && optional.Err() == nil {
-		limit := 1
-		if c.performanceHistory {
-			limit = MaxPerformanceHistory
-		}
 		start := time.Now()
-		err := c.rpc(optional, "getRecentPerformanceSamples", &samples, limit)
+		err := c.rpc(optional, "getRecentPerformanceSamples", &samples, 1)
 		c.captureLog("rpc", "performance_sample", start, err)
 		if err == nil {
 			samplesAt = c.now()
@@ -245,22 +241,19 @@ func (c *collector) collectMainnet(ctx context.Context) (Snapshot, error) {
 	markFresh(provider(&s, "rpc"), MainnetGenesisHash, now, votesAt, e, uint64(len(rows)), "rpc_genesis_before_after", "response")
 	s.Reference = &RPCReference{Slot: count(*after.AbsoluteSlot), EpochStart: count(*after.AbsoluteSlot - *after.SlotIndex), SlotsInEpoch: count(*after.SlotsInEpoch), ObservedAt: now}
 	if fresh(samplesAt, now) && !samplesAt.After(now) && len(samples) > 0 && len(samples) <= MaxPerformanceHistory {
-		var history []RPCPerformance
+		var current *RPCPerformance
 		var previous uint64 = math.MaxUint64
-		for _, sample := range samples {
+		for i, sample := range samples {
 			if sample.Slot == nil || *sample.Slot > *after.AbsoluteSlot || *sample.Slot >= previous || sample.Transactions == nil || sample.Slots == nil || sample.PeriodSeconds == nil || *sample.PeriodSeconds == 0 || (sample.NonVoteTransactions != nil && *sample.NonVoteTransactions > *sample.Transactions) {
-				history = nil
+				current = nil
 				break
 			}
-			history = append(history, RPCPerformance{Slot: count(*sample.Slot), Transactions: count(*sample.Transactions), NonVoteTransactions: countPointer(sample.NonVoteTransactions), Slots: count(*sample.Slots), PeriodSeconds: *sample.PeriodSeconds, ObservedAt: samplesAt})
+			if i == 0 {
+				current = &RPCPerformance{Slot: count(*sample.Slot), Transactions: count(*sample.Transactions), NonVoteTransactions: countPointer(sample.NonVoteTransactions), Slots: count(*sample.Slots), PeriodSeconds: *sample.PeriodSeconds, ObservedAt: samplesAt}
+			}
 			previous = *sample.Slot
 		}
-		if len(history) > 0 {
-			s.Performance = &history[0]
-			if c.performanceHistory {
-				s.PerformanceHistory = history
-			}
-		}
+		s.Performance = current
 	}
 	s.Validators = rows
 	return c.finish(s, "")

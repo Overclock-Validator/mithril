@@ -1,8 +1,7 @@
 # Dashboard API reference
 
 When `--cluster-file` is configured, the public reader also provides
-`/api/v1/cluster`, `/api/v1/cluster-map`, `/api/v1/cluster-versions`,
-and `/api/v1/cluster-performance-history`. Check each response's state and
+`/api/v1/cluster` and `/api/v1/cluster-map`. Check each response's state and
 provider timestamps; unavailable and stale data must not be treated as zero.
 For collection, provenance, limits and country attribution, see the
 [collector guide](../cmd/mithril-dashboard-collect/README.md).
@@ -17,7 +16,7 @@ limits at the reverse proxy as well.
 Responses include `Mithril-Cluster-Remaining-Milliseconds`. A zero value
 means the response is no longer fresh, even if its cached body says otherwise.
 Do not display expired values as current. The shared lifetime is limited by
-the snapshot, fresh providers, included Titan windows and RPC performance
+the snapshot, fresh providers, included provider windows and RPC performance
 receipt times. Check each provider's state independently as well.
 
 For a separately hosted browser UI, route API requests through the UI's
@@ -31,20 +30,12 @@ For configuration and deployment, see the [setup guide](dashboard-api.md).
 
 `/api/v1/features` reports optional route families enabled by the reader. It is
 not a complete list of disclosure flags. The reader does not request public
-providers. It writes aggregate history only when `--history-dir` is enabled.
+providers.
 
 The advanced status profile includes optional cgroup resource observations
 when the node enables `--dashboard-cgroup-resources` and the reader enables
 `--public-resources`. Availability and freshness apply independently. Limits
 describe the visible cgroup and do not establish ancestor capacity.
-
-When `--history-dir` is configured, `/api/v1/history` returns the history
-state and available metrics. Use `?metric=<name>&range=<range>` to retrieve
-bucketed samples; supported metrics and ranges are listed in the state
-response. History is bounded to 30 days and may contain gaps. Unavailable or
-stale samples are not zero. Resource metrics require `--public-resources`.
-The route has shared request and concurrency limits; configure per-client
-limits at the reverse proxy.
 
 When `--network-details` is enabled, `/api/v1/details/network` returns
 bounded local network observations. Check its state, source timestamps and
@@ -58,13 +49,6 @@ With `--local-peers`, `/api/v1/details/peers` returns bounded locally
 observed signed-contact metadata without network endpoints. The node must
 enable `--dashboard-local-peers` and `--dashboard-network-details`.
 Check freshness and availability before displaying the result.
-
-When `--machine-details` is enabled, `/api/v1/details/machine` returns a
-bounded manifest of machine observations. Fetch a listed page using the
-manifest's `generation` and its zero-based `page` index. Pages have a limited
-hold; request a new manifest if the generation has expired. Capture times and
-availability describe the source observation, not the request time. The
-advanced features response reports whether the machine route is enabled.
 
 ## Bounded slot timeline
 
@@ -96,8 +80,8 @@ top-level instruction resolves to the Vote program; all others are counted as
 non-vote. This includes Vote-program administration and mixed transactions in
 the vote bucket. This classification does not determine a transaction's
 purpose or count Alpenglow's off-chain votes. The same rule applies to
-selected-slot counts and retained `chain_*_vote_tps` history; externally
-reported RPC performance samples retain their provider's own definitions.
+selected-slot counts. Externally reported RPC performance samples retain
+their provider's own definitions.
 
 Both timestamps come from the accepted banks' Clock sysvar. The anchor's counts
 are excluded. The reader divides those counts by the bank-time difference,
