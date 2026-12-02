@@ -194,10 +194,11 @@ func projectClusterAnchored(snapshot *cluster.Snapshot, generation, state, reaso
 		v.metadata.Profile, v.metadata.Network = snapshot.Profile, snapshot.Network
 		// Keep the monotonic clock while accounting for age at the start of the poll.
 		includeAge := func(source time.Time) {
-			if age := now.Sub(source); age > 0 {
-				if start := now.Add(-age); start.Before(v.leaseStarted) {
-					v.leaseStarted = start
-				}
+			age := now.Sub(source)
+			if age < -5*time.Second {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-cluster.MaxAge))
+			} else if age > 0 {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-age))
 			}
 		}
 		includeAge(snapshot.CapturedAt)
@@ -213,30 +214,35 @@ func projectClusterAnchored(snapshot *cluster.Snapshot, generation, state, reaso
 					p.State, p.Reason = "unavailable", "not_collected"
 				}
 			}
-			if p.State == "fresh" && (state != "fresh" || p.SourceAt == nil || now.Sub(*p.SourceAt) > cluster.MaxAge || p.SourceAt.After(now.Add(5*time.Second)) || now.Sub(p.CapturedAt) > cluster.MaxAge || p.CapturedAt.After(now.Add(5*time.Second))) {
-				p.State = "stale"
+			if p.State != "fresh" {
+				continue
 			}
-			if p.State == "fresh" {
-				includeAge(p.CapturedAt)
-				includeAge(*p.SourceAt)
-				if p.ID == "rpc" {
-					if observed := snapshot.RPCNodes; observed != nil && !observed.ObservedAt.IsZero() && !observed.ObservedAt.After(now) && now.Sub(observed.ObservedAt) <= cluster.MaxAge {
-						rpcNodes = observed
-						includeAge(observed.ObservedAt)
-					}
-					if snapshot.Performance != nil {
-						includeAge(snapshot.Performance.ObservedAt)
-					}
-					// Existing collector caches may still contain history.
-					for _, sample := range snapshot.PerformanceHistory {
-						includeAge(sample.ObservedAt)
-					}
+			// The projection still carries facts from this originally fresh provider.
+			// Marking it stale cannot renew the lease on those facts.
+			if p.SourceAt == nil || p.SourceAt.After(now.Add(5*time.Second)) || p.CapturedAt.After(now.Add(5*time.Second)) {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-cluster.MaxAge))
+				p.State = "stale"
+				continue
+			}
+			includeAge(p.CapturedAt)
+			includeAge(*p.SourceAt)
+			if state != "fresh" || now.Sub(*p.SourceAt) > cluster.MaxAge || now.Sub(p.CapturedAt) > cluster.MaxAge {
+				p.State = "stale"
+				continue
+			}
+			if p.ID == "rpc" {
+				if observed := snapshot.RPCNodes; observed != nil && !observed.ObservedAt.IsZero() && !observed.ObservedAt.After(now) && now.Sub(observed.ObservedAt) <= cluster.MaxAge {
+					rpcNodes = observed
+					includeAge(observed.ObservedAt)
 				}
-				if p.ID == "titan" {
-					for _, row := range v.rows {
-						for _, window := range row.Inclusion {
-							includeAge(window.LastObservedAt)
-						}
+				if snapshot.Performance != nil {
+					includeAge(snapshot.Performance.ObservedAt)
+				}
+			}
+			if p.ID == "titan" {
+				for _, row := range v.rows {
+					for _, window := range row.Inclusion {
+						includeAge(window.LastObservedAt)
 					}
 				}
 			}

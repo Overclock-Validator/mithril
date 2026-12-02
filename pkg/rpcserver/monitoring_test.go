@@ -99,24 +99,6 @@ func TestMonitoringDoesNotInventCountersForNewRegistryMethods(t *testing.T) {
 	}
 }
 
-func BenchmarkRPCMonitoring(b *testing.B) {
-	for _, enabled := range []bool{false, true} {
-		name := "disabled"
-		s := &RpcServer{}
-		if enabled {
-			name = "enabled"
-			s.EnableMonitoring()
-		}
-		h := rpcHandler{rpcMethods: s, monitoring: &s.monitoring}
-		b.Run(name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				_, _ = h.GetGenesisHash(b.Context(), nil)
-			}
-		})
-	}
-}
-
 func TestMonitoringDoesNotChangeRPCResponses(t *testing.T) {
 	s := NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32}, solana.Hash{1})
 	_ = s.listener.Close()

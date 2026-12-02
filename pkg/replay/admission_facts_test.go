@@ -330,16 +330,6 @@ func TestAccountFactsAdmissionUsesSharedParentWithoutCopy(t *testing.T) {
 		"a numerical funding comparison must not assert a valid vote account")
 }
 
-func BenchmarkAdmissionFacts(b *testing.B) {
-	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100}
-	bank := admissionFactsBank(b, 100, schedule, sealevel.NewDefaultRentSysvar())
-	bank.Features.EnableFeature(features.ReduceSlotTimeTo200ms, 50)
-	b.ReportAllocs()
-	for b.Loop() {
-		accountFactAdmissionFunding(bank, schedule, 0, true)
-	}
-}
-
 func preserveAdmissionEpochs(t testing.TB, epochs ...uint64) {
 	t.Helper()
 	for _, epoch := range epochs {

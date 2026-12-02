@@ -1,8 +1,10 @@
 package progress
 
 import (
+	"errors"
 	"io"
 	"math"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -284,4 +286,176 @@ func TestDualProgressBlockedObserverJoinsAfterRelease(t *testing.T) {
 		terminal.State != "full_archive_complete" || terminal.CapturedAt.Before(initial.CapturedAt) {
 		t.Fatalf("callback ordering: initial %+v, terminal %+v", initial, terminal)
 	}
+}
+
+func TestIncrementalProgressUsesFreshJoinedOwners(t *testing.T) {
+	var absent *DualProgress
+	if absent.NewIncrementalProgress(1, "local") != nil || NewDualProgress().NewIncrementalProgress(1, "local") != nil {
+		t.Fatal("default path created an incremental owner")
+	}
+	full, fullEvents := observedProgress(t)
+	var slots []uint64
+	var kinds []string
+	var events []<-chan DualProgressObservation
+	if !full.SetIncrementalProgress(func(slot uint64, kind string) *DualProgress {
+		full.IsInterrupted() // Constructors must run outside the parent mutex.
+		d, output := observedProgress(t)
+		d.output = io.Discard
+		slots, kinds, events = append(slots, slot), append(kinds, kind), append(events, output)
+		return d
+	}) {
+		t.Fatal("constructor rejected before Start")
+	}
+	if full.NewIncrementalProgress(1, "local") != nil {
+		t.Fatal("incremental owner created before full completion")
+	}
+	full.Start()
+	progressEvent(t, fullEvents)
+	if full.SetIncrementalProgress(nil) || full.NewIncrementalProgress(1, "local") != nil {
+		t.Fatal("active full owner reconfigured or overlapped")
+	}
+	full.Stop()
+	if got := progressEvent(t, fullEvents); got.State != "full_archive_complete" {
+		t.Fatal("full-archive terminal changed")
+	}
+	if full.NewIncrementalProgress(1, "https://private.invalid/path") != nil {
+		t.Fatal("constructor accepted a raw source instead of a classification")
+	}
+	first := full.NewIncrementalProgress(20, "remote")
+	if first == nil || first == full {
+		t.Fatal("incremental owner reused terminal full state")
+	}
+	first.Start()
+	if got := progressEvent(t, events[0]); got.State != "active" || got.CompressedInputBytes != 0 {
+		t.Fatal("incremental counters did not start fresh")
+	}
+	first.Download.Add(8)
+	first.Interrupt()
+	if got := progressEvent(t, events[0]); got.State != "incremental_archive_interrupted" || got.CompressedInputBytes != 8 {
+		t.Fatal("incremental failure was labelled full or complete")
+	}
+	second := full.NewIncrementalProgress(21, "local")
+	if second == nil || second == first || len(slots) != 2 || slots[0] != 20 || slots[1] != 21 || kinds[0] != "remote" || kinds[1] != "local" {
+		t.Fatal("retry did not create a separately bound owner")
+	}
+	second.Start()
+	if got := progressEvent(t, events[1]); got.State != "active" || got.CompressedInputBytes != 0 {
+		t.Fatal("retry inherited failed-attempt bytes")
+	}
+	second.Stop()
+	if got := progressEvent(t, events[1]); got.State != "incremental_archive_complete" {
+		t.Fatal("incremental terminal classification changed")
+	}
+}
+
+func TestIndexingProgressObservationOrderingAndResult(t *testing.T) {
+	p := NewIndexingProgress("shards")
+	p.output = io.Discard
+	var observations []IndexingProgressObservation
+	if !p.SetObserver(func(o IndexingProgressObservation) { observations = append(observations, o) }) {
+		t.Fatal("unstarted owner refused an observer")
+	}
+	p.RecordResult(nil)
+	p.RecordSSTIngestReturn()
+	p.Start(4)
+	p.RecordSSTIngestReturn()
+	if p.SetObserver(nil) || len(observations) != 1 || observations[0].State != "active" || observations[0].Completed != 0 || observations[0].Total != 4 {
+		t.Fatal("initial observation or startup-only contract changed")
+	}
+	p.Update(3, 4)
+	p.Update(1, 4)
+	p.Update(3, 4)
+	if len(observations) != 2 || observations[1].Completed != 3 {
+		t.Fatal("reordered or duplicate callbacks regressed or redated progress")
+	}
+	p.Update(2, 5)
+	p.RecordResult(errors.New("fixture failure"))
+	terminal := observations[len(observations)-1]
+	if terminal.State != "error" || terminal.Completed != 3 || terminal.Total != 4 || terminal.StartedAt != observations[0].StartedAt {
+		t.Fatal("actual error result lost pinned total or observed high-water")
+	}
+	p.RecordResult(nil)
+	p.Update(4, 4)
+	p.Start(10)
+	if len(observations) != 3 || !reflect.DeepEqual(observations[2], terminal) {
+		t.Fatal("terminal observation was replaced or redated")
+	}
+	p.RecordSSTIngestReturn()
+	ingested := observations[len(observations)-1]
+	if len(observations) != 4 || ingested.SSTIngestReturnedAt.IsZero() || ingested.SSTIngestReturnedAt.Before(terminal.CapturedAt) ||
+		ingested.CapturedAt != terminal.CapturedAt || ingested.State != "error" || ingested.Completed != terminal.Completed || ingested.Total != terminal.Total {
+		t.Fatal("later ingestion return changed the original flush error/result clock")
+	}
+	p.RecordSSTIngestReturn()
+	if len(observations) != 4 {
+		t.Fatal("duplicate ingestion return redated a historical event")
+	}
+	for _, counts := range [][2]int{{-1, 4}, {5, 4}, {0, 0}, {0, 1001}} {
+		p := NewIndexingProgress("shards")
+		p.started = true
+		p.observer = func(IndexingProgressObservation) { t.Fatal("invalid source counts were observed") }
+		if callback, _ := p.observationLocked(counts[0], counts[1], "active"); callback != nil {
+			t.Fatal("out-of-contract shard counts accepted")
+		}
+	}
+}
+
+func TestIndexingProgressReturnedDoesNotInventCompletedCount(t *testing.T) {
+	p := NewIndexingProgress("shards")
+	p.output = io.Discard
+	var last IndexingProgressObservation
+	p.SetObserver(func(o IndexingProgressObservation) { last = o })
+	p.Start(4)
+	p.Update(2, 4)
+	p.RecordResult(nil)
+	if last.State != "returned" || last.Completed != 2 || last.Total != 4 {
+		t.Fatal("nil return fabricated missing shard callbacks")
+	}
+	ordinary := NewIndexingProgress("ordinary")
+	ordinary.output = io.Discard
+	ordinary.Start(1)
+	ordinary.Update(1, 1)
+	ordinary.RecordResult(nil)
+	ordinary.RecordSSTIngestReturn()
+	if ordinary.observation != nil {
+		t.Fatal("ordinary terminal display enabled observation")
+	}
+}
+
+func TestIndexingProgressFreshConstructorAfterArchive(t *testing.T) {
+	var absent *DualProgress
+	if absent.NewIndexingProgress() == nil {
+		t.Fatal("nil archive lost the ordinary display")
+	}
+	d := NewDualProgress()
+	d.output = io.Discard
+	created := 0
+	d.SetIndexingProgress(func() *IndexingProgress { created++; return NewIndexingProgress("shards") })
+	_ = d.NewIndexingProgress()
+	if created != 0 {
+		t.Fatal("unstarted archive attached an indexing owner")
+	}
+	d.Start()
+	if d.SetIndexingProgress(nil) {
+		t.Fatal("started root changed its constructor")
+	}
+	d.Stop()
+	first, second := d.NewIndexingProgress(), d.NewIndexingProgress()
+	if first == nil || second == nil || first == second || created != 2 {
+		t.Fatal("successful joined archive did not construct fresh stage owners")
+	}
+	first.output = io.Discard
+	first.Start(1)
+	d.mu.Lock()
+	d.indexingProgress = func() *IndexingProgress { return first }
+	d.mu.Unlock()
+	if d.NewIndexingProgress() == first {
+		t.Fatal("constructor reused an already-started stage owner")
+	}
+	failed := NewDualProgress()
+	failed.output = io.Discard
+	failed.SetIndexingProgress(func() *IndexingProgress { t.Fatal("interrupted root attached an owner"); return nil })
+	failed.Start()
+	failed.Interrupt()
+	_ = failed.NewIndexingProgress()
 }

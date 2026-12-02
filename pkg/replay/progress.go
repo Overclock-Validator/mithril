@@ -123,6 +123,9 @@ type CompletedBlock struct {
 	WorkCountersSaturated bool
 	Execution             time.Duration
 	Wait                  time.Duration
+
+	// ParentCompletionInterval is measured only across an exact execution parent in this attempt.
+	ParentCompletionInterval time.Duration
 	// Certificates is an unrooted, successful carrier observation, not a score.
 	Certificates    block.CertificateObservation
 	HasCertificates bool
@@ -407,6 +410,12 @@ func (p *Progress) completed(block CompletedBlock, durable uint64, hasDurable bo
 	}
 	s, _ := p.Snapshot()
 	s.LocalEpochReplay = p.observeLocalEpochReplay(block, s.LocalEpochReplay)
+	if s.HasCompleted && block.hasExecutionParent && block.Slot > s.Completed.Slot &&
+		block.executionParentSlot == s.Completed.Slot && block.executionParentHash == s.Completed.Bankhash &&
+		!s.Completed.Bankhash.IsZero() && !block.Bankhash.IsZero() &&
+		!s.completedAt.IsZero() && block.At.After(s.completedAt) {
+		block.ParentCompletionInterval = block.At.Sub(s.completedAt)
+	}
 	s.completedAt = block.At
 	block.At = block.At.UTC()
 	s.ExecutionAt = block.At

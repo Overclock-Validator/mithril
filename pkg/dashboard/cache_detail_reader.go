@@ -42,6 +42,7 @@ var cacheDetailPublicReasons = [...]string{
 type publicCacheDetailFamily struct {
 	binding          CacheDetailBinding
 	sourceDigest     [sha256.Size]byte
+	headers          cacheDetailHeaders
 	bodies           [len(cacheDetailPublicReasons)]string
 	publishedAt      time.Time
 	sourceFreshUntil time.Time
@@ -89,10 +90,6 @@ func (r *cacheDetailReader) run(ctx context.Context) {
 	runDetailReader(ctx, r.done, r.client, cacheDetailCollectInterval, r.collect)
 }
 
-func (r *cacheDetailReader) fetch(parent context.Context) ([]byte, time.Duration, time.Time, string) {
-	return fetchDetail(parent, r.client, "cache", MaxCacheDetailBytes, nil, parseCacheDetailRemaining, decodeCacheDetailFailure)
-}
-
 func parseCacheDetailRemaining(value string) (time.Duration, error) {
 	return parseDetailRemaining(value, CacheDetailFreshFor)
 }
@@ -126,7 +123,11 @@ func (r *cacheDetailReader) collect(ctx context.Context) {
 		fail("waiting_source")
 		return
 	}
-	body, remaining, started, reason := r.fetch(ctx)
+	var sourceHeaders http.Header
+	body, remaining, started, reason := fetchDetail(ctx, r.client, "cache", MaxCacheDetailBytes, nil,
+		parseCacheDetailRemaining, decodeCacheDetailFailure, func(headers http.Header) {
+			sourceHeaders = headers
+		})
 	if reason != "" {
 		fail(reason)
 		return
@@ -159,10 +160,15 @@ func (r *cacheDetailReader) collect(ctx context.Context) {
 		return
 	}
 	sourceDigest := sha256.Sum256(body)
+	headers := cacheDetailHeaders{
+		fixedSlotBytes:       readCacheFixedSlotBytes(detail.Common, sourceHeaders.Values(cacheFixedSlotBytesHeader)),
+		programPreparedUnits: readCacheProgramPreparedUnits(detail, sourceHeaders.Values(cacheProgramPreparedUnitsHeader)),
+	}
 	if current := r.latest.Load(); current != nil && current.sourceDigest == sourceDigest {
 		// A later valid fetch may rebind an identical capture, but must not
 		// renew its original deadline or collection timestamp.
-		if current.stamp != before.stamp || freshUntil.Before(current.sourceFreshUntil) {
+		headers.retainMatching(current.headers)
+		if current.stamp != before.stamp || freshUntil.Before(current.sourceFreshUntil) || current.headers != headers {
 			if current.sourceFreshUntil.Before(freshUntil) {
 				freshUntil = current.sourceFreshUntil
 			}
@@ -176,7 +182,7 @@ func (r *cacheDetailReader) collect(ctx context.Context) {
 				return
 			}
 			copy := *current
-			copy.stamp, copy.sourceFreshUntil = before.stamp, freshUntil
+			copy.stamp, copy.sourceFreshUntil, copy.headers = before.stamp, freshUntil, headers
 			r.latest.Store(&copy)
 		}
 		r.failure.Store(nil)
@@ -199,7 +205,7 @@ func (r *cacheDetailReader) collect(ctx context.Context) {
 		fail("binding_changed")
 		return
 	}
-	family.sourceDigest, family.stamp = sourceDigest, before.stamp
+	family.sourceDigest, family.stamp, family.headers = sourceDigest, before.stamp, headers
 	r.latest.Store(family)
 	r.failure.Store(nil)
 }
@@ -320,6 +326,9 @@ func (r *cacheDetailReader) serveHTTP(w http.ResponseWriter, request *http.Reque
 				reply.remainingMilliseconds = min(reply.remainingMilliseconds, remaining)
 			}
 		}
+	}
+	if reply.status == http.StatusOK && reply.remainingMilliseconds > 0 {
+		reply.family.headers.write(w.Header())
 	}
 	writeDetailResponse(w, reply.status, reply.body, statusRemaining, reply.remainingMilliseconds)
 }

@@ -352,12 +352,3 @@ func TestCgroupCounterMeasurementPreservesFields(t *testing.T) {
 		t.Fatalf("counter mapping: got %v, want %v", got, want)
 	}
 }
-
-func BenchmarkCgroupResourcesDisabled(b *testing.B) {
-	b.ReportAllocs()
-	for b.Loop() {
-		if sampleCgroupResources(nil) != nil {
-			b.Fatal("disabled capture returned data")
-		}
-	}
-}

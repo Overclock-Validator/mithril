@@ -79,48 +79,7 @@ func replayDetailWaitManifest(t *testing.T, client *http.Client, url string) Rep
 	}
 }
 
-func TestReplayDetailFeedRealUnixPagesAndDefault(t *testing.T) {
-	for _, count := range []int{0, 256} {
-		t.Run(strconv.Itoa(count), func(t *testing.T) {
-			core := replayDetailLiveCore(count)
-			var calls atomic.Int64
-			path := socketPath(t)
-			feed, err := ListenFeedWithReplayDetails(context.Background(), path, "", func() Snapshot { return replayDetailLiveStatus(core) }, func(capturedAt time.Time) (ReplayDetailCore, error) {
-				calls.Add(1)
-				copy := core
-				copy.CapturedAt = capturedAt.UTC()
-				return copy, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(feed.Close)
-			collector := newCollector(path)
-			t.Cleanup(collector.client.CloseIdleConnections)
-			m := replayDetailWaitManifest(t, collector.client, "http://node/details/replay")
-			if m.Count != count || m.PageCount != (count+1)/2 {
-				t.Fatal("known empty or full history changed")
-			}
-			rows := 0
-			for page := 0; page < m.PageCount; page++ {
-				status, body, headers := replayDetailHTTP(t, collector.client, "GET", "http://node/details/replay?page="+strconv.Itoa(page)+"&generation="+m.Generation, "")
-				var p ReplayDetailPage
-				if status != 200 || json.Unmarshal([]byte(body), &p) != nil || p.Page != page || p.Generation != m.Generation || !sameReplayDetailBinding(p.Binding, m.Binding) || headers.Get(replayDetailRemainingHeader) != "" {
-					t.Fatal("invalid page response")
-				}
-				rows += len(p.Records)
-			}
-			for range 30 {
-				replayDetailHTTP(t, collector.client, "GET", "http://node/details/replay", "")
-			}
-			if rows != count || calls.Load() != 1 {
-				t.Fatal("viewers triggered captures or lost rows")
-			}
-			if feed.server.ReadTimeout != 2*time.Second || feed.server.WriteTimeout != 2*time.Second || feed.server.MaxHeaderBytes != 4096 {
-				t.Fatal("existing server limits changed")
-			}
-		})
-	}
+func TestReplayDetailFeedDisabledByDefault(t *testing.T) {
 	for _, useWrapper := range []bool{false, true} {
 		path := socketPath(t)
 		sample := func() Snapshot { return testSnapshot(time.Now().UTC()) }

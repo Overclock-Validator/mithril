@@ -39,6 +39,11 @@ jobs:
         with:
           go-version: 1.27.3
 
+      - name: Dashboard API packaging and voting regressions
+        run: |
+          python3 -I -B scripts/test_dashboard_bundle.py
+          python3 -I -B scripts/test_dashboard_voting.py
+
       - name: Dashboard data-owner race regressions
         run: |
           set -euo pipefail

@@ -320,6 +320,10 @@ func TestDashboardReplayDetailsOptIn(t *testing.T) {
 	if flag == nil || flag.DefValue != "false" {
 		t.Fatal("replay-detail flag is not default off")
 	}
+	fast := Run.Flags().Lookup("dashboard-fast-executed")
+	if fast == nil || fast.DefValue != "false" {
+		t.Fatal("fast-executed flag is not default off")
+	}
 }
 
 func TestDashboardReplayDetailsEnableBeforeReplay(t *testing.T) {
@@ -334,7 +338,7 @@ func TestDashboardReplayDetailsEnableBeforeReplay(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			d := startNodeDashboard(context.Background(), time.Now().UTC(), filepath.Join(dir, "node.sock"), "", "owner-run", "isolated", "verifying", false, false, false, false, false, enabled, false, false)
+			d := startNodeDashboard(context.Background(), time.Now().UTC(), filepath.Join(dir, "node.sock"), "", "owner-run", "isolated", "verifying", false, false, enabled, false, false, false, false, false, false, false)
 			if d == nil {
 				t.Fatal("private dashboard feed did not start")
 			}
@@ -402,5 +406,23 @@ func TestReplayDetailProgressFence(t *testing.T) {
 	a, b := "first", "second"
 	if !sameReplayDetailGenesis(nil, nil) || !sameReplayDetailGenesis(&a, &a) || sameReplayDetailGenesis(nil, &a) || sameReplayDetailGenesis(&a, nil) || sameReplayDetailGenesis(&a, &b) {
 		t.Fatal("genesis context comparison changed")
+	}
+}
+
+func TestActivityHistoryMeasurement(t *testing.T) {
+	binding := dashboard.ReplayDetailBinding{RunID: "test", Attempt: 3, Rewinds: 2}
+	rows := []replay.ChainActivitySummary{{Available: true, AnchorSlot: 20, LastSlot: 30, StartTime: 100, EndTime: 110,
+		Blocks: 8, Transactions: sealevel.BankTransactionCounts{Total: 20, NonVote: 12, Failed: 4, NonVoteFailed: 3}}}
+	h, err := activityHistoryMeasurement(rows, binding, replayDetailAt, replayDetailAt)
+	if err != nil || len(h.Rows) != 1 || h.Binding != binding || h.Rows[0].Transactions != 20 ||
+		h.Rows[0].NonVote != 12 || h.Rows[0].Failed != 4 || h.Rows[0].FailedNonVote != 3 || h.Rows[0].Blocks != 8 {
+		t.Fatalf("activity history mapping: %+v, %v", h, err)
+	}
+	rows[0].Transactions.Total = 0
+	if h.Rows[0].Transactions != 20 {
+		t.Fatal("history aliases replay data")
+	}
+	if _, err := activityHistoryMeasurement(nil, binding, replayDetailAt, replayDetailAt); err == nil {
+		t.Fatal("missing activity returned a zero-valued observation")
 	}
 }

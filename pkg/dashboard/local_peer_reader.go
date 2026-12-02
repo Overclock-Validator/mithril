@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -16,6 +15,59 @@ import (
 )
 
 const localPeerPublicPath = "/api/v1/details/peers"
+const localPeerSummaryQuery = "view=summary"
+const localPeerLowerBoundHeader = "Mithril-Local-Peer-Lower-Bound"
+
+// localPeerSummary is the identity-free projection of one admitted contact
+// publication. It measures only active retained signed contacts in this cache.
+type localPeerSummary struct {
+	SchemaVersion       int                `json:"schema_version"`
+	Family              string             `json:"family"`
+	Scope               string             `json:"scope"`
+	Binding             NodeNetworkBinding `json:"binding"`
+	CapturedAt          time.Time          `json:"captured_at"`
+	ClientGeneration    uint64             `json:"client_generation,string"`
+	ClientStartedAt     time.Time          `json:"client_started_at"`
+	RunGeneration       uint64             `json:"run_generation,string"`
+	RunStartedAt        time.Time          `json:"run_started_at"`
+	PublicationSequence uint64             `json:"publication_sequence,string"`
+	SampledAt           time.Time          `json:"sampled_at"`
+	UsedIdentities      int                `json:"used_identities"`
+	CapacityIdentities  int                `json:"capacity_identities"`
+	Limited             bool               `json:"limited,omitempty"`
+}
+
+func prepareLocalPeerSummary(detail LocalPeerDetail, now time.Time) string {
+	if detail.CountersSaturated || detail.ClientStartedAt.Before(detail.Binding.NodeStartedAt) ||
+		detail.RunStartedAt.Before(detail.ClientStartedAt) || detail.SampledAt.Before(detail.RunStartedAt) ||
+		!detail.CapturedAt.Equal(detail.SampledAt) || detail.SampledAt.After(now.Add(time.Second)) ||
+		now.Sub(detail.SampledAt) >= NetworkDetailFreshFor {
+		return ""
+	}
+	if detail.Limited {
+		if len(detail.Rows) == 0 || uint64(len(detail.Rows)) > detail.RetainedAdverts ||
+			detail.RetainedAdverts > detail.AcceptedAdverts || detail.CapacityRefusals > detail.AcceptedAdverts-detail.RetainedAdverts {
+			return ""
+		}
+		// DecodeLocalPeers has already verified the bounded, unique row identities.
+		for _, row := range detail.Rows {
+			if row.ObservedAt.Before(detail.RunStartedAt) || row.ObservedAt.After(detail.SampledAt) {
+				return ""
+			}
+		}
+	}
+	body, err := json.Marshal(localPeerSummary{
+		SchemaVersion: detail.SchemaVersion, Family: detail.Family, Scope: "local_signed_contact_retention",
+		Binding: detail.Binding, CapturedAt: detail.CapturedAt, ClientGeneration: detail.ClientGeneration,
+		ClientStartedAt: detail.ClientStartedAt, RunGeneration: detail.RunGeneration, RunStartedAt: detail.RunStartedAt,
+		PublicationSequence: detail.PublicationSequence, SampledAt: detail.SampledAt,
+		UsedIdentities: len(detail.Rows), CapacityIdentities: detail.Capacity, Limited: detail.Limited,
+	})
+	if err != nil {
+		return ""
+	}
+	return string(body)
+}
 
 type localPeerReaderFailure struct {
 	binding   NodeNetworkBinding
@@ -67,18 +119,7 @@ func newLocalPeerReader(client *http.Client, gate *atomic.Pointer[localPeerGate]
 }
 
 func (r *localPeerReader) run(ctx context.Context) {
-	defer close(r.done)
-	defer r.client.CloseIdleConnections()
-	for ctx.Err() == nil {
-		r.collect(ctx)
-		timer := time.NewTimer(10 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
+	runDetailReader(ctx, r.done, r.client, 10*time.Second, r.collect)
 }
 
 func (r *localPeerReader) collect(ctx context.Context) {
@@ -202,26 +243,15 @@ func (r *localPeerReader) collect(ctx context.Context) {
 	r.accepted = &localPeerAccepted{binding: cloneLocalPeerBinding(detail.Binding), client: detail.ClientGeneration,
 		run: detail.RunGeneration, clientStarted: detail.ClientStartedAt, runStarted: detail.RunStartedAt,
 		sequence: detail.PublicationSequence, freshUntil: until, digest: digest}
-	r.latest.Store(&localPeerPublication{body: string(body), binding: before.binding, nodeEpoch: before.nodeEpoch, revision: before.revision, freshUntil: until})
+	r.latest.Store(&localPeerPublication{body: string(body), summary: prepareLocalPeerSummary(detail, now), summaryLimited: detail.Limited,
+		binding: before.binding, nodeEpoch: before.nodeEpoch, revision: before.revision, freshUntil: until})
 	r.failure.Store(nil)
 }
 
 func decodeLocalPeerFailure(body []byte) string {
-	var failure struct {
-		SchemaVersion int    `json:"schema_version"`
-		Family        string `json:"family"`
-		State         string `json:"state"`
-		Reason        string `json:"reason"`
-	}
-	if len(body) > 512 || json.Unmarshal(body, &failure) != nil || failure.SchemaVersion != 1 ||
-		failure.Family != "local_peers" || failure.State != "unavailable" || networkDetailReason(failure.Reason) != failure.Reason || failure.Reason == "invalid_request" {
-		return "source_invalid"
-	}
-	canonical, err := json.Marshal(failure)
-	if err != nil || !bytes.Equal(body, canonical) {
-		return "source_invalid"
-	}
-	return failure.Reason
+	return decodeDetailFailure(body, "local_peers", func(reason string) bool {
+		return reason != "invalid_request" && networkDetailReason(reason) == reason
+	})
 }
 
 func (c *collector) admitLocalPeers(r *localPeerReader, reply localPeerReply) (time.Duration, bool) {
@@ -237,8 +267,11 @@ func (c *collector) admitLocalPeers(r *localPeerReader, reply localPeerReply) (t
 func (r *localPeerReader) serveHTTP(w http.ResponseWriter, request *http.Request) {
 	status, reason, body, remaining := http.StatusServiceUnavailable, "waiting_source", "", int64(0)
 	var selected localPeerReply
+	summary := request.URL.RawQuery == localPeerSummaryQuery
+	values := request.Header.Values(localPeerLowerBoundHeader)
+	lowerBound := summary && len(values) == 1 && values[0] == "1"
 	if request.Method != http.MethodGet || request.URL.Path != localPeerPublicPath || request.URL.EscapedPath() != localPeerPublicPath ||
-		request.URL.RawQuery != "" || request.URL.ForceQuery || request.ContentLength != 0 || len(request.TransferEncoding) != 0 {
+		request.URL.RawQuery != "" && !summary || request.URL.ForceQuery || request.ContentLength != 0 || len(request.TransferEncoding) != 0 {
 		status, reason = http.StatusBadRequest, "invalid_request"
 	} else if !r.limit.Allow() {
 		status, reason = http.StatusTooManyRequests, "rate_limited"
@@ -256,6 +289,8 @@ func (r *localPeerReader) serveHTTP(w http.ResponseWriter, request *http.Request
 				reason = "binding_changed"
 			case !p.freshUntil.After(now):
 				reason = "status_stale"
+			case summary && (p.summary == "" || p.summaryLimited && !lowerBound):
+				reason = "waiting_source"
 			default:
 				remaining = p.freshUntil.Sub(now).Milliseconds()
 				if remaining < 1 {
@@ -265,6 +300,9 @@ func (r *localPeerReader) serveHTTP(w http.ResponseWriter, request *http.Request
 					case r.active <- struct{}{}:
 						defer func() { <-r.active }()
 						status, body = http.StatusOK, p.body
+						if summary {
+							body = p.summary
+						}
 						selected = localPeerReply{stamp: statusStamp{nodeEpoch: gate.nodeEpoch, familyEpoch: gate.revision}, publication: p, failure: failure}
 					default:
 						status, reason = http.StatusTooManyRequests, "rate_limited"

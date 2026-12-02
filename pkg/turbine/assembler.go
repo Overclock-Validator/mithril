@@ -86,6 +86,7 @@ type SlotAssembler struct {
 	// (received and recovered) under the assembler lock, before the slot's
 	// state is dropped. Only RecoverSlotDataShreds sets it.
 	completedShreds func(state *slotState)
+	shredHistory    *ShredHistoryHandle // Configured before ingestion.
 	// Configured before ingestion; tests may replace it with a blocking probe.
 	// Production uses the process-wide bounded transaction verifier.
 	verifyTransactions func(context.Context, *block.Block) error
@@ -614,11 +615,22 @@ func (a *SlotAssembler) finalizeCompletion(work *slotCompletionWork, processed p
 	lastIndex := state.lastIndex
 	a.mu.Unlock()
 
+	if a.shredHistory != nil && blk.HasAlpenglowBlockID && blk.HasAlpenglowParentBlockID {
+		a.shredHistory.recordBlockRoots(ShredHistoryBlockRoots{
+			Slot: blk.Slot, BlockID: blk.AlpenglowBlockID,
+			ParentSlot: blk.SourceParentSlot, ParentBlockID: blk.AlpenglowParentBlockID,
+			Roots: processed.roots,
+		})
+	}
+
 	// The spool callback can take its own lock and perform journal I/O. Keep it
 	// outside the global assembler mutex, but finish it before block delivery.
 	if onComplete != nil {
 		onComplete(state.slot, lastIndex, lastIndex+1)
 	}
+	processed.timings.AssemblyFirstAcceptedAt = state.firstShredAt
+	processed.timings.AssemblyFullAt = state.fullAt
+	processed.timings.ReadyAt = processed.completionReadyAt
 	blk.MarkTurbineIngressTimings(processed.timings)
 	admissionStart := processed.completionReadyAt
 	if admissionStart.IsZero() {

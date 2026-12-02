@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/gagliardetto/solana-go"
 )
 
 func TestProgressClearsForkAndAttemptState(t *testing.T) {
@@ -150,5 +152,45 @@ func TestProgressDistinguishesUnknownAndZeroDurableSlot(t *testing.T) {
 	p.skipped(2, 0, true)
 	if s, _ := p.Snapshot(); !s.HasDurableSlot || s.DurableSlot != 0 {
 		t.Fatal("known durable slot zero became unavailable")
+	}
+}
+
+func TestProgressMeasuresExactParentCompletionInterval(t *testing.T) {
+	p := &Progress{}
+	p.begin(40, nil)
+	start := time.Now()
+	parent := CompletedBlock{At: start, Slot: 40, Bankhash: solana.Hash{1}}
+	child := CompletedBlock{At: start.Add(4250 * time.Millisecond), Slot: 42, Bankhash: solana.Hash{2},
+		hasExecutionParent: true, executionParentSlot: 40, executionParentHash: parent.Bankhash}
+	p.completed(parent, 40, true)
+	p.skipped(41, 40, true)
+	p.completed(child, 40, true)
+	got, _ := p.Snapshot()
+	if got.Completed.ParentCompletionInterval != 4250*time.Millisecond {
+		t.Fatalf("exact parent across a skip: got %v", got.Completed.ParentCompletionInterval)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*CompletedBlock, *Progress)
+	}{
+		{"other parent hash", func(b *CompletedBlock, _ *Progress) { b.executionParentHash = solana.Hash{3} }},
+		{"other parent slot", func(b *CompletedBlock, _ *Progress) { b.executionParentSlot++ }},
+		{"clock rollback", func(b *CompletedBlock, _ *Progress) { b.At = start.Add(-time.Second) }},
+		{"rewind", func(_ *CompletedBlock, p *Progress) { p.rewound() }},
+		{"new attempt", func(_ *CompletedBlock, p *Progress) { p.begin(42, nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &Progress{}
+			q.begin(40, nil)
+			q.completed(parent, 40, true)
+			next := child
+			tc.change(&next, q)
+			q.completed(next, 40, true)
+			got, _ := q.Snapshot()
+			if got.Completed.ParentCompletionInterval != 0 {
+				t.Fatalf("unproven interval: %v", got.Completed.ParentCompletionInterval)
+			}
+		})
 	}
 }

@@ -165,7 +165,8 @@ func TestNodeNetworkSeparateStatusStamps(t *testing.T) {
 	}
 }
 
-func TestNodeNetworkInFlightNodeABAFailsClosed(t *testing.T) {
+func collectNodeNetworkDuringTransition(t *testing.T, transition func(*networkDetailReader, Snapshot)) (*networkDetailReader, *atomic.Int64) {
+	t.Helper()
 	now := time.Now()
 	snapshot, capture := nodeNetworkSourceFixture(now)
 	body, err := json.Marshal(capture.Detail)
@@ -173,89 +174,15 @@ func TestNodeNetworkInFlightNodeABAFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	started, release := make(chan struct{}), make(chan struct{})
-	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		close(started)
-		<-release
-		w.Header().Set(replayDetailRemainingHeader, "30000")
-		_, _ = w.Write(body)
-	})
-	r := networkDetailTestReader(t, path, snapshot, now)
-	done := make(chan struct{})
-	go func() { r.collect(context.Background()); close(done) }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("network fetch did not start")
-	}
-	gate := cloneNetworkDetailGate(*r.gate.Load())
-	gate.binding.RunID, gate.nodeStamp, gate.stamp = "replacement-run", statusStamp{2, 2}, statusStamp{2, 2}
-	r.gate.Store(&gate)
-	gate = cloneNetworkDetailGate(gate)
-	gate.binding.RunID, gate.nodeStamp, gate.stamp = snapshot.RunID, statusStamp{3, 3}, statusStamp{3, 3}
-	r.gate.Store(&gate)
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("network collector did not finish")
-	}
-	if r.latest.Load() != nil || r.lookup(time.Now()).status != http.StatusServiceUnavailable {
-		t.Fatal("an in-flight node capture survived an A to B to A gate change")
-	}
-}
-
-func TestNodeNetworkInFlightReceiverChangeKeepsNodeFacts(t *testing.T) {
-	now := time.Now()
-	snapshot, capture := nodeNetworkSourceFixture(now)
-	body, err := json.Marshal(capture.Detail)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started, release := make(chan struct{}), make(chan struct{})
-	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		close(started)
-		<-release
-		w.Header().Set(replayDetailRemainingHeader, "30000")
-		_, _ = w.Write(body)
-	})
-	r := networkDetailTestReader(t, path, snapshot, now)
-	done := make(chan struct{})
-	go func() { r.collect(context.Background()); close(done) }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("network fetch did not start")
-	}
-	gate := cloneNetworkDetailGate(*r.gate.Load())
-	gate.reason, gate.stamp, gate.observedAt = "source_unavailable", statusStamp{1, 2}, time.Now()
-	r.gate.Store(&gate)
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("network collector did not finish")
-	}
-	reply := r.lookup(time.Now())
-	var view PublicNodeNetworkDetail
-	if reply.status != http.StatusOK || !reply.nodeScoped || reply.stamp != gate.nodeStamp ||
-		json.Unmarshal([]byte(reply.body+reply.tail), &view) != nil || view.Receiver != nil || view.Interfaces == nil {
-		t.Fatal("receiver transition lost node facts or exposed the old receiver")
-	}
-}
-
-func TestNodeNetworkIdenticalRefetchRestoresReceiverAfterInFlightABA(t *testing.T) {
-	now := time.Now()
-	snapshot, capture := nodeNetworkSourceFixture(now)
-	body, err := json.Marshal(capture.Detail)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started, release := make(chan struct{}), make(chan struct{})
-	var requests atomic.Int64
-	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
+	requests := &atomic.Int64{}
+	path := replayDetailReaderServer(t, func(w http.ResponseWriter, req *http.Request) {
 		if requests.Add(1) == 1 {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return
+			}
 		}
 		w.Header().Set(replayDetailRemainingHeader, "30000")
 		_, _ = w.Write(body)
@@ -268,18 +195,53 @@ func TestNodeNetworkIdenticalRefetchRestoresReceiverAfterInFlightABA(t *testing.
 	case <-time.After(time.Second):
 		t.Fatal("network fetch did not start")
 	}
-	gate := cloneNetworkDetailGate(*r.gate.Load())
-	gate.reason, gate.stamp = "source_unavailable", statusStamp{1, 2}
-	r.gate.Store(&gate)
-	gate = cloneNetworkDetailGate(gate)
-	gate.reason, gate.stamp = "", statusStamp{1, 3}
-	r.gate.Store(&gate)
+	transition(r, snapshot)
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("network collector did not finish")
 	}
+	return r, requests
+}
+
+func TestNodeNetworkInFlightNodeABAFailsClosed(t *testing.T) {
+	r, _ := collectNodeNetworkDuringTransition(t, func(r *networkDetailReader, snapshot Snapshot) {
+		gate := cloneNetworkDetailGate(*r.gate.Load())
+		gate.binding.RunID, gate.nodeStamp, gate.stamp = "replacement-run", statusStamp{2, 2}, statusStamp{2, 2}
+		r.gate.Store(&gate)
+		gate = cloneNetworkDetailGate(gate)
+		gate.binding.RunID, gate.nodeStamp, gate.stamp = snapshot.RunID, statusStamp{3, 3}, statusStamp{3, 3}
+		r.gate.Store(&gate)
+	})
+	if r.latest.Load() != nil || r.lookup(time.Now()).status != http.StatusServiceUnavailable {
+		t.Fatal("an in-flight node capture survived an A to B to A gate change")
+	}
+}
+
+func TestNodeNetworkInFlightReceiverChangeKeepsNodeFacts(t *testing.T) {
+	r, _ := collectNodeNetworkDuringTransition(t, func(r *networkDetailReader, _ Snapshot) {
+		gate := cloneNetworkDetailGate(*r.gate.Load())
+		gate.reason, gate.stamp, gate.observedAt = "source_unavailable", statusStamp{1, 2}, time.Now()
+		r.gate.Store(&gate)
+	})
+	reply := r.lookup(time.Now())
+	var view PublicNodeNetworkDetail
+	if reply.status != http.StatusOK || !reply.nodeScoped || reply.stamp != r.gate.Load().nodeStamp ||
+		json.Unmarshal([]byte(reply.body+reply.tail), &view) != nil || view.Receiver != nil || view.Interfaces == nil {
+		t.Fatal("receiver transition lost node facts or exposed the old receiver")
+	}
+}
+
+func TestNodeNetworkIdenticalRefetchRestoresReceiverAfterInFlightABA(t *testing.T) {
+	r, requests := collectNodeNetworkDuringTransition(t, func(r *networkDetailReader, _ Snapshot) {
+		gate := cloneNetworkDetailGate(*r.gate.Load())
+		gate.reason, gate.stamp = "source_unavailable", statusStamp{1, 2}
+		r.gate.Store(&gate)
+		gate = cloneNetworkDetailGate(gate)
+		gate.reason, gate.stamp = "", statusStamp{1, 3}
+		r.gate.Store(&gate)
+	})
 	first, reply := r.latest.Load(), r.lookup(time.Now())
 	if first == nil || reply.status != http.StatusOK || !reply.nodeScoped {
 		t.Fatal("in-flight receiver transition did not retain node-only data")

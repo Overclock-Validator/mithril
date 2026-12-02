@@ -246,10 +246,10 @@ We're actively expanding RPC method coverage. Upcoming methods include transacti
 
 ### Dashboard API
 
-Mithril can provide an opt-in, read-only status feed for a separate dashboard
-in validator or verifying mode. See the [dashboard API setup and security
-notes](docs/dashboard-api.md#private-setup). The API does not include a UI or
-control the node.
+Validator and verifying nodes can publish a read-only dashboard feed. Use a
+[private reader](docs/dashboard-api.md#private-setup) on the node host or an
+[authenticated HTTPS API](docs/dashboard-api.md#production-https-setup) for
+remote clients. The viewer and external data collectors are optional.
 
 ### Current Limitations
 

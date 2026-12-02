@@ -4,6 +4,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/gagliardetto/solana-go"
@@ -62,12 +63,15 @@ func TestCacheObservationCountsUnitsAndReset(t *testing.T) {
 				empty += uint64(len(db.CommonAcctsCache.shards[i].empty))
 				small += uint64(len(db.CommonAcctsCache.shards[i].small))
 			}
+			var emptyBytes, smallBytes uint64
 			wantLarge := uint64(2 << 20)
 			if fixed {
+				emptyBytes, smallBytes = uint64(unsafe.Sizeof(db.CommonAcctsCache.shards[0].empty[0])), uint64(unsafe.Sizeof(db.CommonAcctsCache.shards[0].small[0]))
 				wantLarge = 5 * wantLarge / 8
 			}
 			if before.CommonLayout != map[bool]string{false: "flat", true: "fixed"}[fixed] ||
 				before.CommonFixedEmptyCapacityEntries != empty || before.CommonFixedSmallCapacityEntries != small ||
+				before.CommonFixedEmptySlotBytes != emptyBytes || before.CommonFixedSmallSlotBytes != smallBytes ||
 				before.CommonLargeCapacityBytes != wantLarge || fixed && (empty == 0 || small == 0) {
 				t.Fatalf("capacity units/layout: %+v", before)
 			}
@@ -238,7 +242,7 @@ func TestCacheObservationBusyFixedTierPreservesOtherGauges(t *testing.T) {
 	}
 }
 
-func activityTestDB(t *testing.T, fixed bool) *AccountsDb {
+func activityTestDB(t testing.TB, fixed bool) *AccountsDb {
 	t.Helper()
 	db := &AccountsDb{
 		VoteAcctCache:        newWeightedCache(32, func(solana.PublicKey, *accounts.Account) uint32 { return 1 }, true),
@@ -280,6 +284,10 @@ func TestCacheActivityRecordingAndClear(t *testing.T) {
 		}
 		if fixed && (before.FixedEmptyHits != 1 || before.FixedSmallHits != 1) {
 			t.Fatalf("fixed hits lost: %+v", before)
+		}
+		if before.FixedSmallCopyKnown != fixed || fixed && before.FixedSmallCopyBytes != 200 {
+			t.Fatalf("copy count: fixed=%v, got %d bytes (known=%v), want only the 200-byte small hit when active",
+				fixed, before.FixedSmallCopyBytes, before.FixedSmallCopyKnown)
 		}
 		db.readCacheEpochMu.Lock()
 		db.resetReadCachesLocked()
@@ -366,5 +374,9 @@ func TestCacheActivityFixedLimits(t *testing.T) {
 	c.shards[0].recordActivity(0)
 	if !c.shards[0].activitySaturated || c.shards[0].activity[0] != math.MaxUint64 {
 		t.Fatal("counter wrapped")
+	}
+	c.shards[0].smallCopyBytes = math.MaxUint64
+	if o, ok := db.CacheActivity(); !ok || o.FixedSmallCopyKnown || o.FixedSmallCopyBytes != 0 {
+		t.Fatal("saturated copy counter was reported")
 	}
 }

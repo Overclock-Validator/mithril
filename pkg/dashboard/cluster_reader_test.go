@@ -72,7 +72,7 @@ func TestClusterProjectionLeaseHeader(t *testing.T) {
 		{"missing", time.Time{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := clusterTestSnapshot(now.UTC(), 1)
+			s := clusterTestSnapshot(now.Add(-14*time.Second).UTC(), 1)
 			c := testClusterReader(projectCluster(&s, "generation-one", "fresh", "", tc.start))
 			for _, route := range []clusterRoute{clusterDirectoryRoute, clusterMapRoute} {
 				before := time.Now()
@@ -119,33 +119,6 @@ func TestClusterPollLeasePreservesPollStart(t *testing.T) {
 	remaining, err := strconv.ParseInt(w.Header().Get(header), 10, 64)
 	if err != nil || remaining <= 0 || remaining > (cluster.MaxAge-14*time.Second).Milliseconds() {
 		t.Fatalf("poll start not preserved: status=%d lease=%q", w.Code, w.Header().Get(header))
-	}
-}
-
-func TestClusterReaderStartupLease(t *testing.T) {
-	const header = "Mithril-Cluster-Remaining-Milliseconds"
-	path := filepath.Join(t.TempDir(), "cluster.json")
-	if err := cluster.WriteFile(path, clusterTestSnapshot(time.Now().UTC(), 1)); err != nil {
-		t.Fatal(err)
-	}
-	c, err := newClusterReader(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.close()
-	deadline := time.After(3 * time.Second)
-	for c.latest.Load().metadata.State != "fresh" {
-		select {
-		case <-deadline:
-			t.Fatal("reader did not load the fixture")
-		case <-time.After(time.Millisecond):
-		}
-	}
-	w := httptest.NewRecorder()
-	c.handler(func(*http.Request) bool { return true }, clusterDirectoryRoute)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
-	remaining, err := strconv.ParseInt(w.Header().Get(header), 10, 64)
-	if err != nil || remaining <= 0 || remaining > cluster.MaxAge.Milliseconds() {
-		t.Fatalf("startup lease: status=%d lease=%q", w.Code, w.Header().Get(header))
 	}
 }
 
@@ -207,11 +180,15 @@ func TestClusterLeaseIncludesSourceAge(t *testing.T) {
 				w := httptest.NewRecorder()
 				c.handler(func(*http.Request) bool { return true }, route)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
 				remaining, err := strconv.ParseInt(w.Header().Get(clusterRemainingHeader), 10, 64)
-				if err != nil || w.Code != http.StatusOK || remaining <= 0 || remaining > 10000 {
+				if err != nil || w.Code != http.StatusOK || remaining <= 0 {
 					t.Fatalf("route %d: status=%d remaining=%q", route, w.Code, w.Header().Get(clusterRemainingHeader))
 				}
-				if tc.ageHistory && strings.Contains(w.Body.String(), `"rpc_performance_history"`) {
-					t.Fatal("legacy history escaped its private cache")
+				if tc.ageHistory {
+					if remaining <= 10000 || strings.Contains(w.Body.String(), `"rpc_performance_history"`) {
+						t.Fatalf("unpublished legacy history affected route %d: remaining=%d", route, remaining)
+					}
+				} else if remaining > 10000 {
+					t.Fatalf("route %d ignored an exposed source's age: remaining=%d", route, remaining)
 				}
 			}
 			first := c.latest.Load().leaseStarted
@@ -219,7 +196,14 @@ func TestClusterLeaseIncludesSourceAge(t *testing.T) {
 			if c.latest.Load().leaseStarted.After(first) {
 				t.Fatal("same generation extended its source lease")
 			}
-			if remaining := clusterProjectionRemaining(c.latest.Load().leaseStarted, now.Add(11*time.Second)); remaining != 0 {
+			elapsed := 11 * time.Second
+			if tc.ageHistory {
+				if clusterProjectionRemaining(c.latest.Load().leaseStarted, now.Add(elapsed)) <= 0 {
+					t.Fatal("a live map expired with the unpublished legacy history")
+				}
+				elapsed = cluster.MaxAge + time.Second
+			}
+			if remaining := clusterProjectionRemaining(c.latest.Load().leaseStarted, now.Add(elapsed)); remaining != 0 {
 				t.Fatalf("lease remained valid after source expiry: %d", remaining)
 			}
 			if tc.ageProvider {
@@ -270,6 +254,29 @@ func TestClusterLeaseStaleAndFutureSource(t *testing.T) {
 	}
 }
 
+func TestClusterLeaseRejectsFutureInclusion(t *testing.T) {
+	now := time.Now()
+	s := clusterTestSnapshot(now.Add(4*time.Second).UTC(), 1)
+	future := now.Add(8 * time.Second).UTC()
+	s.Validators[0].Inclusion = []cluster.Inclusion{{Window: "1000", Epoch: *s.Epoch,
+		Opportunities: "0", Included: "0", Missed: "0", CohortSize: "1", Observations: "1",
+		RankPolicy: cluster.RankPolicy, FirstSlot: "1", LastSlot: "1", FirstObservedAt: future, LastObservedAt: future}}
+	path := filepath.Join(t.TempDir(), "cluster.json")
+	if err := cluster.WriteFile(path, s); err != nil {
+		t.Fatal(err)
+	}
+	c := testClusterReader(nil)
+	c.clockOrigin = now
+	c.poll(path, now)
+	for _, route := range []clusterRoute{clusterDirectoryRoute, clusterMapRoute} {
+		w := httptest.NewRecorder()
+		c.handler(func(*http.Request) bool { return true }, route)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
+		if got := w.Header().Get(clusterRemainingHeader); w.Code != http.StatusOK || got != "0" {
+			t.Fatalf("route %d leased a future inclusion window: status=%d lease=%q", route, w.Code, got)
+		}
+	}
+}
+
 func TestClusterLeaseRetainsCaptureAnchor(t *testing.T) {
 	const header = "Mithril-Cluster-Remaining-Milliseconds"
 	firstPoll := time.Now().Add(-65 * time.Second)
@@ -290,11 +297,12 @@ func TestClusterLeaseRetainsCaptureAnchor(t *testing.T) {
 		second.pollStarted != first.pollStarted || second.metadata.State != "fresh" || second.metadata.Providers[1].State != "stale" {
 		t.Fatal("same capture changed its anchor or retained stale provider freshness")
 	}
-	w := httptest.NewRecorder()
-	c.handler(func(*http.Request) bool { return true }, clusterDirectoryRoute)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
-	remaining, err := strconv.ParseInt(w.Header().Get(header), 10, 64)
-	if err != nil || remaining <= 0 || remaining > (cluster.MaxAge-65*time.Second).Milliseconds() {
-		t.Fatalf("same capture renewed lease: %q", w.Header().Get(header))
+	for _, route := range []clusterRoute{clusterDirectoryRoute, clusterMapRoute} {
+		w := httptest.NewRecorder()
+		c.handler(func(*http.Request) bool { return true }, route)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
+		if got := w.Header().Get(header); got != "0" {
+			t.Fatalf("route %d renewed the lease on an expired provider: %q", route, got)
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -565,7 +573,7 @@ func TestClusterReaderFileRecoveryAgeAndRegression(t *testing.T) {
 	}
 }
 
-func TestClusterReaderPicksUpReplacementWithoutViewer(t *testing.T) {
+func TestClusterReaderStartupLeaseAndBackgroundReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cluster.json")
 	now := time.Now().UTC()
 	if err := cluster.WriteFile(path, clusterTestSnapshot(now, 2)); err != nil {
@@ -587,6 +595,12 @@ func TestClusterReaderPicksUpReplacementWithoutViewer(t *testing.T) {
 		t.Fatal("cluster reader did not publish the expected snapshot")
 	}
 	wait(time.Now().Add(3*time.Second), func(v *clusterView) bool { return v.metadata.State == "fresh" && len(v.rows) == 2 })
+	w := httptest.NewRecorder()
+	c.handler(func(*http.Request) bool { return true }, clusterDirectoryRoute)(w, httptest.NewRequest("GET", "http://local/api/v1/cluster", nil))
+	remaining, err := strconv.ParseInt(w.Header().Get("Mithril-Cluster-Remaining-Milliseconds"), 10, 64)
+	if err != nil || remaining <= 0 || remaining > cluster.MaxAge.Milliseconds() {
+		t.Fatalf("startup lease: status=%d lease=%q", w.Code, w.Header().Get("Mithril-Cluster-Remaining-Milliseconds"))
+	}
 	first := c.latest.Load().metadata.Generation
 	if err := cluster.WriteFile(path, clusterTestSnapshot(now.Add(time.Second), 1)); err != nil {
 		t.Fatal(err)

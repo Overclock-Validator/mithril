@@ -22,11 +22,3 @@ func TestHostSamplerLinuxCapture(t *testing.T) {
 		t.Fatal("first capture has a rate")
 	}
 }
-
-func BenchmarkHostSamplerLinux(b *testing.B) {
-	s := NewHostSampler(true)
-	b.ReportAllocs()
-	for b.Loop() {
-		s.Sample()
-	}
-}

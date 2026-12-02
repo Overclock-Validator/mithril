@@ -13,6 +13,8 @@ import (
 
 const commonTierShards = 64
 const commonTierWays = 4
+const commonEmptySlotBytes = uint64(unsafe.Sizeof(commonTierHeader{}))
+const commonSmallSlotBytes = uint64(unsafe.Sizeof(commonTierSmall{}))
 
 // No pointers in either slot array: retained small accounts do not contribute
 // per-account pointers to the GC scan set. Gets return owned copies; eviction
@@ -35,6 +37,7 @@ type commonTierShard struct {
 	small                []commonTierSmall
 	activity             [4]uint64 // empty/small lookup hits, then capacity replacements
 	activitySaturated    bool
+	smallCopyBytes       uint64 // payload bytes delivered by small-tier hits; MaxUint64 is unknown
 }
 type commonAccountCache struct {
 	large          *WeightedCache[solana.PublicKey, *accounts.Account]
@@ -66,8 +69,8 @@ func newCommonAccountCacheWithActivity(budget uint64, enabled, recordActivity bo
 	// tier the rest.
 	emptyShare, smallShare := min(budget/8, 16<<20), min(budget/4, 64<<20)
 
-	emptyN := int(emptyShare/commonTierShards/uint64(unsafe.Sizeof(commonTierHeader{}))/commonTierWays) * commonTierWays
-	smallN := int(smallShare/commonTierShards/uint64(unsafe.Sizeof(commonTierSmall{}))/commonTierWays) * commonTierWays
+	emptyN := int(emptyShare/commonTierShards/commonEmptySlotBytes/commonTierWays) * commonTierWays
+	smallN := int(smallShare/commonTierShards/commonSmallSlotBytes/commonTierWays) * commonTierWays
 	c.emptyCapacity = uint64(emptyN) * commonTierShards
 	c.smallCapacity = uint64(smallN) * commonTierShards
 	for i := range c.shards {
@@ -141,6 +144,7 @@ func (c *commonAccountCache) Get(k solana.PublicKey) (a *accounts.Account, ok bo
 			e.recent = true
 			if c.recordActivity {
 				s.recordActivity(1)
+				s.smallCopyBytes += min(math.MaxUint64-s.smallCopyBytes, uint64(e.length))
 			}
 			hit = e.commonTierHeader
 			copy(data[:hit.length], e.data[:])

@@ -355,9 +355,9 @@ func TestLeaderSettlementUsesActualNativeFlush(t *testing.T) {
 	}
 }
 
-func BenchmarkLeaderSnapshotOwner512Records(b *testing.B) {
+func TestLeaderSnapshotOwner512Records(t *testing.T) {
 	global.SetLeaderSchedule(nil)
-	b.Cleanup(func() { global.SetLeaderSchedule(nil) })
+	t.Cleanup(func() { global.SetLeaderSchedule(nil) })
 	identity, subject := solana.PublicKey{1}, solana.PublicKey{9}
 	const slotsPerEpoch, through = uint64(54_000), uint64(54_255)
 	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: slotsPerEpoch}
@@ -378,28 +378,13 @@ func BenchmarkLeaderSnapshotOwner512Records(b *testing.B) {
 		previous = c.CertificateFoldEvidence
 	}
 	r.Settle(evidence, time.Unix(100, 0))
-	for _, missing := range []bool{false, true} {
-		name := "full_epoch_views"
-		global.SetLeaderScheduleForEpoch(1, second)
-		if missing {
-			name = "missing_second_epoch"
-			global.SetLeaderScheduleForEpoch(1, nil)
-		}
-		b.Run(name, func(b *testing.B) {
-			b.ReportAllocs()
-			var snapshot LeaderOutcomeSummary
-			for range b.N {
-				snapshot = r.leaderSnapshot(identity, through, schedule)
-			}
-			b.StopTimer()
-			if missing {
-				require.Equal(b, uint64(256), snapshot.UnknownScheduleSlots)
-			} else {
-				require.Equal(b, uint64(512), snapshot.Produced)
-				require.False(b, snapshot.CoverageIncomplete)
-			}
-		})
-	}
+	global.SetLeaderScheduleForEpoch(1, second)
+	snapshot := r.leaderSnapshot(identity, through, schedule)
+	require.Equal(t, uint64(512), snapshot.Produced)
+	require.False(t, snapshot.CoverageIncomplete)
+	global.SetLeaderScheduleForEpoch(1, nil)
+	snapshot = r.leaderSnapshot(identity, through, schedule)
+	require.Equal(t, uint64(256), snapshot.UnknownScheduleSlots)
 }
 
 func TestSlotHistorySharesExactParentRules(t *testing.T) {

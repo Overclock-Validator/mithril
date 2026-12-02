@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -152,6 +153,7 @@ func TestDashboardCacheOwnerLifetime(t *testing.T) {
 	}
 	// Reinitialize the same owner through its real API. The previous captured
 	// generation must disappear before diagnostics obtains replacement gauges.
+	accountsdb.CommonAccountCacheLayout = "fixed"
 	db.InitCaches()
 	wantError("binding_changed")
 	d.cache.observe()
@@ -161,6 +163,10 @@ func TestDashboardCacheOwnerLifetime(t *testing.T) {
 		reinitialized.Detail.Activity.ProgramSets.Count == nil || *reinitialized.Detail.Activity.ProgramSets.Count != 0 {
 		t.Fatalf("same-owner reinitialization: %+v, %v", reinitialized, err)
 	}
+	if reinitialized.Detail.Common.FixedEmptySlotBytes == 0 || reinitialized.Detail.Common.FixedSmallSlotBytes == 0 {
+		t.Fatal("reinitialized fixed cache supplied no slot widths")
+	}
+	checkCachePublicCapture(t, d, reinitialized)
 	if d.attachCacheOwner(&accountsdb.AccountsDb{}) {
 		t.Fatal("replacement owner inherited the previous run")
 	}
@@ -243,11 +249,26 @@ func checkCachePublicCapture(t *testing.T, d *nodeDashboard, capture dashboard.C
 		var public dashboard.PublicCacheDetail
 		if requestErr == nil && err == nil && response.StatusCode == http.StatusOK && len(body) <= dashboard.MaxCacheDetailBytes &&
 			json.Unmarshal(body, &public) == nil && public.State == "fresh" {
+			wantWidths := ""
+			if c := capture.Detail.Common; c.Layout == "fixed" {
+				wantWidths = strconv.FormatUint(c.FixedEmptySlotBytes, 10) + "," + strconv.FormatUint(c.FixedSmallSlotBytes, 10)
+			}
+			if got := response.Header.Get("Mithril-Cache-Fixed-Slot-Bytes"); got != wantWidths {
+				t.Fatalf("fixed-slot widths through real cache feed: got %q, want %q", got, wantWidths)
+			}
+			if header := response.Header.Get("Mithril-Cache-Program-Prepared-Units"); header != "" {
+				units, parseErr := strconv.ParseUint(header, 10, 64)
+				if parseErr != nil || public.Activity == nil || public.Activity.InsertionWeights == nil {
+					t.Fatalf("invalid prepared insertion charge header: %q", header)
+				}
+				public.Activity.InsertionWeights.ProgramPreparedCostUnits = &units
+			}
 			if !reflect.DeepEqual(public.Activity, capture.Detail.Activity) || !reflect.DeepEqual(public.Binding, capture.Detail.Binding) ||
 				!public.CapturedAt.Equal(capture.Detail.CapturedAt) {
 				t.Fatal("actual cache owner values changed through Feed/public reader")
 			}
 			t.Logf("actual initialized-cache Feed public fixture: %s", body)
+			t.Logf("cache measurement headers: widths=%q prepared=%q", wantWidths, response.Header.Get("Mithril-Cache-Program-Prepared-Units"))
 			break
 		}
 		if time.Now().After(deadline) {
@@ -416,10 +437,42 @@ func TestDashboardCacheDetailsOptIn(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		d := startNodeDashboard(context.Background(), time.Now(), filepath.Join(dir, "node.sock"), "", "cache-run", "isolated", "verifying", false, false, false, false, false, false, enabled, false)
+		d := startNodeDashboard(context.Background(), time.Now(), filepath.Join(dir, "node.sock"), "", "cache-run", "isolated", "verifying", false, false, false, false, enabled, false, false, false, false, false)
 		if d == nil || (d.cache != nil) != enabled {
 			t.Fatal("cache monitor configuration did not follow opt-in")
 		}
 		d.close()
+	}
+}
+
+func TestCacheWindowSmallCopy(t *testing.T) {
+	var sampler cacheActivityWindow
+	at := time.Now()
+	v := accountsdb.CacheActivityObservation{Instance: 1, Generation: 1, FixedSmallCopyKnown: true}
+	if sampler.observe(v, true, at, at) != nil {
+		t.Fatal("one sample produced an interval")
+	}
+	at = at.Add(time.Second)
+	v.FixedSmallCopyBytes = 200
+	window := sampler.observe(v, true, at, at)
+	if window == nil || window.FixedSmallPayloadBytesCopied == nil || *window.FixedSmallPayloadBytesCopied != 200 {
+		t.Fatalf("copy delta: got %+v, want 200 bytes", window)
+	}
+	at = at.Add(time.Second)
+	v.FixedSmallCopyKnown = false
+	window = sampler.observe(v, true, at, at)
+	if window == nil || window.FixedSmallPayloadBytesCopied != nil {
+		t.Fatalf("unavailable copy counter changed the lookup window or published a value: %+v", window)
+	}
+	at = at.Add(time.Second)
+	v.Generation++
+	v.FixedSmallCopyKnown = true
+	if sampler.observe(v, true, at, at) != nil {
+		t.Fatal("cache generation change reused the previous interval")
+	}
+	at = at.Add(time.Second)
+	window = sampler.observe(v, true, at, at)
+	if window == nil || window.FixedSmallPayloadBytesCopied == nil || *window.FixedSmallPayloadBytesCopied != 0 {
+		t.Fatalf("measured zero: got %+v, want a reported zero", window)
 	}
 }

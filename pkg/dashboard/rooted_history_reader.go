@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -35,12 +36,53 @@ type PublicRootedHistoryDetail struct {
 	Epoch         *RootedHistoryEpoch `json:"epoch,omitempty"`
 }
 
+const (
+	rootedRecentSkipsQuery  = "view=recent-skips"
+	rootedRecentSkipsWindow = 32768
+)
+
+type publicRootedRecentSkips struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Family        string              `json:"family"`
+	Scope         string              `json:"scope"`
+	State         string              `json:"state"`
+	Binding       ReplayDetailBinding `json:"binding"`
+	CapturedAt    time.Time           `json:"captured_at"`
+	ObservedAt    time.Time           `json:"observed_at"`
+	BankSlot      uint64              `json:"bank_slot,string"`
+	Bankhash      string              `json:"bankhash"`
+	WindowStart   uint64              `json:"window_start,string"`
+	Slots         []string            `json:"slots"`
+}
+
+func encodeRootedRecentSkips(d RootedHistoryDetail) ([]byte, error) {
+	bitmap, err := base64.StdEncoding.DecodeString(d.Bitmap)
+	if err != nil {
+		return nil, err
+	}
+	start := d.NextSlot - min(d.NextSlot-d.OldestSlot, rootedRecentSkipsWindow)
+	slots := make([]string, 0, 3)
+	for slot := d.BankSlot; slot > start && len(slots) < cap(slots); {
+		slot--
+		bit := slot % RootedHistoryCapacity
+		if bitmap[bit/8]&(1<<(bit%8)) == 0 {
+			slots = append(slots, strconv.FormatUint(slot, 10))
+		}
+	}
+	return json.Marshal(publicRootedRecentSkips{
+		SchemaVersion: 1, Family: d.Family, Scope: "rooted_bank_recent_skips", State: "fresh",
+		Binding: d.Binding, CapturedAt: d.CapturedAt, ObservedAt: d.ObservedAt,
+		BankSlot: d.BankSlot, Bankhash: d.Bankhash, WindowStart: start, Slots: slots,
+	})
+}
+
 type publicRootedHistory struct {
-	detail     RootedHistoryDetail
-	body       string
-	digest     [sha256.Size]byte
-	freshUntil time.Time
-	stamp      statusStamp
+	detail      RootedHistoryDetail
+	body        string
+	recentSkips string
+	digest      [sha256.Size]byte
+	freshUntil  time.Time
+	stamp       statusStamp
 }
 
 // rootedHistoryReader runs serially in the existing replay-detail worker and
@@ -175,6 +217,11 @@ func (r *rootedHistoryReader) collect(ctx context.Context) {
 		fail("response_limit")
 		return
 	}
+	recentSkips, err := encodeRootedRecentSkips(d)
+	if err != nil || len(recentSkips) > 2048 {
+		fail("response_limit")
+		return
+	}
 	after := r.gate.Load()
 	if after == nil || !sameReplayDetailStatusContext(*before, *after) || !after.matches(d.Binding) || after.retired || after.stopping {
 		fail("binding_changed")
@@ -195,7 +242,7 @@ func (r *rootedHistoryReader) collect(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	p := &publicRootedHistory{detail: d, body: string(encoded), digest: digest, freshUntil: freshUntil, stamp: before.stamp}
+	p := &publicRootedHistory{detail: d, body: string(encoded), recentSkips: string(recentSkips), digest: digest, freshUntil: freshUntil, stamp: before.stamp}
 	if old := r.lastGood; old != nil && sameReplayDetailBinding(old.detail.Binding, d.Binding) && old.detail.CapturedAt.Equal(d.CapturedAt) {
 		copy := *old
 		copy.freshUntil, copy.stamp = freshUntil, before.stamp
@@ -217,7 +264,8 @@ func (r *rootedHistoryReader) serveHTTP(w http.ResponseWriter, request *http.Req
 	remaining := int64(0)
 	var selected *publicRootedHistory
 	var selectedFailure *replayDetailCaptureFailure
-	if request.Method != http.MethodGet || request.URL.Path != "/api/v1/details/slots" || request.URL.EscapedPath() != "/api/v1/details/slots" || request.URL.RawQuery != "" || request.URL.ForceQuery || request.ContentLength != 0 || len(request.TransferEncoding) != 0 {
+	recentSkips := request.URL.RawQuery == rootedRecentSkipsQuery
+	if request.Method != http.MethodGet || request.URL.Path != "/api/v1/details/slots" || request.URL.EscapedPath() != "/api/v1/details/slots" || request.URL.RawQuery != "" && !recentSkips || request.URL.ForceQuery || request.ContentLength != 0 || len(request.TransferEncoding) != 0 {
 		status, reason = http.StatusBadRequest, "invalid_request"
 	} else if !r.limit.Allow() {
 		status, reason = http.StatusTooManyRequests, "rate_limited"
@@ -243,6 +291,9 @@ func (r *rootedHistoryReader) serveHTTP(w http.ResponseWriter, request *http.Req
 					reason = "status_stale"
 				} else {
 					status, body = http.StatusOK, p.body
+					if recentSkips {
+						body = p.recentSkips
+					}
 					selected, selectedFailure = p, failure
 				}
 			}

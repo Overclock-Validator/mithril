@@ -49,7 +49,8 @@ func (r *networkDetailReader) collectNode(ctx context.Context, before networkDet
 	}
 	digest := sha256.Sum256(body)
 	collectedAt := now
-	if current := r.latest.Load(); current != nil && current.node != nil && current.sourceDigest == digest {
+	current := r.latest.Load()
+	if current != nil && current.node != nil && current.sourceDigest == digest {
 		if current.nodeStamp == before.nodeStamp && current.stamp == after.stamp && !freshUntil.Before(current.sourceFreshUntil) {
 			r.failure.Store(nil)
 			return
@@ -68,6 +69,11 @@ func (r *networkDetailReader) collectNode(ctx context.Context, before networkDet
 		fail(err.Error())
 		return
 	}
+	var previous *nodeNetworkPublicFamily
+	if current != nil && current.nodeStamp == before.nodeStamp {
+		previous = current.node
+	}
+	prepared.gossipSend = prepareGossipSendPublication(previous, d, now, freshUntil)
 	if !freshUntil.After(time.Now()) || ctx.Err() != nil {
 		fail("source_time_invalid")
 		return

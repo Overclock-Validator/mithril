@@ -14,6 +14,8 @@ type CacheObservation struct {
 	CommonConfiguredBudgetBytes     uint64
 	CommonFixedEmptyCapacityEntries uint64
 	CommonFixedSmallCapacityEntries uint64
+	CommonFixedEmptySlotBytes       uint64
+	CommonFixedSmallSlotBytes       uint64
 	CommonFixedOccupancyKnown       bool
 	CommonFixedEmptyOccupiedEntries uint64
 	CommonFixedSmallOccupiedEntries uint64
@@ -55,8 +57,10 @@ func (db *AccountsDb) CacheObservation() (CacheObservation, bool) {
 	largeCapacity, largeEntries := db.CommonAcctsCache.large.cacheGauge()
 	emptyUsed, smallUsed, fixedKnown := db.CommonAcctsCache.fixedOccupancy()
 	layout := "flat"
+	var emptySlotBytes, smallSlotBytes uint64
 	if db.CommonAcctsCache.enabled {
 		layout = "fixed"
+		emptySlotBytes, smallSlotBytes = commonEmptySlotBytes, commonSmallSlotBytes
 	}
 	return CacheObservation{
 		Generation: generation, VoteCapacityEntries: voteCapacity, VoteEstimatedEntries: voteEntries,
@@ -65,6 +69,7 @@ func (db *AccountsDb) CacheObservation() (CacheObservation, bool) {
 		CommonConfiguredBudgetBytes:     db.CommonAcctsCache.budgetBytes,
 		CommonFixedEmptyCapacityEntries: db.CommonAcctsCache.emptyCapacity,
 		CommonFixedSmallCapacityEntries: db.CommonAcctsCache.smallCapacity,
+		CommonFixedEmptySlotBytes:       emptySlotBytes, CommonFixedSmallSlotBytes: smallSlotBytes,
 		CommonFixedOccupancyKnown:       fixedKnown,
 		CommonFixedEmptyOccupiedEntries: emptyUsed, CommonFixedSmallOccupiedEntries: smallUsed,
 		CommonLargeCapacityBytes: largeCapacity, CommonLargeEstimatedEntries: largeEntries,

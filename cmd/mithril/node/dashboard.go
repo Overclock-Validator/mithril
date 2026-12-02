@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/blockprod/scheduler"
 	"github.com/Overclock-Validator/mithril/pkg/blockstream"
 	"github.com/Overclock-Validator/mithril/pkg/consensus"
@@ -37,15 +38,13 @@ type nodeDashboard struct {
 	accountsPath          string
 	ledgerPath            string
 	progress              replay.Progress
-	heldSchedules         nodeHeldScheduleCache
-	cache                 *cacheDashboardMonitor
+	heldSchedules         nodeHeldScheduleCache // Owned only by the joined detail worker.
 	consensus             *consensus.AlpenglowObserverEngine
 	rpc                   *rpcserver.RpcServer
 	tpu                   *tpu.TPU
 	scheduler             *scheduler.Scheduler
 	pipelineStartedAt     time.Time
 	hostSampler           *metrics.HostSampler // configured before the diagnostics owner starts
-	cgroupSampler         *metrics.CgroupSampler
 	networkDetails        bool
 	localPeers            bool
 	networkRetired        bool
@@ -58,10 +57,24 @@ type nodeDashboard struct {
 	tpuSocket             *tpuSocketOwner
 	votorSocketGeneration uint64
 	votorSocket           *votorSocketOwner
+	cgroupSampler         *metrics.CgroupSampler
+	io                    *dashboardIOMonitor
+	compactionConfigured  bool
+	compaction            *compactionMonitor
+	harmonic              *harmonicDashboardMonitor
+	harmonicGeneration    uint64
+	cache                 *cacheDashboardMonitor // attached once after AccountsDB initialization
 	snapshotAttempt       uint64
 	snapshotRoot          *progress.DualProgress
 	snapshotManifests     *nodeSnapshotManifests
 	snapshotArchive       *nodeSnapshotArchive
+	snapshotShardFlush    *nodeSnapshotShardFlush
+	storageDetails        bool
+	storageRetired        bool
+	storage               *storageDashboardMonitor
+	receptionEnabled      bool
+	receptionStopped      bool
+	reception             *nodeReceptionHistory
 }
 
 // configureHostResources is startup-only; Sample is owned by diagnostics.
@@ -88,7 +101,27 @@ func dashboardFeedConfig(enabled bool, socket, group, goos string) (string, stri
 	if socket != "" || group != "" {
 		return "", "", fmt.Errorf("dashboard.enabled cannot be combined with dashboard.socket or dashboard.socket_group")
 	}
-	return "/run/mithril-dashboard-feed/dashboard.sock", "mithril-dashboard-feed", nil
+	return dashboard.DefaultNodeSocket, "mithril-dashboard-feed", nil
+}
+
+func validateDashboardPublicOrigin(origin, profile, socket, group, goos string, enabled bool) error {
+	if origin == "" {
+		return nil
+	}
+	switch {
+	case profile != "standard":
+		return fmt.Errorf("dashboard.public_origin requires dashboard.profile=standard")
+	case socket != "" || group != "":
+		return fmt.Errorf("dashboard.public_origin cannot be combined with dashboard.socket or dashboard.socket_group")
+	case !enabled:
+		return fmt.Errorf("dashboard.public_origin requires the dashboard feed to be enabled")
+	case goos != "linux":
+		return fmt.Errorf("dashboard.public_origin requires the provisioned Linux dashboard feed")
+	}
+	if err := dashboard.ValidateManagedOrigin(origin); err != nil {
+		return fmt.Errorf("dashboard.public_origin: %w", err)
+	}
+	return nil
 }
 
 func validateDashboardHostResources(enabled bool, socket string) error {
@@ -116,6 +149,7 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	now = now.UTC()
 	d.mu.Lock()
 	accounts, ledger := d.accountsPath, d.ledgerPath
+	compactionConfigured, compaction := d.compactionConfigured, d.compaction
 	traffic := d.interfaces
 	trafficBinding := dashboard.NodeNetworkBinding{}
 	if traffic != nil {
@@ -144,6 +178,9 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 		}
 	}
 	resources := &dashboard.Resources{SampledAt: now, Root: filesystemSample("/"), Accounts: filesystemSample(accounts), Ledger: filesystemSample(ledger)}
+	if compactionConfigured {
+		resources.Compaction = compactionMeasurement(compaction)
+	}
 	rss := replay.ProcessRSSBytes()
 	if rss != 0 {
 		resources.RSSBytes = &rss
@@ -164,6 +201,7 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	d.observeTPUSocket()
 	d.observeVotorSocket()
 	d.cache.observe()
+	d.io.observe(accounts, ledger)
 }
 
 func hostResourcesMeasurement(o metrics.HostObservation) *dashboard.HostResources {
@@ -233,30 +271,29 @@ func filesystemFromStat(stat syscall.Statfs_t) *dashboard.Filesystem {
 	return &dashboard.Filesystem{TotalBytes: stat.Blocks * unit, AvailableBytes: stat.Bavail * unit, UsedBytes: &used, Inodes: stat.Files, FreeInodes: stat.Ffree}
 }
 
-func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, hostResources, networkDetails, localPeers, replayDetails, cacheDetails, fastExecuted bool) *nodeDashboard {
-	if fastExecuted && !replayDetails {
-		mlog.Log.Warnf("dashboard fast execution observations require replay details")
+func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted bool) *nodeDashboard {
+	return startNodeDashboardWithOrigin(ctx, startedAt, socket, group, runID, network, mode, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted, "")
+}
+
+func startNodeDashboardWithOrigin(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted bool, readerOrigin string) *nodeDashboard {
+	if socket == "" {
 		return nil
 	}
-	if socket == "" {
+	if fastExecuted && !replayDetails {
 		return nil
 	}
 	if err := validateDashboardLocalPeers(localPeers, socket, networkDetails); err != nil {
 		mlog.Log.Warnf("dashboard local peers unavailable: %v", err)
 		return nil
 	}
-	d := &nodeDashboard{runStartedAt: startedAt, networkDetails: networkDetails, localPeers: localPeers, state: dashboard.Snapshot{
+	d := &nodeDashboard{runStartedAt: startedAt, storageDetails: storageDetails, networkDetails: networkDetails, localPeers: localPeers, state: dashboard.Snapshot{
 		RunID: runID, StartedAt: startedAt.UTC(), Version: version.Semver(), Commit: version.Commit(),
 		Network: network, Mode: mode, Alpenglow: alpenglow, RPCConfigured: rpcConfigured, Phase: "starting",
 	}}
 	d.configureHostResources(hostResources)
 	var feed *dashboard.Feed
 	var err error
-	var details dashboard.DetailSamplers
-	if cacheDetails {
-		d.cache = &cacheDashboardMonitor{}
-		details.Cache = d.sampleCacheDetail
-	}
+	details := dashboard.DetailSamplers{ReaderOrigin: readerOrigin}
 	if replayDetails {
 		if err := d.progress.EnableReplayDiagnostics(runID); err != nil {
 			mlog.Log.Warnf("dashboard replay diagnostics unavailable: %v", err)
@@ -271,6 +308,7 @@ func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group,
 			details.FastExecuted = d.sampleFastExecuted
 		}
 		details.SelectedWindow = d.sampleSelectedWindow
+		details.ActivityHistory = d.sampleActivityHistory
 		details.RootedHistory = d.sampleRootedHistory
 		details.HeldSchedules = d.sampleHeldSchedules
 	}
@@ -282,7 +320,17 @@ func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group,
 	if localPeers {
 		details.LocalPeers = d.sampleLocalPeers
 	}
-	if networkDetails || replayDetails || cacheDetails {
+	if cacheDetails {
+		d.cache = &cacheDashboardMonitor{}
+		details.Cache = d.sampleCacheDetail
+	}
+	if storageDetails {
+		details.Storage = d.sampleStorageDetail
+	}
+	if shredHistory {
+		details.Reception = d.enableReceptionHistory()
+	}
+	if readerOrigin != "" || replayDetails || networkDetails || cacheDetails || storageDetails || shredHistory {
 		feed, err = dashboard.ListenFeedWithDetails(ctx, socket, group, d.snapshot, details)
 	} else if group == "" {
 		feed, err = dashboard.ListenFeed(ctx, socket, d.snapshot)
@@ -290,10 +338,14 @@ func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group,
 		feed, err = dashboard.ListenFeedGroup(ctx, socket, group, d.snapshot)
 	}
 	if err != nil {
-		mlog.Log.Warnf("dashboard feed unavailable: %v", err)
+		mlog.Log.Warnf("dashboard private feed unavailable: %v; check socket directory ownership/permissions and feed group provisioning", err)
 		return nil
 	}
 	d.feed = feed
+	mlog.Log.Infof("dashboard private feed listening on %q; use the dashboard reader with an authenticated HTTPS proxy for browser access", socket)
+	if readerOrigin != "" {
+		mlog.Log.Infof("dashboard HTTPS origin advertised to the reader: %q", readerOrigin)
+	}
 	return d
 }
 
@@ -302,6 +354,7 @@ func (d *nodeDashboard) snapshot() dashboard.Snapshot {
 	s := d.state
 	s.SnapshotArchive = nil
 	s.IncrementalArchive = nil
+	s.SnapshotShardFlush = nil
 	s.SnapshotManifests = nil
 	if m := d.snapshotManifests; m != nil && m.root == d.snapshotRoot && m.runID == s.RunID &&
 		m.nodeStarted.Equal(s.StartedAt) && s.GenesisHash != nil && *s.GenesisHash == m.genesis {
@@ -315,11 +368,21 @@ func (d *nodeDashboard) snapshot() dashboard.Snapshot {
 			s.IncrementalArchive = &dashboard.IncrementalArchive{SnapshotArchive: *a.value, IncrementalSlot: *a.incrementalSlot}
 		}
 	}
+	if a := d.snapshotShardFlush; a != nil && a.attempt == d.snapshotAttempt && a.runID == s.RunID &&
+		a.nodeStarted.Equal(s.StartedAt) && s.GenesisHash != nil && *s.GenesisHash == a.genesis && s.Phase != "stopping" {
+		s.SnapshotArchive, s.IncrementalArchive = nil, nil
+		s.SnapshotShardFlush = a.value
+	}
 	holder := d.identity
 	engine := d.consensus
 	rpc := d.rpc
 	tpu, scheduler, pipelineStartedAt := d.tpu, d.scheduler, d.pipelineStartedAt
+	harmonicMonitor := d.harmonic
+	compaction := d.compaction
 	d.mu.Unlock()
+	if s.Phase != "stopping" {
+		s.CompactionWaitUntil = compaction.waitDeadline()
+	}
 	s.ElapsedNanoseconds = sampledRunElapsed(d.runStartedAt, time.Now())
 	if holder != nil {
 		key := holder.PublicKey().String()
@@ -348,6 +411,7 @@ func (d *nodeDashboard) snapshot() dashboard.Snapshot {
 		captured := time.Now()
 		s.Pipeline = pipelineMeasurement(captured, pipelineStartedAt, stats, scheduled, queued)
 	}
+	s.Harmonic = harmonicMonitor.snapshot()
 	return s
 }
 
@@ -418,6 +482,14 @@ func replayMeasurement(p replay.ProgressSnapshot) *dashboard.Replay {
 			}
 		}
 	}
+	if v := p.PaymentOutcomes; !v.SampledAt.IsZero() && v.HasWindow {
+		r.PaymentOutcomes = &dashboard.PaymentOutcomes{SampledAt: v.SampledAt, Identity: v.Identity.String(), VoteAccount: v.VoteAccount.String(),
+			FirstCarrier: v.FirstCarrier, LastCarrier: v.LastCarrier, Carriers: v.Carriers, Known: v.Known, Unknown: v.Unknown, CoverageIncomplete: v.CoverageIncomplete}
+		if v.TotalsAvailable {
+			r.PaymentOutcomes.Totals = &dashboard.PaymentTotals{Fees: v.Fees, FeeBurned: v.FeeBurned, IncineratorDeposits: v.IncineratorDeposits,
+				IdentityFeeDeposits: v.IdentityFeeDeposits, VoteFeeDeposits: v.VoteFeeDeposits, OtherLeaderFeeDeposits: v.OtherLeaderFeeDeposits, VotingRewardsPaid: v.VotingRewardsPaid}
+		}
+	}
 	if a := p.NextKnownAssignment; !a.SampledAt.IsZero() {
 		r.NextKnownAssignment = &dashboard.NextKnownAssignment{SampledAt: a.SampledAt, Identity: a.Identity.String(),
 			ReferenceSlot: a.ReferenceSlot, SearchedThrough: a.SearchedThrough}
@@ -453,6 +525,9 @@ func replayMeasurement(p replay.ProgressSnapshot) *dashboard.Replay {
 			At: b.At, Slot: b.Slot, Bankhash: b.Bankhash.String(), BlockHeight: b.BlockHeight,
 			Epoch: b.Epoch, SlotIndex: b.SlotIndex, SlotsInEpoch: b.SlotsInEpoch, Transactions: b.Transactions,
 			ComputeUnits: b.ComputeUnits, ExecutionSeconds: b.Execution.Seconds(), WaitSeconds: b.Wait.Seconds(),
+		}
+		if b.ParentCompletionInterval > 0 {
+			r.Completed.ParentCompletionIntervalMilliseconds = uint64(b.ParentCompletionInterval.Milliseconds())
 		}
 	}
 	if p.HasAccountFacts {
@@ -736,7 +811,8 @@ func (d *nodeDashboard) consensusStarted(engine *consensus.AlpenglowObserverEngi
 
 func consensusMeasurement(s consensus.MonitoringSnapshot, now time.Time) *dashboard.Consensus {
 	m := &dashboard.Consensus{SampledAt: now.UTC(), ObservedBlocks: s.ObservedBlocks, ReplayedSlots: s.ReplayedSlots,
-		SafetyFault: &s.SafetyFault, CertificatesAccepted: s.Chain.CertificatesAccepted, VotingEnabled: s.VotingEnabled}
+		SafetyFault: &s.SafetyFault, CertificatesAccepted: s.Chain.CertificatesAccepted, VotingEnabled: s.VotingEnabled,
+		BlockLifecycle: blockLifecycleMeasurement(s.Lifecycle, now)}
 	if s.HasNotarizedSlot {
 		slot := s.NotarizedSlot
 		m.NotarizedSlot = &slot
@@ -758,7 +834,8 @@ func consensusMeasurement(s consensus.MonitoringSnapshot, now time.Time) *dashbo
 	if v := s.Voting; v != nil {
 		joined := v.JoinedLive
 		m.Voting = &dashboard.Voting{
-			SampledAt: v.At.UTC(), Identity: v.Identity.String(), VoteAccount: v.VoteAccount.String(), JoinedLive: &joined,
+			NextEpochSigner: nextEpochSignerMeasurement(v),
+			SampledAt:       v.At.UTC(), Identity: v.Identity.String(), VoteAccount: v.VoteAccount.String(), JoinedLive: &joined,
 			VotesCast: v.VotesCast, NetworkLanded: v.NetworkLanded, MessagesQueued: v.MessagesQueued,
 			MessagesDropped: v.MessagesDropped, PeerSendErrors: v.PeerSendErrors, PeerQueueDrops: v.PeerQueueDrops,
 			SendTimeouts: v.SendTimeouts, DesiredPeers: v.DesiredPeers, Connections: v.Connections,
@@ -775,6 +852,99 @@ func consensusMeasurement(s consensus.MonitoringSnapshot, now time.Time) *dashbo
 			slot, at := v.LastNetworkLandedSlot, v.LastNetworkLandedAt.UTC()
 			m.Voting.LastNetworkLandedSlot, m.Voting.LastNetworkLandedAt = &slot, &at
 		}
+	}
+	return m
+}
+
+func nextEpochSignerMeasurement(v *consensus.VotingObservation) *dashboard.NextEpochSigner {
+	if v == nil || !v.HasNextEpoch || v.At.IsZero() || v.Identity.IsZero() || v.VoteAccount.IsZero() ||
+		v.Epoch == ^uint64(0) || v.NextEpoch.Epoch != v.Epoch+1 {
+		return nil
+	}
+	n := v.NextEpoch
+	m := &dashboard.NextEpochSigner{SampledAt: v.At.UTC(), RootSlot: v.RootSlot, RootEpoch: v.Epoch, Epoch: n.Epoch, InstalledSet: n.HasEpochSet}
+	if !n.HasEpochSet {
+		if n.Eligible || n.Rank != 0 || n.Stake != 0 || n.TotalStake != 0 {
+			return nil
+		}
+		return m
+	}
+	if n.TotalStake == 0 || n.Eligible && n.Stake == 0 || !n.Eligible && (n.Rank != 0 || n.Stake != 0) {
+		return nil
+	}
+	eligible, total := n.Eligible, n.TotalStake
+	m.KeyEligible, m.TotalStakeLamports = &eligible, &total
+	if eligible {
+		rank, stake := n.Rank, n.Stake
+		m.Rank, m.StakeLamports = &rank, &stake
+	}
+	return m
+}
+
+func blockLifecycleMeasurement(s *consensus.LifecycleSnapshot, now time.Time) *dashboard.BlockLifecycle {
+	if s == nil || s.Retained < 0 || s.Retained > consensus.LifecycleCapacity || s.RowCount != min(s.Retained, len(s.Rows)) {
+		return nil
+	}
+	m := &dashboard.BlockLifecycle{SampledAt: now.UTC(), StartedAt: s.StartedAt.UTC(), Retained: s.Retained,
+		Evicted: s.Evicted, RowCount: s.RowCount}
+	if !s.UpdatedAt.IsZero() {
+		at := s.UpdatedAt.UTC()
+		m.UpdatedAt = &at
+	}
+	for i, row := range s.Rows[:s.RowCount] {
+		if row.HasIngress != (!row.AssemblyFirstAcceptedAt.IsZero() && !row.AssemblyFullAt.IsZero() && !row.ReadyAt.IsZero()) ||
+			!row.HasIngress && (!row.AssemblyFirstAcceptedAt.IsZero() || !row.AssemblyFullAt.IsZero() || !row.ReadyAt.IsZero()) ||
+			row.DirectFinalizedAt.IsZero() && row.FinalityKind != "" {
+			return nil
+		}
+		r := &dashboard.BlockLifecycleRow{Slot: row.Block.Slot, BlockID: row.Block.Hash.String(),
+			FirstObservedAt: row.FirstObservedAt.UTC(), LastObservedAt: row.LastObservedAt.UTC(), WallOrderConflict: row.WallOrderConflict}
+		for _, event := range []struct {
+			source time.Time
+			target **time.Time
+		}{
+			{row.AssemblyFirstAcceptedAt, &r.AssemblyFirstAcceptedAt}, {row.AssemblyFullAt, &r.AssemblyFullAt},
+			{row.ReadyAt, &r.ReadyAt}, {row.ReplayAcceptedAt, &r.ReplayAcceptedAt}, {row.DirectFinalizedAt, &r.DirectFinalizedAt},
+		} {
+			if !event.source.IsZero() {
+				at := event.source.UTC()
+				*event.target = &at
+			}
+		}
+		if !row.DirectFinalizedAt.IsZero() {
+			var kind string
+			switch row.FinalityKind {
+			case alpenglow.CertificateFinalizeFast:
+				kind = "fast"
+			case alpenglow.CertificateFinalize:
+				kind = "slow"
+			case alpenglow.CertificateGenesis:
+				kind = "genesis"
+			default:
+				return nil
+			}
+			r.FinalityKind = &kind
+		}
+		if !row.ReplayAcceptedAt.IsZero() && !row.DirectFinalizedAt.IsZero() {
+			before := row.FinalityBeforeReplay
+			r.FinalityBeforeReplay = &before
+		}
+		for _, interval := range []struct {
+			source consensus.LifecycleInterval
+			target **uint64
+		}{
+			{row.AssemblyFirstToFull, &r.AssemblyFirstToFullNS}, {row.FullToReady, &r.FullToReadyNS},
+			{row.ReadyToReplay, &r.ReadyToReplayNS}, {row.ReplayToFinality, &r.ReplayToFinalityNS}, {row.FinalityToReplay, &r.FinalityToReplayNS},
+		} {
+			if interval.source.Known {
+				if interval.source.Duration < 0 || interval.source.Duration == time.Duration(1<<63-1) {
+					return nil
+				}
+				ns := uint64(interval.source.Duration)
+				*interval.target = &ns
+			}
+		}
+		m.Rows[i] = r
 	}
 	return m
 }
@@ -802,10 +972,12 @@ func (d *nodeDashboard) stopping() {
 		return
 	}
 	d.cache.stop()
+	d.stopStorageOwner()
 	d.mu.Lock()
 	d.state.Phase = "stopping"
 	d.networkRetired, d.gossipClient = true, nil
-	d.tpuSocket, d.votorSocket = nil, nil
+	d.tpuSocket = nil
+	d.votorSocket = nil
 	d.interfaces.stop()
 	d.consensus = nil
 	d.rpc = nil
@@ -815,12 +987,15 @@ func (d *nodeDashboard) stopping() {
 
 func (d *nodeDashboard) close() {
 	if d != nil {
+		d.interruptReceptionHistory()
 		d.mu.Lock()
 		d.networkRetired, d.gossipClient = true, nil
-		d.tpuSocket, d.votorSocket = nil, nil
+		d.tpuSocket = nil
+		d.votorSocket = nil
 		d.interfaces.stop()
 		d.mu.Unlock()
 		d.cache.stop()
+		d.stopStorageOwner()
 		d.feed.Close()
 	}
 }

@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -16,7 +15,7 @@ import (
 )
 
 const (
-	networkDetailCollectInterval = 10 * time.Second
+	networkDetailCollectInterval = 1 * time.Second
 	networkDetailFamilyBytes     = 64 << 10
 )
 
@@ -96,18 +95,7 @@ func newNetworkDetailReader(client *http.Client, gate *atomic.Pointer[networkDet
 }
 
 func (r *networkDetailReader) run(ctx context.Context) {
-	defer close(r.done)
-	defer r.client.CloseIdleConnections()
-	for ctx.Err() == nil {
-		r.collect(ctx)
-		timer := time.NewTimer(networkDetailCollectInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
+	runDetailReader(ctx, r.done, r.client, networkDetailCollectInterval, r.collect)
 }
 
 func (r *networkDetailReader) fetch(parent context.Context) ([]byte, time.Duration, time.Time, string) {
@@ -119,20 +107,7 @@ func parseNetworkDetailRemaining(value string) (time.Duration, error) {
 }
 
 func decodeNetworkDetailFailure(body []byte) string {
-	var value struct {
-		SchemaVersion int    `json:"schema_version"`
-		Family        string `json:"family"`
-		State         string `json:"state"`
-		Reason        string `json:"reason"`
-	}
-	if json.Unmarshal(body, &value) != nil || value.SchemaVersion != 1 || value.Family != "network" || value.State != "unavailable" {
-		return "source_invalid"
-	}
-	canonical, err := json.Marshal(value)
-	if err != nil || !bytes.Equal(body, canonical) || !networkDetailSourceReason(value.Reason) {
-		return "source_invalid"
-	}
-	return value.Reason
+	return decodeDetailFailure(body, "network", networkDetailSourceReason)
 }
 
 func networkDetailSourceReason(reason string) bool {
@@ -370,8 +345,7 @@ func (c *collector) admitNetworkDetail(r *networkDetailReader, reply networkDeta
 
 func (r *networkDetailReader) serveHTTP(w http.ResponseWriter, request *http.Request) {
 	reply := networkDetailFailure("invalid_request")
-	if request.Method == http.MethodGet && request.URL.Path == "/api/v1/details/network" && request.URL.EscapedPath() == "/api/v1/details/network" &&
-		request.URL.RawQuery == "" && !request.URL.ForceQuery && request.ContentLength == 0 && len(request.TransferEncoding) == 0 {
+	if validDetailGet(request, "/api/v1/details/network") {
 		if r.limit.Allow() {
 			pull := request.Header.Get(networkPullRequestsHeader) == "1"
 			mtu := pull && request.Header.Get(networkMTUHeader) == "1"
@@ -405,10 +379,29 @@ func (r *networkDetailReader) serveHTTP(w http.ResponseWriter, request *http.Req
 	if reply.status == http.StatusOK && reply.remainingMilliseconds > 0 {
 		w.Header().Set(replayDetailRemainingHeader, strconv.FormatInt(reply.remainingMilliseconds, 10))
 	}
+	var sendUntil time.Time
+	if reply.remainingMilliseconds > 0 && reply.family != nil && reply.family.node != nil &&
+		request.Header.Get(networkGossipSendWindowHeader) == "1" {
+		window := reply.family.node.gossipSend
+		remaining := min(reply.remainingMilliseconds, time.Until(window.freshUntil).Milliseconds())
+		if remaining > 0 && window.member != "" {
+			target := &reply.body
+			if reply.tail != "" {
+				target = &reply.tail
+			}
+			if len(reply.body)+len(reply.tail)+len(window.member) <= MaxNetworkDetailBytes &&
+				len(*target) > 0 && (*target)[len(*target)-1] == '}' {
+				*target = (*target)[:len(*target)-1] + window.member + "}"
+				sendUntil = window.freshUntil
+				w.Header().Set(networkGossipSendRemainingHeader, strconv.FormatInt(remaining, 10))
+			}
+		}
+	}
 	w.WriteHeader(reply.status)
 	if _, err := io.WriteString(w, reply.body); err == nil && reply.tail != "" {
 		if remaining, ok := r.admit(reply); !ok || remaining.Milliseconds() < 1 ||
-			reply.remainingMilliseconds > 0 && !reply.family.sourceFreshUntil.After(time.Now()) {
+			reply.remainingMilliseconds > 0 && !reply.family.sourceFreshUntil.After(time.Now()) ||
+			!sendUntil.IsZero() && !sendUntil.After(time.Now()) {
 			panic(http.ErrAbortHandler)
 		}
 		_, _ = io.WriteString(w, reply.tail)

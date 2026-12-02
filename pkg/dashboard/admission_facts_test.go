@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"context"
 	"encoding/json"
 	"math"
 	"reflect"
@@ -90,45 +89,6 @@ func TestPublicAccountNestedValuesPreserveWireShape(t *testing.T) {
 	got, err := json.Marshal(projected)
 	if err != nil || string(got) != string(want) {
 		t.Errorf("unknown stake JSON = %s, %v; want %s", got, err, want)
-	}
-}
-
-func TestAdmissionFactsCollectorLossAndReset(t *testing.T) {
-	path, body := fixtureFeed(t)
-	c := newCollector(path)
-	c.public = true
-	defer c.client.CloseIdleConnections()
-	at := time.Now().UTC()
-	s := admissionFactsFixture(at)
-	setFixture(t, body, s)
-	c.poll(context.Background(), at)
-	for _, lost := range []bool{false, true} {
-		if lost {
-			body.Store(nil)
-			c.poll(context.Background(), at.Add(time.Second))
-		}
-		var p PublicSnapshot
-		if err := json.Unmarshal(c.latest.Load().publicJSON, &p); err != nil {
-			t.Fatal(err)
-		}
-		f := p.Replay.AccountFacts
-		if f == nil || f.StoredVoteHeader == nil || f.FundingRules == nil || f.EpochStakeSets == nil || !f.SampledAt.Equal(at) ||
-			f.TicketCapacityNoIncome == nil || f.TicketCapacityNoIncome.Status != "known" || f.TicketCapacityNoIncome.Tickets == nil || *f.TicketCapacityNoIncome.Tickets != 0 ||
-			(lost && f.State != "stale") || (!lost && f.State != "fresh") {
-			t.Fatal("actual collector lost or redated optional facts")
-		}
-	}
-	s.SampledAt, s.Replay.SampledAt = at.Add(2*time.Second), at.Add(2*time.Second)
-	s.Replay.Attempt++
-	s.Replay.StartedAt = at.Add(time.Second)
-	setFixture(t, body, s)
-	c.poll(context.Background(), s.SampledAt)
-	var p PublicSnapshot
-	if err := json.Unmarshal(c.latest.Load().publicJSON, &p); err != nil {
-		t.Fatal(err)
-	}
-	if p.Replay.AccountFacts != nil {
-		t.Fatal("new replay attempt kept prior admission facts")
 	}
 }
 

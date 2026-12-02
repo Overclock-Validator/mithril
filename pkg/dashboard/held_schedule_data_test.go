@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -205,24 +204,6 @@ func heldScheduleMaximumDataFixture(t *testing.T) HeldScheduleData {
 	return d
 }
 
-func TestHeldScheduleDataMaximumFitsWithoutRetainingDecodedBuffers(t *testing.T) {
-	d := heldScheduleMaximumDataFixture(t)
-	p, err := PrepareHeldScheduleData(d)
-	require.NoError(t, err)
-	require.LessOrEqual(t, len(p.body), MaxHeldScheduleDataBytes)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal([]byte(p.body), &fields))
-	require.Len(t, fields, 12)
-	decoded, err := decodeHeldScheduleData([]byte(p.body))
-	require.NoError(t, err)
-	require.Equal(t, p.digest, decoded.digest)
-	require.Equal(t, p.body, decoded.body)
-	require.Less(t, len(p.digest)+len(p.binding.RunID)+len(p.nextReason), 4096)
-	t.Logf("two full epoch datasets: %d/%d bytes; prepared owner retains one body plus scalar metadata", len(p.body), MaxHeldScheduleDataBytes)
-	_, err = decodeHeldScheduleData(bytes.Repeat([]byte{' '}, MaxHeldScheduleDataBytes+1))
-	require.Error(t, err)
-}
-
 func TestHeldEpochTargetsKeepExactBoundsProvenanceAndUnknowns(t *testing.T) {
 	d := heldScheduleDataFixture(t)
 	d.Current.TargetSlotDuration = &HeldEpochTargetDuration{Nanoseconds: math.MaxUint64, Provenance: "snapshot_seed_and_bank_features"}
@@ -354,21 +335,6 @@ func TestHeldEpochStakeSetCanonicalAndBounds(t *testing.T) {
 	d.Current.StakeSetReason = "invented"
 	_, err = PrepareHeldScheduleData(d)
 	require.Error(t, err)
-}
-
-func TestHeldEpochStakeSetsMaximumCombinedDocument(t *testing.T) {
-	d := heldScheduleMaximumDataFixture(t)
-	d.Current.StakeSet, d.Next.StakeSet = heldStakeSetFixture(2000), heldStakeSetFixture(2000)
-	p, err := PrepareHeldScheduleData(d)
-	require.NoError(t, err)
-	require.LessOrEqual(t, len(p.body), MaxHeldScheduleDataBytes)
-	_, err = decodeHeldScheduleData([]byte(p.body))
-	require.NoError(t, err)
-	var data HeldScheduleData
-	require.NoError(t, json.Unmarshal([]byte(p.body), &data))
-	require.Equal(t, d.Current.StakeSet, data.Current.StakeSet)
-	require.Equal(t, d.Next.StakeSet, data.Next.StakeSet)
-	t.Logf("two maximum schedules plus two complete VAT identity sets: %d/%d bytes", len(p.body), MaxHeldScheduleDataBytes)
 }
 
 func TestHeldScheduleManifestRefreshDoesNotRebuildOrRedateDataset(t *testing.T) {

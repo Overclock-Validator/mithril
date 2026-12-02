@@ -19,7 +19,7 @@ func TestAccountFactsCollectorSourceLossAndReset(t *testing.T) {
 	c.public = true
 	defer c.client.CloseIdleConnections()
 	at := time.Now().UTC()
-	s := accountFactsFixture(at)
+	s := admissionFactsFixture(at)
 	read := func(wantState string) *PublicAccountFacts {
 		t.Helper()
 		var p PublicSnapshot
@@ -36,16 +36,22 @@ func TestAccountFactsCollectorSourceLossAndReset(t *testing.T) {
 	}
 	setFixture(t, body, s)
 	c.poll(context.Background(), at)
-	if read("fresh") == nil || read("fresh").State != "fresh" {
-		t.Fatal("collector lost bank facts")
+	check := func(state string) {
+		t.Helper()
+		f := read(state)
+		if f == nil || f.State != state || !f.SampledAt.Equal(at) ||
+			f.StoredVoteHeader == nil || f.FundingRules == nil || f.EpochStakeSets == nil ||
+			f.TicketCapacityNoIncome == nil || f.TicketCapacityNoIncome.Status != "known" ||
+			f.TicketCapacityNoIncome.Tickets == nil || *f.TicketCapacityNoIncome.Tickets != 0 {
+			t.Fatalf("%s source lost, redated, or misclassified bank facts: %+v", state, f)
+		}
 	}
+	check("fresh")
 	body.Store(nil)
 	c.poll(context.Background(), at.Add(time.Second))
-	if read("stale") == nil || read("stale").State != "stale" || !read("stale").SampledAt.Equal(at) {
-		t.Fatal("source loss kept facts fresh or redated them")
-	}
+	check("stale")
 	for _, reset := range []string{"old producer", "rewind", "attempt", "run", "identity"} {
-		s = accountFactsFixture(at)
+		s = admissionFactsFixture(at)
 		s.SampledAt = at.Add(2 * time.Second)
 		switch reset {
 		case "old producer":

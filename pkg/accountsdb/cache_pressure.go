@@ -30,6 +30,7 @@ type cacheInsertionWeightSnapshot struct {
 // weights, not current mutable payload size, eviction-policy weight or RAM.
 // Faulted observations have no known value for the lifetime of that cache.
 type CacheInsertionWeightObservation struct {
+	PreparedWeight    uint64
 	ApproximateWeight uint64
 	KnownApproximate  bool
 	Faulted           bool
@@ -37,7 +38,7 @@ type CacheInsertionWeightObservation struct {
 
 func (c *WeightedCache[K, V]) insertionWeightObservation() CacheInsertionWeightObservation {
 	s := c.insertionWeight()
-	return CacheInsertionWeightObservation{ApproximateWeight: s.ApproximateWeight, KnownApproximate: s.KnownApproximate, Faulted: s.Faulted}
+	return CacheInsertionWeightObservation{PreparedWeight: s.PreparedInsertionWeight, ApproximateWeight: s.ApproximateWeight, KnownApproximate: s.KnownApproximate, Faulted: s.Faulted}
 }
 
 func (p *cacheInsertionWeight) addPrepared(weight uint64) {

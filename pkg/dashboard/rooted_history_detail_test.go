@@ -184,6 +184,20 @@ func TestRootedHistoryReaderRealUnixAccuracyAndLease(t *testing.T) {
 	require.Equal(t, d.Epoch, public.Epoch)
 	require.True(t, sameReplayDetailBinding(d.Binding, public.Binding))
 	require.LessOrEqual(t, w.Body.Len(), MaxRootedHistoryBytes)
+	summary := httptest.NewRecorder()
+	r.serveHTTP(summary, httptest.NewRequest("GET", "/api/v1/details/slots?view=recent-skips", nil), allowReplayStatusForTest)
+	require.Equal(t, http.StatusOK, summary.Code)
+	require.Positive(t, len(summary.Header().Get(replayDetailRemainingHeader)))
+	require.NotContains(t, summary.Body.String(), "bitmap")
+	var recent publicRootedRecentSkips
+	require.NoError(t, json.Unmarshal(summary.Body.Bytes(), &recent))
+	require.Equal(t, d.Bankhash, recent.Bankhash)
+	require.Equal(t, d.BankSlot, recent.BankSlot)
+	require.Equal(t, d.CapturedAt, recent.CapturedAt)
+	require.Equal(t, "rooted_bank_recent_skips", recent.Scope)
+	require.True(t, sameReplayDetailBinding(d.Binding, recent.Binding))
+	require.Zero(t, recent.WindowStart)
+	require.Equal(t, []string{"19", "18", "17"}, recent.Slots)
 	// A new parent-status epoch cannot reuse this capture until it has been
 	// revalidated, and that revalidation cannot extend its original lease.
 	g.stamp = statusStamp{nodeEpoch: 2, familyEpoch: 2}
@@ -417,7 +431,9 @@ func TestRootedHistoryReaderMaximumRetainedStringBound(t *testing.T) {
 	require.NotNil(t, p)
 	require.LessOrEqual(t, len(p.body), MaxRootedHistoryBytes)
 	require.LessOrEqual(t, len(p.body)+len(p.detail.Bitmap)+len(p.detail.Binding.RunID)+len(p.detail.Bankhash), 2*MaxRootedHistoryBytes)
-	require.Same(t, p, r.lastGood, "cache must not retain a second encoded variant")
+	require.Same(t, p, r.lastGood, "both representations share one cache entry")
+	require.LessOrEqual(t, len(p.recentSkips), 2048)
+	require.Contains(t, p.recentSkips, `"slots":[]`)
 }
 
 func rootedHistoryLiveStatus(d RootedHistoryDetail) Snapshot {
