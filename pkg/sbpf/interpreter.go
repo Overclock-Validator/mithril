@@ -1356,6 +1356,10 @@ func (ip *Interpreter) SetInputRegionData(addr uint64, data []byte, length uint6
 	}
 	region.Data = data
 	region.OnWrite = onWrite
+	// The caller's callback (or its absence) now decides growth and
+	// copy-on-write. A stale CanWrite would let the shared handler grant
+	// write access to an account the program no longer owns.
+	region.CanWrite = false
 	region.RegionSize = length
 	region.Writable = writable
 	ip.regions[VaddrInput>>32] = emptyRegion
