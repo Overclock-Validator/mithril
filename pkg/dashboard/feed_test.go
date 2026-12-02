@@ -142,10 +142,29 @@ func TestFeedReplacesStaleSocket(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSocket == 0 {
+	stale, err := os.Lstat(path)
+	if err != nil || stale.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("stale socket: %v", err)
 	}
-	feed, err := ListenFeed(context.Background(), path, func() Snapshot { return testSnapshot(time.Now().UTC()) })
+	// Hold ownership at the point where a concurrent starter has locked the
+	// path but has not probed or removed the old socket yet.
+	lock, err := lockFeedSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	sample := func() Snapshot { return testSnapshot(time.Now().UTC()) }
+	if contender, err := ListenFeed(context.Background(), path, sample); err == nil {
+		contender.Close()
+		t.Fatal("concurrent starter took ownership")
+	}
+	if current, err := os.Lstat(path); err != nil || !os.SameFile(stale, current) {
+		t.Fatalf("concurrent starter changed the stale socket: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	feed, err := ListenFeed(context.Background(), path, sample)
 	if err != nil {
 		t.Fatalf("stale socket not replaced: %v", err)
 	}

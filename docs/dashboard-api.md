@@ -185,8 +185,10 @@ owned by the node's user. Use a trusted parent path, not a directory writable by
 other accounts. Graceful shutdown removes its socket. After an unclean node exit
 (for example SIGKILL or an out-of-memory kill), the next start replaces the old
 socket only if it is owned by the node's user and nothing accepts connections on
-it; any other existing path is left in place and the feed stays off. A feed setup
-failure is logged and does not stop the node.
+it. The node uses a private `<socket>.lock` file alongside the socket to exclude
+another feed owner. Leave that file in place while a node is running or starting.
+Any other existing socket path is left in place and the feed stays off. A feed
+setup failure is logged and does not stop the node.
 
 The feed serves one request per connection and accepts at most four connections
 per second, so a feed client cannot make the node spend more than that serving
