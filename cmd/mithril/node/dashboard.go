@@ -528,8 +528,7 @@ func blockSourceMeasurement(s blockstream.NetworkSnapshot) *dashboard.BlockSourc
 		}
 		for i := 0; i < g.PeerCount && i < len(g.Peers); i++ {
 			p := g.Peers[i]
-			// Agave v4 packs prerelease tags in minor and their number in patch.
-			// The dashboard contract exposes only the semantic base version.
+			// The top two minor bits tag a prerelease whose wire patch holds the prerelease number.
 			minor, patch := p.Version.Minor&0x3fff, p.Version.Patch
 			if p.Version.Minor>>14 != 0 {
 				patch = 0

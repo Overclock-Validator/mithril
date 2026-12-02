@@ -197,8 +197,6 @@ func TestGossipProjectionCopiesBoundedPeerMetadata(t *testing.T) {
 }
 
 func TestGossipProjectionNormalizesPackedBaseVersion(t *testing.T) {
-	// Agave 965aee8e version/src/v4.rs:100-143 packs the prerelease tag
-	// into minor's upper two bits and its number into the wire patch.
 	for _, tc := range []struct {
 		name                string
 		major, minor, patch uint16

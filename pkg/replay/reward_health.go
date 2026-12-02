@@ -41,7 +41,7 @@ type RewardTargetObservation struct {
 }
 
 // RewardHealthSummary partitions at most 128 mature targets ending eight slots
-// before Through. This differs from FD's replay-frontier-minus-128 policy.
+// before Through.
 // Source time is the successful fold observation, never a viewer heartbeat.
 type RewardHealthSummary struct {
 	SampledAt                                           time.Time

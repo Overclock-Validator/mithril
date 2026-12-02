@@ -571,8 +571,7 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 			SchemaVersion int  `json:"schema_version"`
 			History       bool `json:"history"`
 			Cluster       bool `json:"cluster"`
-			NodeDisplay   bool `json:"node_display,omitempty"`
-		}{1, false, false, false})
+		}{1, false, false})
 		mux.HandleFunc("/api/v1/features", func(w http.ResponseWriter, r *http.Request) {
 			if !allowed(r) {
 				http.Error(w, "host or origin not allowed", http.StatusForbidden)

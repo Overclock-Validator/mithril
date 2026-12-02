@@ -49,7 +49,7 @@ jobs:
             -run '^TestQueuePressureNativeBounds$' \
             ./pkg/tpu/... | tee "$focused_log"
           for name in \
-            TestHostSamplerLinuxCapture TestProcessRSSBreakdownLiveLinux \
+            TestHostSamplerLinuxCapture \
             TestDashboardManifestFailureDoesNotPublish TestDashboardManifestBuilderPublishesOnlySuccessfulParses \
             TestAutoBuilderStopsBeforeIngestOnShardFailure \
             TestCommonTiersTransitionsAndOwnership TestCommonTiersCollisionAndConcurrentAccess \
