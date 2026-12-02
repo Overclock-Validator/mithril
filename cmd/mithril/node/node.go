@@ -2888,7 +2888,7 @@ postBootstrap:
 		// Build and fully validate certificates before the footer needs them.
 		// Finalization accepts only exact prepared bytes and verifier material;
 		// any miss or domain change retains ordinary synchronous verification.
-		consensusEngine.SetVerifiedVoteHook(rewardBuilder.AddVerifiedVote)
+		consensusEngine.SetRewardVoteHook(rewardBuilder.AddVerifiedVote)
 		rewardPreparer := replay.NewLeaderRewardCertPreparer(rewardBuilder, epochSchedule, uint16(turbineShredVersion))
 		rewardPipeline := rewardcerts.NewPipeline(rewardPreparer)
 		defer rewardPipeline.Close()

@@ -219,7 +219,11 @@ func NewEngine(cfg Config) (*AlpenglowObserverEngine, error) {
 	// CertPool remains the bounded, lazy BLS batch-verification front end. Its
 	// verified votes feed ConsensusPool, which is the sole certificate/finality
 	// authority; CertPool's parallel certificate output is deliberately disabled.
-	e.certPool = alpenglow.NewCertPool(alpenglow.DefaultCertPoolConfig(), e.verifier, nil)
+	certPoolConfig := alpenglow.DefaultCertPoolConfig()
+	if cfg.AlpenglowIdentity != nil {
+		certPoolConfig.RewardVoteRetainSlots = alpenglowRewardVoteSlots
+	}
+	e.certPool = alpenglow.NewCertPool(certPoolConfig, e.verifier, nil)
 	e.certPool.SetVerifiedVoteSink(e.acceptVerifiedVote)
 	return e, nil
 }
@@ -291,6 +295,7 @@ type AlpenglowObserverEngine struct {
 	votorMessageHookMu       sync.RWMutex
 	votorMessageHook         func(alpenglow.Message)
 	verifiedVoteHook         func(alpenglow.VerifiedVote)
+	rewardVoteHook           func(alpenglow.VerifiedVote)
 	liveClockMu              sync.Mutex
 	liveClockSlot            uint64
 	liveClockAt              time.Time
@@ -315,11 +320,19 @@ func (e *AlpenglowObserverEngine) SetVotorMessageHook(fn func(alpenglow.Message)
 
 // SetVerifiedVoteHook registers a consumer of cryptographically verified votes
 // accepted by consensus. The typed vote retains the verifier's immutable parsed
-// signature binding, so reward aggregation does not have to decode it again.
+// signature binding, so callers do not have to decode it again.
 // Exact duplicates, invalid votes, and votes rejected by the pool are excluded.
 func (e *AlpenglowObserverEngine) SetVerifiedVoteHook(fn func(alpenglow.VerifiedVote)) {
 	e.votorMessageHookMu.Lock()
 	e.verifiedVoteHook = fn
+	e.votorMessageHookMu.Unlock()
+}
+
+// SetRewardVoteHook registers the leader's reward collector. It receives
+// accepted plain votes and verified plain votes for recently rooted slots.
+func (e *AlpenglowObserverEngine) SetRewardVoteHook(fn func(alpenglow.VerifiedVote)) {
+	e.votorMessageHookMu.Lock()
+	e.rewardVoteHook = fn
 	e.votorMessageHookMu.Unlock()
 }
 
@@ -906,6 +919,10 @@ func (e *AlpenglowObserverEngine) acceptVerifiedVoteResult(vote alpenglow.Verifi
 		mlog.Log.Errorf("ALPENGLOW SAFETY: %v", fault)
 		return "", fault
 	}
+	if update.VoteAdmission == alpenglow.VoteAdmissionRooted {
+		e.deliverRootedRewardVote(vote)
+		return update.VoteAdmission, nil
+	}
 	if err := e.handleConsensusUpdate(update); err != nil {
 		e.latchSafetyError(err)
 		mlog.Log.Errorf("ALPENGLOW SAFETY: consensus-pool vote output rejected downstream: %v", err)
@@ -937,12 +954,34 @@ func (e *AlpenglowObserverEngine) acceptVerifiedVoteResult(vote alpenglow.Verifi
 	}
 	e.votorMessageHookMu.RLock()
 	hook := e.verifiedVoteHook
+	rewardHook := e.rewardVoteHook
 	e.votorMessageHookMu.RUnlock()
 	if hook != nil {
 		hook(vote)
 	}
+	if rewardHook != nil && vote.Message.Vote.Type.IsRewardVote() {
+		rewardHook(vote)
+	}
 	e.deliverVerifiedVotorMessage(alpenglow.Message{Vote: &vote.Message})
 	return update.VoteAdmission, nil
+}
+
+func (e *AlpenglowObserverEngine) deliverRootedRewardVote(vote alpenglow.VerifiedVote) {
+	// The durable root can cover a voted slot while its reward block is still
+	// ahead. Only authenticated reward votes within that window can go to the
+	// producer after consensus admission has closed.
+	if vote.Local || !vote.Message.Vote.Type.IsRewardVote() || e.certPool == nil ||
+		!e.certPool.RetainsRewardSlot(vote.Message.Vote.Slot) {
+		return
+	}
+	e.votorMessageHookMu.RLock()
+	hook := e.rewardVoteHook
+	e.votorMessageHookMu.RUnlock()
+	if hook != nil {
+		if _, ok := vote.VerifiedSignature(); ok {
+			hook(vote)
+		}
+	}
 }
 
 // restoreLocalFirstVoteProvenance reattaches the signed history's round-one
