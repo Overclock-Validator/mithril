@@ -66,6 +66,9 @@ type CertPoolConfig struct {
 	MaxPendingVotesTotal int
 	// EquivocationCap caps retained equivocation evidence entries (FIFO).
 	EquivocationCap int
+	// RewardVoteRetainSlots keeps recent rooted slots available for reward
+	// vote verification through the leader's reward lookback. Zero disables it.
+	RewardVoteRetainSlots uint64
 }
 
 // DefaultCertPoolConfig mirrors the deferred-cert bounds used elsewhere.
@@ -298,7 +301,7 @@ func (p *CertPool) AddVote(msg VoteMessage) {
 	p.mu.Lock()
 	var ps *poolSlot
 	for {
-		if slot <= p.floor {
+		if slot <= p.floor && !(msg.Vote.Type.IsRewardVote() && p.retainsRewardSlotLocked(slot)) {
 			p.snap.VotesRejected++
 			p.mu.Unlock()
 			return
@@ -475,15 +478,16 @@ func (p *CertPool) drainSlotLocked(slot uint64, ps *poolSlot, flush bool) []Cert
 		if flush {
 			if set := p.setForSlotLocked(slot); set != nil {
 				for key, tl := range ps.tallies {
-					if key.Type == VoteTypeSkip || key.Type == VoteTypeNotarize {
+					if key.Type.IsRewardVote() {
 						p.verifyAndFoldTallyWithLockReleased(slot, ps, tl, set)
 					}
 				}
 			}
 		}
-		p.maybeFoldTriggersLocked(slot, ps)
-		certs := p.maybeAssembleLocked(slot, ps)
-		emits = append(emits, certs...)
+		if slot > p.floor {
+			p.maybeFoldTriggersLocked(slot, ps)
+			emits = append(emits, p.maybeAssembleLocked(slot, ps)...)
+		}
 		if !ps.dirty {
 			break
 		}
@@ -496,7 +500,7 @@ func (p *CertPool) drainSlotLocked(slot uint64, ps *poolSlot, flush bool) []Cert
 // flushing caller, then unlocks and emits certificates. Callers must not defer
 // an unlock across this call.
 func (p *CertPool) finishSlotAndUnlock(slot uint64, ps *poolSlot, emits []Certificate) uint64 {
-	if p.slots[slot] != ps {
+	if slot <= p.floor || p.slots[slot] != ps {
 		emits = nil
 	}
 	p.snap.CertsEmitted += uint64(len(emits))
@@ -630,13 +634,14 @@ func (p *CertPool) waitForPublication(target uint64) {
 	p.publicationMu.Unlock()
 }
 
-// ObserveFloor prunes slots <= finalizedSlot (equivocation evidence is exempt).
+// ObserveFloor retires consensus at the durable root. Recent rooted slots can
+// remain buffered for reward votes, under the same pending and slot caps.
 func (p *CertPool) ObserveFloor(finalizedSlot uint64) {
 	p.mu.Lock()
 	if finalizedSlot > p.floor {
 		p.floor = finalizedSlot
 		for slot, ps := range p.slots {
-			if slot <= finalizedSlot {
+			if slot <= finalizedSlot && !p.retainsRewardSlotLocked(slot) {
 				p.totalPending -= ps.pendingCount
 				delete(p.slots, slot)
 			}
@@ -652,6 +657,18 @@ func (p *CertPool) ObserveFloor(finalizedSlot uint64) {
 		p.workCond.Broadcast()
 	}
 	p.mu.Unlock()
+}
+
+// RetainsRewardSlot reports whether a rooted slot is still in the raw vote
+// pool's reward window, including a slot that has no buffered votes yet.
+func (p *CertPool) RetainsRewardSlot(slot uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.retainsRewardSlotLocked(slot)
+}
+
+func (p *CertPool) retainsRewardSlotLocked(slot uint64) bool {
+	return slot != 0 && slot <= p.floor && p.floor-slot < p.cfg.RewardVoteRetainSlots
 }
 
 // EquivocationEvidence returns the retained evidence (copy).
@@ -843,7 +860,7 @@ func (p *CertPool) VerifiedVotorStakes(slot uint64) (VotorStakes, bool) {
 		return VotorStakes{}, false
 	}
 	out := VotorStakes{Notarize: make(map[solana.Hash]uint64), TotalStake: set.TotalStake}
-	if ps == nil {
+	if ps == nil || slot <= p.floor {
 		return out, true
 	}
 	for tk, tl := range ps.tallies {
@@ -921,7 +938,7 @@ func targetsForSlot(ps *poolSlot) []certTarget {
 // Requires and returns with p.mu held, but may release it while folding;
 // ps may have been removed or replaced on return. The caller owns ps.processing.
 func (p *CertPool) maybeAssembleLocked(slot uint64, ps *poolSlot) []Certificate {
-	if p.slots[slot] != ps {
+	if slot <= p.floor || p.slots[slot] != ps {
 		return nil
 	}
 	set := p.setForSlotLocked(slot)
@@ -966,7 +983,7 @@ func (p *CertPool) maybeAssembleLocked(slot uint64, ps *poolSlot) []Certificate 
 		// Candidate stake crossed: fold pending votes (one pairing per tally).
 		p.verifyAndFoldTallyWithLockReleased(slot, ps, base, set)
 		p.verifyAndFoldTallyWithLockReleased(slot, ps, fb, set)
-		if p.slots[slot] != ps {
+		if slot <= p.floor || p.slots[slot] != ps {
 			return nil
 		}
 
@@ -1075,8 +1092,12 @@ func (p *CertPool) verifyAndFoldTallyWithLockReleased(slot uint64, ps *poolSlot,
 	}
 
 	verified := make([]VerifiedVote, 0, len(good))
+	rooted := slot <= p.floor
 	for i := range good {
 		msg := good[i].message
+		if rooted && !msg.Vote.Type.IsRewardVote() {
+			continue
+		}
 		result := VoteVerifyResult{
 			Epoch:      set.Epoch,
 			Rank:       msg.Rank,
@@ -1084,10 +1105,15 @@ func (p *CertPool) verifyAndFoldTallyWithLockReleased(slot uint64, ps *poolSlot,
 			TotalStake: set.TotalStake,
 		}
 		result.bindVerifiedSignature(msg, good[i].sig)
-		verified = append(verified, VerifiedVote{
+		vote := VerifiedVote{
 			Message: msg,
 			Result:  result,
-		})
+		}
+		// ConsensusPool decides admission for live votes. After rooting, the
+		// raw pool's verified dedupe and vote budgets gate reward delivery.
+		if !rooted {
+			verified = append(verified, vote)
+		}
 		// Vote budget + equivocation, on VERIFIED votes only. A rank may cast a
 		// notarize-fallback for up to 3 distinct hashes; every other type is
 		// single-shot. A conflicting VERIFIED vote beyond budget is cryptographic
@@ -1131,6 +1157,9 @@ func (p *CertPool) verifyAndFoldTallyWithLockReleased(slot uint64, ps *poolSlot,
 		tl.verified[msg.Rank] = struct{}{}
 		tl.stake += set.Validators[msg.Rank].Stake
 		ps.verifiedHash[dk] = append(seen, msg.Vote.BlockHash)
+		if rooted {
+			verified = append(verified, vote)
+		}
 	}
 	p.snap.BadSignatures += uint64(len(batch) - len(good))
 	// Publish this batch before verifying any newly buffered work. In particular,
