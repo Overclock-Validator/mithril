@@ -198,23 +198,13 @@ func TestDetailReaderTransportLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	machine, err := newMachineDetailReader(original)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		client      *http.Client
-		connections int
-		timeout     time.Duration
-	}{{peer.client, 1, 3 * time.Second}, {machine.client, 2, time.Second}} {
-		defer tc.client.CloseIdleConnections()
-		transport := tc.client.Transport.(*http.Transport)
-		if transport == original.Transport || transport.Proxy != nil || transport.MaxResponseHeaderBytes != 4096 ||
-			transport.MaxConnsPerHost != tc.connections || transport.MaxIdleConnsPerHost != tc.connections ||
-			transport.MaxIdleConns != tc.connections || !transport.DisableKeepAlives ||
-			tc.client.Timeout != tc.timeout || tc.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
-			t.Fatal("reader did not retain its independent transport limits")
-		}
+	defer peer.client.CloseIdleConnections()
+	transport := peer.client.Transport.(*http.Transport)
+	if transport == original.Transport || transport.Proxy != nil || transport.MaxResponseHeaderBytes != 4096 ||
+		transport.MaxConnsPerHost != 1 || transport.MaxIdleConnsPerHost != 1 ||
+		transport.MaxIdleConns != 1 || !transport.DisableKeepAlives ||
+		peer.client.Timeout != 3*time.Second || peer.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatal("reader did not retain its independent transport limits")
 	}
 }
 

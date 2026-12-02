@@ -39,7 +39,6 @@ type fixture struct {
 	body             map[string]string
 	performance      any
 	performanceCalls atomic.Int32
-	performanceLimit int
 	invalidGossip    bool
 	rpcNodes         []rpcNode
 	gossipCalls      atomic.Int32
@@ -50,7 +49,7 @@ type fixture struct {
 func newFixture() *fixture {
 	now := time.Date(2026, 10, 31, 7, 0, 0, 0, time.UTC)
 	f := &fixture{now: now, status: make(map[string]int), body: make(map[string]string),
-		performanceLimit: 1, performance: []any{map[string]any{"slot": 114, "numTransactions": 120, "numNonVoteTransactions": 100, "numSlots": 4, "samplePeriodSecs": 60}}}
+		performance: []any{map[string]any{"slot": 114, "numTransactions": 120, "numNonVoteTransactions": 100, "numSlots": 4, "samplePeriodSecs": 60}}}
 	var rows []any
 	roster := make(map[string]any)
 	for i, vote := range testVotes {
@@ -143,8 +142,8 @@ func (f *fixture) collector(t *testing.T) (*collector, *bytes.Buffer) {
 				result = nodes
 			case "getRecentPerformanceSamples":
 				f.performanceCalls.Add(1)
-				if len(req.Params) != 1 || req.Params[0] != f.performanceLimit {
-					t.Errorf("performance request must ask for %d samples", f.performanceLimit)
+				if len(req.Params) != 1 || req.Params[0] != 1 {
+					t.Error("performance request must ask for one sample")
 				}
 				result = f.performance
 			default:
@@ -413,29 +412,6 @@ func TestRPCPerformanceHistoryValidation(t *testing.T) {
 				t.Fatal("invalid performance history accepted")
 			}
 		})
-	}
-}
-
-func TestOptionalRPCPerformanceHistory(t *testing.T) {
-	f := newFixture()
-	f.performanceLimit = MaxPerformanceHistory
-	f.performance = []any{
-		map[string]any{"slot": 114, "numTransactions": 120, "numSlots": 4, "samplePeriodSecs": 60},
-		map[string]any{"slot": 113, "numTransactions": 0, "numSlots": 1, "samplePeriodSecs": 60},
-	}
-	c, _ := f.collector(t)
-	c.performanceSamples, c.performanceHistory = true, true
-	s, err := c.collect(context.Background())
-	if err != nil || len(s.PerformanceHistory) != 2 || s.Performance == nil || s.Performance.Slot != "114" || s.PerformanceHistory[1].Transactions != "0" {
-		t.Fatalf("history=%+v sample=%+v err=%v", s.PerformanceHistory, s.Performance, err)
-	}
-	f.performance = []any{
-		map[string]any{"slot": 114, "numTransactions": 120, "numSlots": 4, "samplePeriodSecs": 60},
-		map[string]any{"slot": 114, "numTransactions": 1, "numSlots": 1, "samplePeriodSecs": 60},
-	}
-	s, err = c.collect(context.Background())
-	if err != nil || len(s.PerformanceHistory) != 0 || s.Performance != nil || len(s.Validators) != 4 {
-		t.Fatalf("invalid history should not affect directory: %+v, %v", s.PerformanceHistory, err)
 	}
 }
 

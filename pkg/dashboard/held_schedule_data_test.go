@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -283,5 +285,174 @@ func TestHeldEpochGeometryMatchesRuntime(t *testing.T) {
 			e.SlotCount--
 			require.False(t, heldEpochMatchesSchedule(e, s))
 		}
+	}
+}
+
+func heldStakeSetFixture(count int) *HeldEpochStakeSet {
+	identities := make([]string, count)
+	stakes := make([]string, count)
+	for i := range identities {
+		key := solana.PublicKey{255}
+		binary.LittleEndian.PutUint64(key[8:16], uint64(i)+1)
+		identities[i] = key.String()
+	}
+	slices.Sort(identities)
+	var total uint64
+	for i := range stakes {
+		stake := uint64(math.MaxUint64) / uint64(count)
+		if i == 0 {
+			stake += uint64(math.MaxUint64) % uint64(count)
+		}
+		total += stake
+		stakes[i] = strconv.FormatUint(stake, 10)
+	}
+	return &HeldEpochStakeSet{Generation: math.MaxUint64, TotalStake: total, Identities: identities, Stakes: stakes}
+}
+
+func TestHeldEpochStakeSetCanonicalAndBounds(t *testing.T) {
+	set := heldStakeSetFixture(2)
+	require.NoError(t, validateHeldEpochStakeSet(*set))
+	require.NoError(t, validateHeldEpochStakeSet(HeldEpochStakeSet{Generation: 1, Identities: []string{}, Stakes: []string{}}))
+	for _, change := range []func(*HeldEpochStakeSet){
+		func(s *HeldEpochStakeSet) { s.Generation = 0 },
+		func(s *HeldEpochStakeSet) { s.Identities = nil },
+		func(s *HeldEpochStakeSet) { s.Stakes = nil },
+		func(s *HeldEpochStakeSet) { s.Stakes = s.Stakes[:1] },
+		func(s *HeldEpochStakeSet) { s.Identities[0] = s.Identities[1] },
+		func(s *HeldEpochStakeSet) { s.Identities[0], s.Identities[1] = s.Identities[1], s.Identities[0] },
+		func(s *HeldEpochStakeSet) { s.Identities[0] = "11111111111111111111111111111111" },
+		func(s *HeldEpochStakeSet) { s.Stakes[0] = "0" },
+		func(s *HeldEpochStakeSet) { s.Stakes[0] = "01" },
+		func(s *HeldEpochStakeSet) { s.Stakes[0] = "18446744073709551616" },
+		func(s *HeldEpochStakeSet) { s.Stakes[0], s.Stakes[1] = "18446744073709551615", "1" },
+		func(s *HeldEpochStakeSet) { s.TotalStake-- },
+	} {
+		candidate := *set
+		candidate.Identities, candidate.Stakes = slices.Clone(set.Identities), slices.Clone(set.Stakes)
+		change(&candidate)
+		require.Error(t, validateHeldEpochStakeSet(candidate))
+	}
+	require.Error(t, validateHeldEpochStakeSet(*heldStakeSetFixture(2001)))
+	d := heldScheduleDataFixture(t)
+	d.Current.StakeSet = set
+	p, err := PrepareHeldScheduleData(d)
+	require.NoError(t, err)
+	original := p.body
+	set.Stakes[0] = "changed"
+	require.Equal(t, original, p.body, "prepared data borrowed caller's table")
+	_, err = decodeHeldScheduleData([]byte(p.body))
+	require.NoError(t, err)
+	d.Current.StakeSetReason = "selection_unverified"
+	_, err = PrepareHeldScheduleData(d)
+	require.Error(t, err, "known data cannot have an unavailable reason")
+	d.Current.StakeSet = nil
+	for _, reason := range []string{"", "waiting_source", "selection_unverified", "not_applicable", "source_invalid", "response_limit"} {
+		d.Current.StakeSetReason = reason
+		_, err = PrepareHeldScheduleData(d)
+		require.NoError(t, err)
+	}
+	d.Current.StakeSetReason = "invented"
+	_, err = PrepareHeldScheduleData(d)
+	require.Error(t, err)
+}
+
+func TestHeldEpochStakeSetsMaximumCombinedDocument(t *testing.T) {
+	d := heldScheduleMaximumDataFixture(t)
+	d.Current.StakeSet, d.Next.StakeSet = heldStakeSetFixture(2000), heldStakeSetFixture(2000)
+	p, err := PrepareHeldScheduleData(d)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(p.body), MaxHeldScheduleDataBytes)
+	_, err = decodeHeldScheduleData([]byte(p.body))
+	require.NoError(t, err)
+	var data HeldScheduleData
+	require.NoError(t, json.Unmarshal([]byte(p.body), &data))
+	require.Equal(t, d.Current.StakeSet, data.Current.StakeSet)
+	require.Equal(t, d.Next.StakeSet, data.Next.StakeSet)
+	t.Logf("two maximum schedules plus two complete VAT identity sets: %d/%d bytes", len(p.body), MaxHeldScheduleDataBytes)
+}
+
+func TestHeldScheduleManifestRefreshDoesNotRebuildOrRedateDataset(t *testing.T) {
+	d := heldScheduleDataFixture(t)
+	p, err := PrepareHeldScheduleData(d)
+	require.NoError(t, err)
+	now := time.Now()
+	c := HeldScheduleCapture{Data: p, CapturedAt: now.UTC(), FreshUntil: now.Add(30 * time.Second),
+		ReferenceSlot: 3, ReferenceBankhash: d.GeometryBankhash, ReferenceCompletedAt: d.GeometryBankCompletedAt}
+	m, body, err := prepareHeldScheduleManifest(c, 1, now)
+	require.NoError(t, err)
+	require.Less(t, len(body), 4096)
+	var decoded HeldScheduleManifest
+	require.NoError(t, json.Unmarshal([]byte(body), &decoded))
+	require.Equal(t, m, decoded)
+	// A new owner sequence disambiguates a refresh even if wall time repeats.
+	m2, _, err := prepareHeldScheduleManifest(c, 2, now)
+	require.NoError(t, err)
+	require.NotEqual(t, m.CaptureSequence, m2.CaptureSequence)
+	require.Equal(t, m.Digest, m2.Digest)
+	require.Equal(t, m.ObservedAt, m2.ObservedAt)
+	require.Equal(t, p.body, c.Data.body)
+	m.Next.KnownSlots = 0
+	require.Equal(t, uint64(8), p.next.KnownSlots, "manifest must not lend the prepared owner's metadata")
+}
+
+func TestHeldScheduleManifestRejectsBadReferenceAndLease(t *testing.T) {
+	d := heldScheduleDataFixture(t)
+	p, err := PrepareHeldScheduleData(d)
+	require.NoError(t, err)
+	now := time.Now()
+	good := HeldScheduleCapture{Data: p, CapturedAt: now.UTC(), FreshUntil: now.Add(30 * time.Second),
+		ReferenceSlot: 3, ReferenceBankhash: d.GeometryBankhash, ReferenceCompletedAt: d.GeometryBankCompletedAt}
+	for _, change := range []func(*HeldScheduleCapture){
+		func(c *HeldScheduleCapture) { c.Data = nil }, func(c *HeldScheduleCapture) { c.ReferenceSlot = 8 },
+		func(c *HeldScheduleCapture) { c.ReferenceBankhash = "bad" }, func(c *HeldScheduleCapture) { c.ReferenceCompletedAt = time.Time{} },
+		func(c *HeldScheduleCapture) { c.CapturedAt = c.CapturedAt.Add(time.Second) },
+		func(c *HeldScheduleCapture) { c.FreshUntil = now.Add(-time.Second) },
+		func(c *HeldScheduleCapture) { c.FreshUntil = c.FreshUntil.Round(0) },
+		func(c *HeldScheduleCapture) { c.FreshUntil = c.FreshUntil.Add(time.Second) },
+	} {
+		bad := good
+		change(&bad)
+		_, _, err := prepareHeldScheduleManifest(bad, 1, now)
+		require.Error(t, err)
+	}
+	_, _, err = prepareHeldScheduleManifest(good, 0, now)
+	require.Error(t, err)
+}
+
+func TestHeldScheduleManifestDecoderRejectsNoncanonicalAndInconsistentFields(t *testing.T) {
+	f, _ := newHeldReaderFixture(t)
+	body, err := json.Marshal(f.manifest)
+	require.NoError(t, err)
+	m, err := decodeHeldScheduleManifest(body)
+	require.NoError(t, err)
+	require.Equal(t, f.manifest, m)
+	for _, raw := range []string{
+		string(body) + " ",
+		strings.Replace(string(body), `"schema_version":1`, `"schema_version":1,"schema_version":1`, 1),
+		strings.Replace(string(body), `"capture_sequence":"1"`, `"capture_sequence":"01"`, 1),
+		strings.Replace(string(body), `"reason":""`, `"reason":"","private_path":"secret"`, 1),
+		strings.Repeat(" ", MaxSnapshotBytes+1),
+	} {
+		_, err := decodeHeldScheduleManifest([]byte(raw))
+		require.Error(t, err)
+	}
+	for _, change := range []func(*HeldScheduleManifest){
+		func(m *HeldScheduleManifest) { m.Scope = "produced_slots" },
+		func(m *HeldScheduleManifest) { m.Current.Leaders = -1 },
+		func(m *HeldScheduleManifest) { m.Current.Leaders = 0 },
+		func(m *HeldScheduleManifest) { m.Current.SlotCount = 0 },
+		func(m *HeldScheduleManifest) { m.Current.Epoch = 1 },
+		func(m *HeldScheduleManifest) { m.Next.FirstSlot++ },
+		func(m *HeldScheduleManifest) { m.NextReason = "waiting_source" },
+		func(m *HeldScheduleManifest) { m.Next = nil },
+	} {
+		copy := f.manifest
+		next := *copy.Next
+		copy.Next = &next
+		change(&copy)
+		raw, err := json.Marshal(copy)
+		require.NoError(t, err)
+		_, err = decodeHeldScheduleManifest(raw)
+		require.Error(t, err)
 	}
 }

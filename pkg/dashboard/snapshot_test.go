@@ -334,7 +334,7 @@ func TestFramesPreservePrecisionAndUnknownValues(t *testing.T) {
 		t.Fatal("missing measurements must not fabricate healthy zeroes")
 	}
 	if string(values["summary.cluster"]) != `"unknown"` {
-		t.Fatal("custom network must not be mislabeled as an FD cluster")
+		t.Fatal("expected unknown cluster for a custom network")
 	}
 	for name := range values {
 		if strings.Contains(name, "completed_slot") || strings.Contains(name, "vote_slot") || strings.Contains(name, "finalized") {

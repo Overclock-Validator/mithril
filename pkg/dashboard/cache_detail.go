@@ -58,8 +58,7 @@ type CacheActivityDetail struct {
 }
 
 // CacheProgramSets counts scoped program-cache Set calls, including updates.
-// Accepted and refused calls are not unique programs or current residency;
-// refusals are not FD spills. Saturation is unknown, not zero.
+// Refusals count oversized Set calls. A saturated count is unknown.
 // The count shares the enclosing activity instance and cache capture lifetime.
 type CacheProgramSets struct {
 	Scope  string  `json:"scope"`

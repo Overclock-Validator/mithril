@@ -310,7 +310,7 @@ func TestDashboardNetworkDetailsOptIn(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		d := startNodeDashboard(context.Background(), time.Now(), filepath.Join(dir, "node.sock"), "", "network-run", "isolated", "verifying", false, false, false, enabled, false, false, false, false, false)
+		d := startNodeDashboard(context.Background(), time.Now(), filepath.Join(dir, "node.sock"), "", "network-run", "isolated", "verifying", false, false, false, enabled, false, false, false, false)
 		if d == nil {
 			t.Fatal("dashboard failed")
 		}
@@ -322,5 +322,80 @@ func TestDashboardNetworkDetailsOptIn(t *testing.T) {
 	var d *nodeDashboard
 	if _, _, err := d.sampleNetworkDetail(time.Now()); err == nil {
 		t.Fatal("nil dashboard became known")
+	}
+}
+
+func TestRepairGateMeasurement(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-time.Minute)
+	binding := dashboard.NetworkDetailBinding{SourceStartedAt: start, ReceiverStartedAt: start, ReceiverSession: 7}
+	s := blockstream.NetworkSnapshot{ConfiguredSource: "turbine", SourceStartedAt: start, SampledAt: now,
+		LiveConnected: true, Turbine: &blockstream.TurbineObservation{StartedAt: start, Session: 7}, RepairCatchupFrom: 100}
+	got, ok := repairGateMeasurement(s, binding, now)
+	if !ok || !got.Armed || !got.SampledAt.Equal(now) {
+		t.Fatal("active gate was not observed")
+	}
+	s.RepairCatchupFrom = 0
+	if got, ok = repairGateMeasurement(s, binding, now); !ok || got.Armed {
+		t.Fatal("observed inactive gate became unknown or armed")
+	}
+	for _, mutate := range []func(*blockstream.NetworkSnapshot){
+		func(s *blockstream.NetworkSnapshot) { s.ConfiguredSource = "rpc" },
+		func(s *blockstream.NetworkSnapshot) { s.LiveConnected = false },
+		func(s *blockstream.NetworkSnapshot) { s.Turbine = nil },
+		func(s *blockstream.NetworkSnapshot) { s.SampledAt = now.Add(time.Second) },
+		func(s *blockstream.NetworkSnapshot) { s.SampledAt = now.Add(-dashboard.NetworkDetailFreshFor) },
+		func(s *blockstream.NetworkSnapshot) { s.SourceStartedAt = start.Add(time.Second) },
+		func(s *blockstream.NetworkSnapshot) {
+			s.Turbine = &blockstream.TurbineObservation{StartedAt: start, Session: 8}
+		},
+		func(s *blockstream.NetworkSnapshot) { s.Turbine = &blockstream.TurbineObservation{Session: 7} },
+	} {
+		bad := s
+		mutate(&bad)
+		if _, ok := repairGateMeasurement(bad, binding, now); ok {
+			t.Fatal("unavailable, stale or replaced source was accepted")
+		}
+	}
+}
+
+func TestPayloadWindowSameOwnerAndMonotonicBounds(t *testing.T) {
+	start := time.Now()
+	before := payloadSample{startedAt: start, sampledAt: start.Add(time.Second), bytes: 10, known: true}
+	after := payloadSample{startedAt: start, sampledAt: start.Add(3 * time.Second), bytes: 16, known: true}
+	w := payloadWindow(before, after, nil)
+	if w == nil || w.Bytes != 6 || w.DurationNanoseconds != uint64(2*time.Second) || !w.SampledAt.Equal(after.sampledAt) {
+		t.Fatalf("wrong measured payload interval: %+v", w)
+	}
+	zero := after
+	zero.bytes = before.bytes
+	if w := payloadWindow(before, zero, nil); w == nil || w.Bytes != 0 {
+		t.Fatal("known zero interval was lost")
+	}
+	if repeated := payloadWindow(after, after, w); repeated != w {
+		t.Fatal("identical cached source did not retain its original window")
+	}
+	changed := after
+	changed.bytes++
+	if payloadWindow(after, changed, w) != nil {
+		t.Fatal("a changed counter with the same sample time retained an interval")
+	}
+	for name, change := range map[string]func(*payloadSample){
+		"unknown":         func(p *payloadSample) { p.known = false },
+		"new owner":       func(p *payloadSample) { p.startedAt = p.startedAt.Add(time.Second) },
+		"counter reset":   func(p *payloadSample) { p.bytes = before.bytes - 1 },
+		"no elapsed time": func(p *payloadSample) { p.sampledAt = before.sampledAt },
+		"long gap": func(p *payloadSample) {
+			p.sampledAt = before.sampledAt.Add(dashboard.NetworkDetailFreshFor + time.Nanosecond)
+		},
+		"wall clock only": func(p *payloadSample) { p.sampledAt = p.sampledAt.Round(0) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := after
+			change(&bad)
+			if payloadWindow(before, bad, nil) != nil {
+				t.Fatal("invalid interval became a rate")
+			}
+		})
 	}
 }

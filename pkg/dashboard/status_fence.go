@@ -12,12 +12,9 @@ const (
 	statusReplay
 	statusNetwork
 	statusNetworkNode
-	statusProduction
 	statusStorage
 	statusPeers
-	statusMachine
 	statusReception
-	statusDisplay
 	statusFamilyCount
 )
 

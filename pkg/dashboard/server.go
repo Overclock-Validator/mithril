@@ -222,12 +222,10 @@ type collector struct {
 	publicOptions    PublicOptions
 	throughput       Throughput // owned by the collection loop, never by viewers
 	resourceCPU      resourceCPURate
-	history          *historyService
 	detailGate       atomic.Pointer[replayDetailGate]
 	cacheGate        atomic.Pointer[cacheDetailGate]
 	networkGate      atomic.Pointer[networkDetailGate]
 	localPeerGate    atomic.Pointer[localPeerGate]
-	machine          *machineDetailReader
 }
 
 func newCollector(socket string) *collector {
@@ -402,7 +400,7 @@ func (c *collector) poll(ctx context.Context, now time.Time) {
 	encoded, err := c.encode(c.last, state, now)
 	if err != nil {
 		c.tightenStatusLeases(receivedAt, receivedAt.Round(0), receivedAt)
-		// Projection/history growth must not leave an earlier fresh frame
+		// Projection growth must not leave an earlier fresh frame
 		// cached indefinitely. Drop this observation and its rate baseline,
 		// but keep the timestamp guard against older same-run samples.
 		c.last = nil
@@ -422,7 +420,7 @@ func (c *collector) poll(ctx context.Context, now time.Time) {
 		}
 		c.statusLeases = append(c.statusLeases, encoded.lease)
 	}
-	if c.publicOptions.NetworkDetails || c.publicOptions.MachineDetails || c.publicOptions.LocalPeers || c.publicOptions.ReplayDetails || c.publicOptions.CacheDetails {
+	if c.publicOptions.NetworkDetails || c.publicOptions.LocalPeers || c.publicOptions.ReplayDetails || c.publicOptions.CacheDetails {
 		c.statusNodeEpoch, _ = nextNodeEpoch(c.statusNodeEpoch, previous, c.last, c.statusPriorEnd, c.statusPriorWall, state, receivedAt)
 		if c.publicOptions.NetworkDetails {
 			c.observeNetworkDetailStatus(state, reason, receivedAt, c.statusNodeEpoch)
@@ -441,10 +439,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) {
 			gate := advanceLocalPeerStatusGate(c.localPeerGate.Load(), c.last, peerReason, receivedAt, c.statusNodeEpoch)
 			c.localPeerGate.Store(&gate)
 		}
-		var machineStamp statusStamp
-		if c.machine != nil {
-			machineStamp = c.machine.observeStatus(c.last, state, reason, receivedAt, c.statusNodeEpoch)
-		}
 		if err == nil {
 			encoded.fence.nodeEpoch = c.statusNodeEpoch
 			if c.publicOptions.ReplayDetails {
@@ -461,9 +455,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) {
 			if c.publicOptions.LocalPeers {
 				encoded.fence.families[statusPeers] = c.localPeerGate.Load().revision
 			}
-			if c.machine != nil {
-				encoded.fence.families[statusMachine] = machineStamp.familyEpoch
-			}
 		}
 	}
 	c.statusPriorEnd, c.statusPriorWall = time.Time{}, time.Time{}
@@ -473,9 +464,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) {
 	}
 	if err == nil {
 		c.publishStatusFrame(encoded)
-		if c.history != nil {
-			c.history.offer(encoded.publicJSON, now)
-		}
 	} else {
 		c.publishStatusFrame(nil)
 	}
@@ -665,9 +653,7 @@ type PublicOptions struct {
 	Resources      bool
 	Peers          bool
 	NetworkDetails bool
-	MachineDetails bool
 	LocalPeers     bool
-	HistoryDir     string
 	ClusterFile    string
 }
 
@@ -724,9 +710,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 	if options.NetworkDetails && (origin == "" || !options.Resources) {
 		return errors.New("dashboard network details require the public profile and resource disclosure")
 	}
-	if options.MachineDetails && (origin == "" || !options.Resources) {
-		return errors.New("dashboard machine details require the public profile and resource disclosure")
-	}
 	if options.LocalPeers && origin == "" {
 		return errors.New("dashboard local peers require the public profile")
 	}
@@ -736,17 +719,8 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 	c.public = origin != ""
 	c.publicOptions = options
 	defer c.client.CloseIdleConnections()
-	if (options.HistoryDir != "" || options.ClusterFile != "") && origin == "" {
-		return errors.New("dashboard history and cluster data require a public profile")
-	}
-	if options.HistoryDir != "" {
-		var err error
-		c.history, err = newHistoryService(options.HistoryDir, options.Resources)
-		if err != nil {
-			return err
-		}
-		go c.history.run(ctx)
-		defer func() { cancel(); <-c.history.done }()
+	if options.ClusterFile != "" && origin == "" {
+		return errors.New("dashboard cluster data require a public profile")
 	}
 	var external *clusterReader
 	if options.ClusterFile != "" {
@@ -789,13 +763,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 			return c.admitNetworkDetail(network, reply, statusNetworkNode)
 		}
 	}
-	if options.MachineDetails {
-		var err error
-		c.machine, err = newMachineDetailReader(c.client)
-		if err != nil {
-			return err
-		}
-	}
 	var localPeers *localPeerReader
 	if options.LocalPeers {
 		var err error
@@ -825,9 +792,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 		if network != nil {
 			go network.run(ctx)
 		}
-		if c.machine != nil {
-			go c.machine.run(ctx)
-		}
 		if localPeers != nil {
 			go localPeers.run(ctx)
 		}
@@ -851,9 +815,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 	if network != nil {
 		defer func() { cancel(); <-network.done }()
 	}
-	if c.machine != nil {
-		defer func() { cancel(); <-c.machine.done }()
-	}
 	if localPeers != nil {
 		defer func() { cancel(); <-localPeers.done }()
 	}
@@ -873,27 +834,24 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 	upgrader := websocket.Upgrader{HandshakeTimeout: 2 * time.Second, ReadBufferSize: 1024, WriteBufferSize: 4096,
 		CheckOrigin: allowed}
 	mux := http.NewServeMux()
-	var machineHandler http.HandlerFunc
 	var localPeerHandler http.HandlerFunc
 	if c.public {
 		features, _ := json.Marshal(struct {
 			SchemaVersion int  `json:"schema_version"`
 			History       bool `json:"history"`
 			Cluster       bool `json:"cluster"`
-			NodeDisplay   bool `json:"node_display,omitempty"`
-		}{1, c.history != nil, external != nil, false})
+		}{1, false, external != nil})
 		advancedFeatures, _ := json.Marshal(struct {
 			SchemaVersion        int  `json:"schema_version"`
 			History              bool `json:"history"`
 			Cluster              bool `json:"cluster"`
 			NetworkDetails       bool `json:"network_details,omitempty"`
-			MachineDetails       bool `json:"machine_details,omitempty"`
 			LocalPeers           bool `json:"local_peers,omitempty"`
 			ReplayDetails        bool `json:"replay_details,omitempty"`
 			CacheDetails         bool `json:"cache_details,omitempty"`
 			RootedHistoryDetails bool `json:"rooted_history_details,omitempty"`
 			HeldScheduleDetails  bool `json:"held_schedule_details,omitempty"`
-		}{1, c.history != nil, external != nil, network != nil, c.machine != nil, localPeers != nil, details != nil, caches != nil, details != nil, details != nil})
+		}{1, false, external != nil, network != nil, localPeers != nil, details != nil, caches != nil, details != nil, details != nil})
 		mux.HandleFunc("/api/v1/features", func(w http.ResponseWriter, r *http.Request) {
 			if !allowed(r) {
 				http.Error(w, "host or origin not allowed", http.StatusForbidden)
@@ -913,11 +871,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 		if external != nil {
 			mux.HandleFunc("/api/v1/cluster", external.handler(allowed, clusterDirectoryRoute))
 			mux.HandleFunc("/api/v1/cluster-map", external.handler(allowed, clusterMapRoute))
-			mux.HandleFunc("/api/v1/cluster-versions", external.handler(allowed, clusterVersionsRoute))
-			mux.HandleFunc("/api/v1/cluster-performance-history", external.handler(allowed, clusterPerformanceHistoryRoute))
-		}
-		if c.history != nil {
-			mux.HandleFunc("/api/v1/history", c.history.handler(allowed))
 		}
 		if details != nil {
 			admit := func(stamp statusStamp, gate func() (statusStamp, bool)) (time.Duration, bool) {
@@ -983,18 +936,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 				}
 				network.serveHTTP(w, r)
 			})
-		}
-		if c.machine != nil {
-			machineHandler = func(w http.ResponseWriter, r *http.Request) {
-				if !allowed(r) {
-					http.Error(w, "host or origin not allowed", http.StatusForbidden)
-					return
-				}
-				c.machine.serveHTTP(w, r, func(reply machineReaderReply) (time.Duration, bool) {
-					return c.admitMachineDetail(c.machine, reply)
-				})
-			}
-			mux.HandleFunc(machineDetailPublicPath, machineHandler)
 		}
 		mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 			if !allowed(r) {
@@ -1069,10 +1010,6 @@ func serveProfile(ctx context.Context, socket string, listener net.Listener, ori
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			if machineHandler != nil && (r.URL.Path == machineDetailPublicPath || strings.HasPrefix(r.URL.Path, machineDetailPublicPath+"/") || path.Clean(r.URL.Path) == machineDetailPublicPath) {
-				machineHandler(w, r)
-				return
-			}
 			if localPeerHandler != nil && (r.URL.Path == localPeerPublicPath || strings.HasPrefix(r.URL.Path, localPeerPublicPath+"/") || path.Clean(r.URL.Path) == localPeerPublicPath) {
 				localPeerHandler(w, r)
 				return
