@@ -14,13 +14,14 @@ import (
 
 // mainnetVote is the subset of getVoteAccounts needed by the directory.
 type mainnetVote struct {
-	Identity   string     `json:"nodePubkey"`
-	Vote       string     `json:"votePubkey"`
-	Stake      *uint64    `json:"activatedStake"`
-	Commission *uint64    `json:"commission"`
-	LastVote   *uint64    `json:"lastVote"`
-	RootSlot   *uint64    `json:"rootSlot"`
-	Credits    [][]uint64 `json:"epochCredits"`
+	Identity               string           `json:"nodePubkey"`
+	Vote                   string           `json:"votePubkey"`
+	Stake                  *uint64          `json:"activatedStake"`
+	Commission             *json.RawMessage `json:"commission"`
+	InflationCommissionBPS *json.RawMessage `json:"inflationRewardsCommissionBps"`
+	LastVote               *uint64          `json:"lastVote"`
+	RootSlot               *uint64          `json:"rootSlot"`
+	Credits                [][]uint64       `json:"epochCredits"`
 }
 
 type mainnetNode struct {
@@ -62,7 +63,7 @@ func mainnetRows(current, delinquent []mainnetVote, epoch uint64) ([]Validator, 
 	seen := make(map[string]bool, len(current)+len(delinquent))
 	appendRows := func(votes []mainnetVote, isDelinquent bool) error {
 		for _, vote := range votes {
-			if !keyOK(vote.Identity) || !keyOK(vote.Vote) || seen[vote.Vote] || (vote.Commission != nil && *vote.Commission > 100) {
+			if !keyOK(vote.Identity) || !keyOK(vote.Vote) || seen[vote.Vote] {
 				return errors.New("invalid vote account")
 			}
 			seen[vote.Vote] = true
@@ -72,8 +73,14 @@ func mainnetRows(current, delinquent []mainnetVote, epoch uint64) ([]Validator, 
 				sol := fmt.Sprintf("%d.%09d", *vote.Stake/1_000_000_000, *vote.Stake%1_000_000_000)
 				row.StakeSOL = &sol
 			}
-			if vote.Commission != nil {
-				percent := float64(*vote.Commission)
+			// The legacy RPC percentage rounds up from basis points.
+			commission, unitsPerPercent := vote.Commission, uint16(1)
+			if vote.InflationCommissionBPS != nil {
+				commission, unitsPerPercent = vote.InflationCommissionBPS, 100
+			}
+			var units uint16
+			if commission != nil && json.Unmarshal(*commission, &units) == nil && units <= 100*unitsPerPercent {
+				percent := float64(units) / float64(unitsPerPercent)
 				row.CommissionPercent = &percent
 			}
 			for _, credits := range vote.Credits {

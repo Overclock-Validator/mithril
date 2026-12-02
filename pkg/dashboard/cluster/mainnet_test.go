@@ -71,6 +71,50 @@ func TestMainnetRowsRejectInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestMainnetCommission(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   string
+	}{
+		{`{"commission":2,"inflationRewardsCommissionBps":125}`, "1.25"},
+		{`{"commission":100,"inflationRewardsCommissionBps":10000}`, "100"},
+		{`{"commission":0,"inflationRewardsCommissionBps":0}`, "0"},
+		{`{"commission":4}`, "4"},
+		{`{"commission":4,"inflationRewardsCommissionBps":null}`, "4"},
+		{`{"commission":100,"inflationRewardsCommissionBps":10001}`, ""},
+		{`{"commission":101}`, ""},
+		{`{"commission":2,"inflationRewardsCommissionBps":"125"}`, ""},
+		{`{}`, ""},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			stake := uint64(1_250_000_000)
+			subject := mainnetVote{Identity: testIdentities[0], Vote: testVotes[0], Stake: &stake}
+			if err := json.Unmarshal([]byte(tc.fields), &subject); err != nil {
+				t.Fatal(err)
+			}
+			sibling := mainnetVote{Identity: testIdentities[1], Vote: testVotes[1]}
+			rows, err := mainnetRows([]mainnetVote{subject}, []mainnetVote{sibling}, 1)
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("valid vote accounts discarded: rows=%d err=%v", len(rows), err)
+			}
+			if rows[0].VoteAccount != subject.Vote || rows[0].StakeSOL == nil || *rows[0].StakeSOL != "1.250000000" || rows[1].VoteAccount != sibling.Vote {
+				t.Fatalf("vote accounts or stake changed: %+v", rows)
+			}
+			b, err := json.Marshal(rows[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(b, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire["commission_percent"]); got != tc.want {
+				t.Errorf("commission_percent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMainnetOptionalObservations(t *testing.T) {
 	contact := map[string]any{"pubkey": testIdentities[0], "version": "3.1.0", "rpc": "203.0.113.8:8899"}
 	validContacts := []any{contact}

@@ -127,6 +127,16 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 			return nil, errors.New("dashboard socket directory must be private (mode 0700) and owned by the node")
 		}
 	}
+	lock, err := lockFeedSocket(path)
+	if err != nil {
+		return nil, err
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = lock.Close()
+		}
+	}()
 	if err := removeStaleFeedSocket(path); err != nil {
 		return nil, err
 	}
@@ -311,8 +321,11 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	}
 	limited := &rateLimitedListener{Listener: listener, ctx: ctx,
 		limiter: rate.NewLimiter(rate.Limit(requestRate), requestBurst)}
+	started = true
 	go func() {
 		defer close(f.served)
+		// Serve closes the Unix listener and unlinks its path before returning.
+		defer lock.Close()
 		if err := f.server.Serve(netutil.LimitListener(limited, 4)); err != nil && ctx.Err() == nil {
 			slog.Warn("dashboard feed listener stopped unexpectedly", "component", "dashboard", "entrypoint", "private_feed")
 		}
