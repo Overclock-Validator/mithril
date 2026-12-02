@@ -54,26 +54,34 @@ func TestDirectMappingGrowthAfterCPI(t *testing.T) {
 }
 
 func TestDirectMappingCPIRevokesGrowthPermission(t *testing.T) {
-	execCtx, instrCtx, vm, parent := directMappingCPITestVM(t, true)
-	txCtx := execCtx.TransactionContext
-	// Prime the writable fast-path cache before the CPI changes ownership.
-	require.NoError(t, vm.Write8(sbpf.VaddrInput, 5))
-	current, err := txCtx.Accounts.Touch(0)
-	require.NoError(t, err)
-	current.Owner = solana.PublicKey{3}
-	current.Data = []byte{7}
-	borrowed, err := instrCtx.BorrowInstructionAccount(txCtx, 0)
-	require.NoError(t, err)
-	require.NoError(t, updateCallerAccountRegion(vm, execCtx, &CallerAccount{
-		VmDataAddr: sbpf.VaddrInput,
-	}, borrowed, false))
-	borrowed.Drop()
+	for _, shared := range []bool{false, true} {
+		name := "region_callback"
+		if shared {
+			name = "shared_handler" // what executeLoadedProgram installs
+		}
+		t.Run(name, func(t *testing.T) {
+			execCtx, instrCtx, vm, parent := directMappingCPITestVMWith(t, true, shared)
+			txCtx := execCtx.TransactionContext
+			// Prime the writable fast-path cache before the CPI changes ownership.
+			require.NoError(t, vm.Write8(sbpf.VaddrInput, 5))
+			current, err := txCtx.Accounts.Touch(0)
+			require.NoError(t, err)
+			current.Owner = solana.PublicKey{3}
+			current.Data = []byte{7}
+			borrowed, err := instrCtx.BorrowInstructionAccount(txCtx, 0)
+			require.NoError(t, err)
+			require.NoError(t, updateCallerAccountRegion(vm, execCtx, &CallerAccount{
+				VmDataAddr: sbpf.VaddrInput,
+			}, borrowed, false))
+			borrowed.Drop()
 
-	// The pre-CPI handler must no longer authorize either writes or growth.
-	require.Error(t, vm.Write8(sbpf.VaddrInput, 9))
-	require.Error(t, vm.Write8(sbpf.VaddrInput+1, 9))
-	require.Equal(t, []byte{7}, current.Data)
-	require.Empty(t, parent.Data)
+			// The pre-CPI handler must no longer authorize either writes or growth.
+			require.Error(t, vm.Write8(sbpf.VaddrInput, 9))
+			require.Error(t, vm.Write8(sbpf.VaddrInput+1, 9))
+			require.Equal(t, []byte{7}, current.Data)
+			require.Empty(t, parent.Data)
+		})
+	}
 }
 
 func TestDirectMappingGrowthRespectsTransactionBudget(t *testing.T) {
@@ -84,6 +92,13 @@ func TestDirectMappingGrowthRespectsTransactionBudget(t *testing.T) {
 }
 
 func directMappingCPITestVM(t *testing.T, initiallyOwned bool) (*ExecutionCtx, *InstructionCtx, *sbpf.Interpreter, *accounts.Account) {
+	t.Helper()
+	return directMappingCPITestVMWith(t, initiallyOwned, false)
+}
+
+// shared builds the region as serializeParametersAlignedInto does for
+// executeLoadedProgram: CanWrite plus the VM-wide directMappedInputOnWrite.
+func directMappingCPITestVMWith(t *testing.T, initiallyOwned, shared bool) (*ExecutionCtx, *InstructionCtx, *sbpf.Interpreter, *accounts.Account) {
 	t.Helper()
 	f := features.NewFeaturesDefault()
 	f.EnableFeature(features.VirtualAddressSpaceAdjustments, 0)
@@ -103,16 +118,23 @@ func directMappingCPITestVM(t *testing.T, initiallyOwned bool) (*ExecutionCtx, *
 	execCtx := &ExecutionCtx{Features: *f, TransactionContext: txCtx, ComputeMeter: cu.NewComputeMeter(10000)}
 	borrowed, err := instrCtx.BorrowInstructionAccount(txCtx, 0)
 	require.NoError(t, err)
-	data, writable, onWrite, err := directMappedAccountData(execCtx, borrowed, MaxPermittedDataIncrease)
-	require.NoError(t, err)
+	region := sbpf.InputRegion{AddressSpaceReserved: MaxPermittedDataIncrease}
+	opts := &sbpf.VMOpts{Context: execCtx, ComputeMeter: &execCtx.ComputeMeter, HeapMax: 32 * 1024}
+	if shared {
+		data, writable, canWrite, err := directMappedAccountDataFast(execCtx, borrowed)
+		require.NoError(t, err)
+		region.Data, region.Writable, region.CanWrite = data, writable, canWrite
+		region.RegionSize = uint64(len(data))
+		region.TxAccountIdx = borrowed.IndexInTransaction
+		opts.InputOnWrite = directMappedInputOnWrite
+	} else {
+		data, writable, onWrite, err := directMappedAccountData(execCtx, borrowed, MaxPermittedDataIncrease)
+		require.NoError(t, err)
+		region.Data, region.Writable, region.OnWrite = data, writable, onWrite
+	}
 	borrowed.Drop()
-	vm := sbpf.NewInterpreter(&sbpf.Program{TextVA: sbpf.VaddrProgram}, &sbpf.VMOpts{
-		Context: execCtx, ComputeMeter: &execCtx.ComputeMeter, HeapMax: 32 * 1024,
-		InputRegions: []sbpf.InputRegion{{
-			AddressSpaceReserved: MaxPermittedDataIncrease,
-			Data:                 data, Writable: writable, OnWrite: onWrite,
-		}},
-	})
+	opts.InputRegions = []sbpf.InputRegion{region}
+	vm := sbpf.NewInterpreter(&sbpf.Program{TextVA: sbpf.VaddrProgram}, opts)
 	t.Cleanup(vm.Finish)
 	return execCtx, instrCtx, vm, parent
 }
