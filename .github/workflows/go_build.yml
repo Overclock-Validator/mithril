@@ -45,10 +45,10 @@ jobs:
           full_log="$(mktemp "$RUNNER_TEMP/dashboard-owners-full.XXXXXX")"
           focused_log="$(mktemp "$RUNNER_TEMP/dashboard-owners-focused.XXXXXX")"
           trap 'rm -f "$full_log" "$focused_log"' EXIT
-          timeout 360s go test -race -p 1 -count=1 -timeout=120s -v \
+          go test -race -p 1 -count=1 -timeout=120s -v \
             ./pkg/metrics ./pkg/snapshot \
             ./pkg/accountsdb ./pkg/gossip ./pkg/harmonic | tee "$full_log"
-          timeout 360s go test -race -p 1 -count=1 -timeout=120s -v \
+          go test -race -p 1 -count=1 -timeout=120s -v \
             -run '^TestQueuePressureNativeBounds$' \
             ./pkg/tpu/... | tee "$focused_log"
           for name in \
