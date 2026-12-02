@@ -1,12 +1,54 @@
 # Dashboard API reference
 
+When `--cluster-file` is configured, the public reader also provides
+`/api/v1/cluster` and `/api/v1/cluster-map`. Check each response's state and
+provider timestamps; unavailable and stale data must not be treated as zero.
+For collection, provenance, limits and country attribution, see the
+[collector guide](../cmd/mithril-dashboard-collect/README.md).
+
+The directory returns at most nine rows per page. It accepts `offset`,
+`order`, `country`, `search` and `generation`; the other cluster routes
+accept only `generation`. Reuse a response's generation while paging or
+combining views: a changed generation returns HTTP 409. All cluster routes
+share a five-request-per-second limiter with a burst of ten; use per-client
+limits at the reverse proxy as well.
+
+Responses include `Mithril-Cluster-Remaining-Milliseconds`. A zero value
+means the response is no longer fresh, even if its cached body says otherwise.
+Do not display expired values as current. The shared lifetime is limited by
+the snapshot, fresh providers, included provider windows and RPC performance
+receipt times. Check each provider's state independently as well.
+
+For a separately hosted browser UI, route API requests through the UI's
+origin and preserve this header. The reader does not add CORS headers, so a
+direct cross-origin browser request cannot read the response by default.
+Treat a missing or invalid remaining-lifetime header as unknown, not fresh.
+
 For configuration and deployment, see the [setup guide](dashboard-api.md).
 
 ## Optional data
 
 `/api/v1/features` reports optional route families enabled by the reader. It is
 not a complete list of disclosure flags. The reader does not request public
-providers or write history.
+providers.
+
+The advanced status profile includes optional cgroup resource observations
+when the node enables `--dashboard-cgroup-resources` and the reader enables
+`--public-resources`. Availability and freshness apply independently. Limits
+describe the visible cgroup and do not establish ancestor capacity.
+
+When `--network-details` is enabled, `/api/v1/details/network` returns
+bounded local network observations. Check its state, source timestamps and
+remaining lifetime; unavailable observations are not zero. The
+`/api/v1/features?include=advanced_status` response reports the optional
+network route. The default features response retains its existing shape.
+Votor UDP socket memory is not provided because the QUIC listener owns its
+socket; an absent Votor socket observation does not mean zero usage or drops.
+
+With `--local-peers`, `/api/v1/details/peers` returns bounded locally
+observed signed-contact metadata without network endpoints. The node must
+enable `--dashboard-local-peers` and `--dashboard-network-details`.
+Check freshness and availability before displaying the result.
 
 ## Bounded slot timeline
 
@@ -38,8 +80,8 @@ top-level instruction resolves to the Vote program; all others are counted as
 non-vote. This includes Vote-program administration and mixed transactions in
 the vote bucket. This classification does not determine a transaction's
 purpose or count Alpenglow's off-chain votes. The same rule applies to
-selected-slot counts and retained `chain_*_vote_tps` history; externally
-reported RPC performance samples retain their provider's own definitions.
+selected-slot counts. Externally reported RPC performance samples retain
+their provider's own definitions.
 
 Both timestamps come from the accepted banks' Clock sysvar. The anchor's counts
 are excluded. The reader divides those counts by the bank-time difference,

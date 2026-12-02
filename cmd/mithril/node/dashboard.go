@@ -16,6 +16,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/consensus"
 	"github.com/Overclock-Validator/mithril/pkg/dashboard"
 	"github.com/Overclock-Validator/mithril/pkg/global"
+	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
 	"github.com/Overclock-Validator/mithril/pkg/metrics"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -29,30 +30,50 @@ import (
 )
 
 type nodeDashboard struct {
-	mu                sync.Mutex
-	state             dashboard.Snapshot
-	runStartedAt      time.Time // Original monotonic clock, never serialized.
-	identity          *identity.Holder
-	feed              *dashboard.Feed
-	accountsPath      string
-	ledgerPath        string
-	progress          replay.Progress
-	consensus         *consensus.AlpenglowObserverEngine
-	rpc               *rpcserver.RpcServer
-	tpu               *tpu.TPU
-	scheduler         *scheduler.Scheduler
-	pipelineStartedAt time.Time
-	hostSampler       *metrics.HostSampler // configured before the diagnostics owner starts
-	snapshotAttempt   uint64
-	snapshotRoot      *progress.DualProgress
-	snapshotManifests *nodeSnapshotManifests
-	snapshotArchive   *nodeSnapshotArchive
+	mu                    sync.Mutex
+	state                 dashboard.Snapshot
+	runStartedAt          time.Time // Original monotonic clock, never serialized.
+	identity              *identity.Holder
+	feed                  *dashboard.Feed
+	accountsPath          string
+	ledgerPath            string
+	progress              replay.Progress
+	consensus             *consensus.AlpenglowObserverEngine
+	rpc                   *rpcserver.RpcServer
+	tpu                   *tpu.TPU
+	scheduler             *scheduler.Scheduler
+	pipelineStartedAt     time.Time
+	hostSampler           *metrics.HostSampler // configured before the diagnostics owner starts
+	cgroupSampler         *metrics.CgroupSampler
+	networkDetails        bool
+	localPeers            bool
+	networkRetired        bool
+	prewarmGeneration     uint64
+	prewarmHandover       *prewarmHandoverMonitor
+	interfaces            *interfaceTrafficMonitor
+	gossipClient          *gossip.Client
+	gossipGeneration      uint64
+	tpuSocketGeneration   uint64
+	tpuSocket             *tpuSocketOwner
+	votorSocketGeneration uint64
+	votorSocket           *votorSocketOwner
+	snapshotAttempt       uint64
+	snapshotRoot          *progress.DualProgress
+	snapshotManifests     *nodeSnapshotManifests
+	snapshotArchive       *nodeSnapshotArchive
 }
 
 // configureHostResources is startup-only; Sample is owned by diagnostics.
 func (d *nodeDashboard) configureHostResources(enabled bool) {
 	if d != nil {
 		d.hostSampler = metrics.NewHostSampler(enabled)
+		d.mu.Lock()
+		d.interfaces.stop()
+		d.interfaces = nil
+		if enabled && d.networkDetails {
+			d.interfaces = &interfaceTrafficMonitor{sampler: metrics.NewInterfaceTrafficSampler(true)}
+		}
+		d.mu.Unlock()
 	}
 }
 
@@ -94,6 +115,15 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	now = now.UTC()
 	d.mu.Lock()
 	accounts, ledger := d.accountsPath, d.ledgerPath
+	traffic := d.interfaces
+	trafficBinding := dashboard.NodeNetworkBinding{}
+	if traffic != nil {
+		trafficBinding = dashboard.NodeNetworkBinding{RunID: d.state.RunID, NodeStartedAt: d.state.StartedAt}
+		if d.state.GenesisHash != nil {
+			value := *d.state.GenesisHash
+			trafficBinding.GenesisHash = &value
+		}
+	}
 	var previous *dashboard.RuntimePressure
 	if d.state.Runtime != nil {
 		previous = d.state.Runtime.Pressure
@@ -125,9 +155,13 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	if observation, supported := d.hostSampler.Sample(); supported {
 		resources.Host = hostResourcesMeasurement(observation)
 	}
+	resources.Cgroup = sampleCgroupResources(d.cgroupSampler)
 	d.mu.Lock()
 	d.state.Runtime, d.state.Resources = r, resources
 	d.mu.Unlock()
+	traffic.observe(trafficBinding)
+	d.observeTPUSocket()
+	d.observeVotorSocket()
 }
 
 func hostResourcesMeasurement(o metrics.HostObservation) *dashboard.HostResources {
@@ -197,18 +231,33 @@ func filesystemFromStat(stat syscall.Statfs_t) *dashboard.Filesystem {
 	return &dashboard.Filesystem{TotalBytes: stat.Blocks * unit, AvailableBytes: stat.Bavail * unit, UsedBytes: &used, Inodes: stat.Files, FreeInodes: stat.Ffree}
 }
 
-func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, hostResources bool) *nodeDashboard {
+func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, hostResources, networkDetails, localPeers bool) *nodeDashboard {
 	if socket == "" {
 		return nil
 	}
-	d := &nodeDashboard{runStartedAt: startedAt, state: dashboard.Snapshot{
+	if err := validateDashboardLocalPeers(localPeers, socket, networkDetails); err != nil {
+		mlog.Log.Warnf("dashboard local peers unavailable: %v", err)
+		return nil
+	}
+	d := &nodeDashboard{runStartedAt: startedAt, networkDetails: networkDetails, localPeers: localPeers, state: dashboard.Snapshot{
 		RunID: runID, StartedAt: startedAt.UTC(), Version: version.Semver(), Commit: version.Commit(),
 		Network: network, Mode: mode, Alpenglow: alpenglow, RPCConfigured: rpcConfigured, Phase: "starting",
 	}}
 	d.configureHostResources(hostResources)
 	var feed *dashboard.Feed
 	var err error
-	if group == "" {
+	var details dashboard.DetailSamplers
+	if networkDetails {
+		d.progress.EnableNetworkDetails()
+		d.progress.SetGossipObserver(d.observeGossipClient)
+		details.NodeNetwork = d.sampleNodeNetwork
+	}
+	if localPeers {
+		details.LocalPeers = d.sampleLocalPeers
+	}
+	if networkDetails {
+		feed, err = dashboard.ListenFeedWithDetails(ctx, socket, group, d.snapshot, details)
+	} else if group == "" {
 		feed, err = dashboard.ListenFeed(ctx, socket, d.snapshot)
 	} else {
 		feed, err = dashboard.ListenFeedGroup(ctx, socket, group, d.snapshot)
@@ -464,6 +513,14 @@ func epochStakeMeasurement(f replay.EpochStakeFacts) dashboard.EpochStakeSet {
 	return m
 }
 
+func peerBaseMinorPatch(v gossip.Version) (uint16, uint16) {
+	// The top two minor bits tag a prerelease whose wire patch holds the prerelease number.
+	if v.Minor>>14 != 0 {
+		return v.Minor & 0x3fff, 0
+	}
+	return v.Minor, v.Patch
+}
+
 func blockSourceMeasurement(s blockstream.NetworkSnapshot) *dashboard.BlockSource {
 	m := &dashboard.BlockSource{SampledAt: s.SampledAt.UTC(), StartedAt: s.SourceStartedAt.UTC(),
 		ConfiguredSource: s.ConfiguredSource, NextSlot: s.NextSlot, LiveConnected: s.LiveConnected,
@@ -528,11 +585,7 @@ func blockSourceMeasurement(s blockstream.NetworkSnapshot) *dashboard.BlockSourc
 		}
 		for i := 0; i < g.PeerCount && i < len(g.Peers); i++ {
 			p := g.Peers[i]
-			// The top two minor bits tag a prerelease whose wire patch holds the prerelease number.
-			minor, patch := p.Version.Minor&0x3fff, p.Version.Patch
-			if p.Version.Minor>>14 != 0 {
-				patch = 0
-			}
+			minor, patch := peerBaseMinorPatch(p.Version)
 			m.Gossip.RecentPeers = append(m.Gossip.RecentPeers, dashboard.Peer{
 				Identity: solana.PublicKey(p.Pubkey).String(),
 				Version:  strconv.Itoa(int(p.Version.Major)) + "." + strconv.Itoa(int(minor)) + "." + strconv.Itoa(int(patch)),
@@ -549,6 +602,13 @@ func (d *nodeDashboard) pipelineStarted(service *tpu.TPU, scheduler *scheduler.S
 		return
 	}
 	d.mu.Lock()
+	if service != d.tpu {
+		d.tpuSocket = nil
+		if d.networkDetails && !d.networkRetired && service != nil && d.tpuSocketGeneration != ^uint64(0) {
+			d.tpuSocketGeneration++
+			d.tpuSocket = &tpuSocketOwner{service: service, generation: d.tpuSocketGeneration}
+		}
+	}
 	d.tpu, d.scheduler, d.pipelineStartedAt = service, scheduler, time.Now().UTC()
 	d.mu.Unlock()
 }
@@ -558,6 +618,7 @@ func (d *nodeDashboard) pipelineStopped() {
 		return
 	}
 	d.mu.Lock()
+	d.tpuSocket = nil
 	d.tpu, d.scheduler, d.pipelineStartedAt = nil, nil, time.Time{}
 	d.mu.Unlock()
 }
@@ -594,6 +655,18 @@ func (d *nodeDashboard) consensusStarted(engine *consensus.AlpenglowObserverEngi
 		return
 	}
 	d.mu.Lock()
+	if d.consensus != engine {
+		d.votorSocket = nil
+		if d.networkDetails && !d.networkRetired && d.state.Phase != "stopping" && engine != nil && d.votorSocketGeneration != ^uint64(0) {
+			d.votorSocketGeneration++
+			binding := dashboard.NodeNetworkBinding{RunID: d.state.RunID, NodeStartedAt: d.state.StartedAt}
+			if d.state.GenesisHash != nil {
+				genesis := *d.state.GenesisHash
+				binding.GenesisHash = &genesis
+			}
+			d.votorSocket = &votorSocketOwner{engine: engine, binding: binding, generation: d.votorSocketGeneration}
+		}
+	}
 	d.consensus = engine
 	d.mu.Unlock()
 }
@@ -667,6 +740,9 @@ func (d *nodeDashboard) stopping() {
 	}
 	d.mu.Lock()
 	d.state.Phase = "stopping"
+	d.networkRetired, d.gossipClient = true, nil
+	d.tpuSocket, d.votorSocket = nil, nil
+	d.interfaces.stop()
 	d.consensus = nil
 	d.rpc = nil
 	d.tpu, d.scheduler, d.pipelineStartedAt = nil, nil, time.Time{}
@@ -675,6 +751,11 @@ func (d *nodeDashboard) stopping() {
 
 func (d *nodeDashboard) close() {
 	if d != nil {
+		d.mu.Lock()
+		d.networkRetired, d.gossipClient = true, nil
+		d.tpuSocket, d.votorSocket = nil, nil
+		d.interfaces.stop()
+		d.mu.Unlock()
 		d.feed.Close()
 	}
 }

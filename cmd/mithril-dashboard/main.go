@@ -19,16 +19,19 @@ func main() {
 	publicOrigin := flag.String("public-origin", "", "Explicit HTTPS origin for the public-only profile (requires a reverse proxy)")
 	publicResources := flag.Bool("public-resources", false, "Include process, filesystem and enabled host-resource observations in the public profile")
 	publicPeers := flag.Bool("public-peers", false, "Include up to eight recent signed peer adverts without network endpoints")
+	localPeers := flag.Bool("local-peers", false, "Include bounded locally observed signed contacts without network endpoints (requires a public profile)")
+	networkDetails := flag.Bool("network-details", false, "Include TVU and repair socket-memory details (requires a public profile and --public-resources)")
+	clusterFile := flag.String("cluster-file", "", "Read a separately collected public cluster snapshot")
 	flag.Parse()
 	publicProfile := *publicOrigin != ""
-	if !filepath.IsAbs(*socket) || flag.NArg() != 0 || (*publicResources || *publicPeers) && !publicProfile {
-		fmt.Fprintln(os.Stderr, "usage: mithril-dashboard --node-socket /private/directory/dashboard.sock [--listen 127.0.0.1:8080] [--public-origin https://example.com] [--public-resources] [--public-peers]")
+	if !filepath.IsAbs(*socket) || flag.NArg() != 0 || (*publicResources || *publicPeers || *localPeers || *networkDetails || *clusterFile != "") && !publicProfile || *networkDetails && !*publicResources || *clusterFile != "" && !filepath.IsAbs(*clusterFile) {
+		fmt.Fprintln(os.Stderr, "usage: mithril-dashboard --node-socket /private/directory/dashboard.sock [--listen 127.0.0.1:8080] [--public-origin https://example.com] [--public-resources] [--public-peers] [--local-peers] [--network-details] [--cluster-file /public/cluster.json]")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var err error
-	options := dashboard.PublicOptions{Resources: *publicResources, Peers: *publicPeers}
+	options := dashboard.PublicOptions{Resources: *publicResources, Peers: *publicPeers, LocalPeers: *localPeers, NetworkDetails: *networkDetails, ClusterFile: *clusterFile}
 	if *publicOrigin != "" {
 		err = dashboard.ServePublicWithOptions(ctx, *socket, *listen, *publicOrigin, options)
 	} else {
