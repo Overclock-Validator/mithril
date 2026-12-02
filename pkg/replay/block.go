@@ -2778,14 +2778,16 @@ func ReplayBlocks(
 	// Alpenglow: drive cert-based block/skip selection at the block source from the
 	// engine's ChainTracker when running native turbine in observer mode. Without this
 	// the decision source is nil and applyAlpenglowDecisionLocked is a no-op.
-	var observerFooterCh chan []byte
+	var observerFooterQ *footerCertQueue
 	// footerIngest counts goroutines feeding footer certificates to the
 	// consensus engine. Every way out of this function waits for them, so none
-	// touches the engine after replay has returned.
+	// touches the engine after replay has returned. The queue's sink may be
+	// kept by a reused Turbine source; once closed it ingests on the caller.
 	var footerIngest sync.WaitGroup
-	observerFooterCtx, observerFooterCancel := context.WithCancel(ctx)
 	defer func() {
-		observerFooterCancel()
+		if observerFooterQ != nil {
+			observerFooterQ.close()
+		}
 		footerIngest.Wait()
 	}()
 	if useTurbine && consensusEngine != nil {
@@ -2820,35 +2822,21 @@ func ReplayBlocks(
 		// replay-time ingestion below stays as-is.
 		if earlyFooterCertPrefetchEnabled && asyncObserverFooterCertsEnabled {
 			if _, ok := consensusEngine.(consensusengine.AlpenglowFooterCertificateSink); ok {
-				observerFooterCh = make(chan []byte, 128)
+				q := newFooterCertQueue(128, func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) })
+				observerFooterQ = q
 				footerIngest.Add(1)
 				go func() {
 					defer footerIngest.Done()
-					var lastRaw []byte
-					for {
-						select {
-						case <-observerFooterCtx.Done():
-							return
-						case raw := <-observerFooterCh:
-							if bytes.Equal(lastRaw, raw) {
-								continue
-							}
-							lastRaw = raw
-							ingestAlpenglowFooterCertificate(consensusEngine, raw)
-						}
-					}
+					q.run(ctx.Done())
 				}()
 			}
 		}
-		opts.AlpenglowFooterCertSink = func(raw []byte) {
-			if observerFooterCh != nil {
-				select {
-				case observerFooterCh <- bytes.Clone(raw):
-					return
-				default:
-				}
-			}
-			ingestAlpenglowFooterCertificate(consensusEngine, raw)
+		// A reused source keeps this sink across attempts: it must not depend
+		// on this attempt's worker (see footerCertQueue).
+		if q := observerFooterQ; q != nil {
+			opts.AlpenglowFooterCertSink = func(raw []byte) { q.offer(raw, true) }
+		} else {
+			opts.AlpenglowFooterCertSink = func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) }
 		}
 	}
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
@@ -2967,11 +2955,8 @@ func ReplayBlocks(
 				if near {
 					startFinalCertPrefetchRaw(slot, finalRaw, epochSchedule, shredVersion, false)
 				}
-				if observerFooterCh != nil {
-					select {
-					case observerFooterCh <- bytes.Clone(finalRaw):
-					default:
-					}
+				if observerFooterQ != nil {
+					observerFooterQ.offer(finalRaw, false)
 				}
 			}
 		})
@@ -3911,8 +3896,15 @@ func ReplayBlocks(
 				}
 			}
 			footerCertCh = nil
-			// The certificate was verified beside execution. A consensus fault
-			// it raised stops replay before the bank is published anywhere.
+			// The certificate was verified beside execution, after the rooted
+			// watermark was sampled for this block. Take up the finality it
+			// added before the fold and the capacity check below use it.
+			if certRooted, certOk := alpenglowRootedSlot(consensusEngine); certOk && certRooted > lastRootedWatermark {
+				lastRootedWatermark = certRooted
+				mlog.Log.FileOnlyf("forkchoice: rooted watermark advanced to slot %d", certRooted)
+			}
+			// A consensus fault the certificate raised stops replay before the
+			// bank is published anywhere.
 			if err == nil && checkFoldSafetyAndDivergence() {
 				global.ClearPendingStakePubkeys()
 				break
@@ -4144,7 +4136,16 @@ func ReplayBlocks(
 		// resume context is attached. If the async writer is merely slower than
 		// replay, wait for safe folds before admitting any more account data. Each
 		// additional fold must pass the same gates as normal promotion.
-		if unrootedTailState.OverCap() {
+		// A fork switch reported during execution is made by the sweep before
+		// the next block. Folding at capacity first would meet the
+		// contradiction in the promotion gate and halt, so capacity waits for
+		// that sweep too; the switch itself releases retained state.
+		capSwitchPending := false
+		if unrootedTailState.OverCap() && switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier) != nil {
+			capSwitchPending = true
+			mlog.Log.Infof("rooted-durable: at capacity at slot %d with a fork switch pending; folding after the switch", block.Slot)
+		}
+		if !capSwitchPending && unrootedTailState.OverCap() {
 			hadInFlightFold := promoter.inFlight
 			pressureStart := time.Now()
 			mlog.Log.Infof("rooted-durable: memory/slot backpressure at slot %d (held_slots=%d retained_bytes=%d)", block.Slot, unrootedTailState.overlay.HeldSlots(), unrootedTailState.overlay.RetainedBytes())
