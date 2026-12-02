@@ -5,6 +5,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/fees"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
@@ -53,16 +54,19 @@ func TestAdoptLocalLeaderBlockUsesProducerSlotCtx(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, slotCtx.PublishBankSysvars(bankSysvars))
-	RegisterLocalLeaderCommit(slotCtx)
-
-	block := &b.Block{Slot: 20, ParentSlot: 19, FromLocalProduction: true}
+	block := &b.Block{Slot: 20, ParentSlot: 19, FromLocalProduction: true,
+		HasAlpenglowBlockID: true, AlpenglowBlockID: [32]byte{3}, HasExpectedBankhash: true, ExpectedBankhash: [32]byte{8}}
+	RegisterLocalLeaderBlockCommit(slotCtx, block)
+	cost := b.SelectedNativeCost{BlockCost: 9, BlockCostLimit: 20}
+	block.EnableSelectedLocalEconomics()
+	require.True(t, block.SealSelectedLocalEconomics(block.Slot, block.ExpectedBankhash, 0, cost))
 	subject := solana.PublicKey{7}
 	block.EnableCertificateObservation(subject)
 	observation := b.CertificateObservation{VoteAccount: subject, Reward: b.CertificateMembership{Included: true}}
 	block.RecordCertificateObservation(observation)
 	persisted := &persistedTracker{}
 	var tail *unrootedTail // classic replay passes a typed nil through the interface
-	got, err := adoptLocalLeaderBlock(block, tail, NewTransactionStatusCache(), persisted)
+	got, err := adoptLocalLeaderOrReplay(block, tail, NewTransactionStatusCache(), persisted, true)
 	require.NoError(t, err)
 	require.Same(t, slotCtx, got)
 	require.Equal(t, uint64(150), got.TransactionCounts.ComputeUnits, "adoption retains actual producer execution work")
@@ -77,6 +81,17 @@ func TestAdoptLocalLeaderBlockUsesProducerSlotCtx(t *testing.T) {
 
 	_, ok = TakeLocalLeaderCommit(20)
 	require.False(t, ok, "adopt must consume the registered SlotCtx")
+
+	recovered := *block // the encoded block survives removal of its producer bank
+	got, err = adoptLocalLeaderOrReplay(&recovered, tail, nil, persisted, true)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.False(t, recovered.FromLocalProduction)
+	require.NoError(t, distributeBlockTxFees(nil, &recovered, new(fees.TxFeeInfoAccumulator)))
+	economics, _ := recovered.SelectedEconomicsFor(20, recovered.AlpenglowBlockID, recovered.ExpectedBankhash, 0)
+	require.Equal(t, b.SelectedEconomics{FeesKnown: true, FeeBurnKnown: true}, economics)
+	producer, _ := block.SelectedEconomicsFor(20, block.AlpenglowBlockID, block.ExpectedBankhash, 0)
+	require.Equal(t, b.SelectedEconomics{NativeCostKnown: true, NativeCost: cost}, producer)
 }
 
 func TestAdoptLocalLeaderBlockFailsClosedWithoutCommit(t *testing.T) {
@@ -85,6 +100,11 @@ func TestAdoptLocalLeaderBlockFailsClosedWithoutCommit(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "missing producer SlotCtx")
 	require.ErrorIs(t, err, ErrLocalLeaderCommitMissing)
+	disabled := &b.Block{Slot: 3, FromLocalProduction: true}
+	_, err = adoptLocalLeaderOrReplay(disabled, nil, nil, nil, false)
+	require.NoError(t, err)
+	_, enabled := disabled.SelectedEconomics()
+	require.False(t, enabled)
 }
 
 func TestAdoptLocalLeaderBlockFailsClosedWithoutBankSysvars(t *testing.T) {

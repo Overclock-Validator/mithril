@@ -1820,6 +1820,21 @@ func settleFoldsAtCapacity(
 	return tail.OverCap()
 }
 
+func adoptLocalLeaderOrReplay(block *b.Block, tail unrootedState, statuses *TransactionStatusCache, persisted *persistedTracker, captureSelected bool) (*sealevel.SlotCtx, error) {
+	slotCtx, err := adoptLocalLeaderBlock(block, tail, statuses, persisted)
+	if !errors.Is(err, ErrLocalLeaderCommitMissing) && !errors.Is(err, ErrLocalLeaderCommitMismatch) {
+		return slotCtx, err
+	}
+	// Fork recovery can leave the encoded block without its producer bank.
+	// Its verified replay owns a fresh fee observation and no producer cost.
+	mlog.Log.Infof("local block %d requires verified replay after fork recovery: %v", block.Slot, err)
+	block.FromLocalProduction = false
+	if captureSelected {
+		block.EnableSelectedEconomics()
+	}
+	return nil, nil
+}
+
 func ReplayBlocks(
 	ctx context.Context,
 	acctsDb *accountsdb.AccountsDb,
@@ -3620,15 +3635,7 @@ func ReplayBlocks(
 		}
 		if block.FromLocalProduction {
 			streamer.discardSlot(block.Slot, "local_production")
-			lastSlotCtx, err = adoptLocalLeaderBlock(block, unrootedTailState, transactionStatuses, persistedHashes)
-			if errors.Is(err, ErrLocalLeaderCommitMissing) || errors.Is(err, ErrLocalLeaderCommitMismatch) {
-				// A fork switch clears producer banks, while reception retains
-				// their encoded blocks. Verify/re-execute those blocks normally.
-				// Both sentinels are returned before any replay-state mutation.
-				mlog.Log.Infof("local block %d requires verified replay after fork recovery: %v", block.Slot, err)
-				block.FromLocalProduction = false
-				err = nil
-			}
+			lastSlotCtx, err = adoptLocalLeaderOrReplay(block, unrootedTailState, transactionStatuses, persistedHashes, certificateOutcomes != nil && certificateOutcomes.selectedOwner != nil)
 		}
 		if !block.FromLocalProduction {
 			// A stream open on this slot finishes the block on its speculative

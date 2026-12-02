@@ -196,6 +196,17 @@ def summary(label, keys, values, unit):
     return {**counts, "median" + unit: med, "q1" + unit: q1, "q3" + unit: q3}
 
 
+def withhold_sparse_facility_breadth(cohorts):
+    facility = cohorts.get("facility")
+    if not facility or facility.get("medianBreadthPct") is None:
+        return False
+    measured = facility.get("breadthMeasured")
+    if type(measured) is int and measured >= FACILITY_MIN:
+        return False
+    facility["medianBreadthPct"] = None
+    return True
+
+
 def verified_facilities(mapping, epoch, admitted, identity_counts):
     if mapping is None:
         return {}
@@ -335,6 +346,8 @@ def compare(epoch, vote, timing, roster, facts, mapping=None, facility_context=N
                 cohort["scopeKey"] = geo_groups[name][0][0]
             if name != "facility" or cohort["measured"] >= FACILITY_MIN:
                 result[name] = cohort
+        if unit == "Ms":
+            withhold_sparse_facility_breadth(result)
         return result
 
     fast = None
@@ -517,12 +530,19 @@ def run(args):
             mapping, map_digest = read_data(args.facility_map)
     finally:
         # Withdraw revoked private evidence before any upstream call, including on an outage.
-        if saved and (not map_digest or map_digest != state.get("map")):
-            redacted = [withdraw_facility(r) for r in [saved] + saved.get("history", [])
-                        if r.get("available", True)]
-            if any(redacted):
-                state = {}
-                fingerprint = publish(args.output, saved, fingerprint)
+        if saved:
+            same_map = bool(map_digest and map_digest == state.get("map"))
+            changed = False
+            for row in [saved] + saved.get("history", []):
+                if row.get("available", True):
+                    if same_map:
+                        changed |= withhold_sparse_facility_breadth(row["cohorts"])
+                    else:
+                        changed |= withdraw_facility(row)
+            if changed:
+                if not same_map:
+                    state = {}
+                fingerprint = publish(args.output, saved, fingerprint, state)
     if automatic:
         published, _ = read_data("https://api.trillium.so/epoch_data/")
         if not isinstance(published, list) or not 1 <= len(published) <= 10 or any(

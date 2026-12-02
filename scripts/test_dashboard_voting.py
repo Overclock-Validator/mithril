@@ -149,6 +149,10 @@ class CompletedEpoch(TestCase):
         snapshot = self.view(mapping=mapping)
         self.assertIsNone(snapshot["cohorts"]["city"])
         self.assertEqual(snapshot["cohorts"]["facility"]["measured"], 5)
+        self.assertEqual(snapshot["cohorts"]["facility"]["medianBreadthPct"], 0.76)
+        self.t[1]["votor_delivery_breadth"] = None
+        sparse = self.view(mapping=mapping)["cohorts"]["facility"]
+        self.assertEqual((sparse["measured"], sparse["breadthMeasured"], sparse["medianBreadthPct"]), (5, 4, None))
         for private in ("private-building", "private-evidence", "100-US", key(2), key(12)):
             self.assertNotIn(private, json.dumps(snapshot))
         mapping["records"].pop()
@@ -258,10 +262,22 @@ class CompletedEpoch(TestCase):
                 self.assertNotIn(b"site-a", output.read_bytes())
                 self.assertLessEqual(len(output.read_bytes()), 16384)
                 self.assertEqual(app.state_path(output).stat().st_mode & 0o777, 0o600)
+                # An older importer may have published a sparse breadth for a retained epoch.
+                saved, fingerprint, _ = app.read_cache(output)
+                state = app.read_state(output, fingerprint)
+                facility = saved["history"][1]["cohorts"]["facility"]
+                facility.update(breadthMeasured=1, medianBreadthPct=0.76)
+                app.publish(output, saved, fingerprint, state)
+                with mock.patch.object(app, "fetch_epoch", side_effect=OSError("archive unavailable")):
+                    with self.assertRaises(OSError):
+                        app.run(args)
+                qualified = json.loads(output.read_bytes())
+                self.assertIsNone(qualified["history"][1]["cohorts"]["facility"]["medianBreadthPct"])
+                self.assertEqual(qualified["cohorts"]["facility"], final["cohorts"]["facility"])
                 advertised = 1101
                 app.run(args)
                 retained = json.loads(output.read_bytes())
-                self.assertEqual(retained, final)
+                self.assertEqual(retained, qualified)
                 self.assertIsNotNone(retained["history"][1]["fastCertificateBounds"]["cohorts"]["facility"])
                 self.assertIsNotNone(retained["fastCertificates"]["cohorts"]["facility"])
                 with mock.patch.object(app, "read_data", side_effect=OSError("unavailable")):

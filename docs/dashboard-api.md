@@ -321,8 +321,10 @@ owned by the node's user. Use a trusted parent path, not a directory writable by
 other accounts. Graceful shutdown removes its socket. After an unclean node exit
 (for example SIGKILL or an out-of-memory kill), the next start replaces the old
 socket only if it is owned by the node's user and nothing accepts connections on
-it; any other existing path is left in place and the feed stays off. A feed setup
-failure is logged and does not stop the node.
+it. The node uses a private `<socket>.lock` file alongside the socket to exclude
+another feed owner. Leave that file in place while a node is running or starting.
+Any other existing socket path is left in place and the feed stays off. A feed
+setup failure is logged and does not stop the node.
 
 The feed serves one request per connection, with at most four concurrent
 connections. The basic feed allows four connections per second (burst four).
@@ -704,7 +706,8 @@ The New York and Frankfurt metro comparisons cover specific sets of localities.
 
 An exact data-center comparison requires a private, dated record of the
 watched vote account and at least five measured peers at the same physical
-facility. Set the optional `VOTING_FACILITY_MAP` in the same environment file to
+facility for each statistic, including delivery breadth. Set the optional
+`VOTING_FACILITY_MAP` in the same environment file to
 the absolute path of a map readable by the collector. For example, place the
 map under `/etc/mithril-dashboard`, owned by `mithril-dashboard-collect` with
 mode `0400`. Keep it outside the web root and voting state directory. Only
