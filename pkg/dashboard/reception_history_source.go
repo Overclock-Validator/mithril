@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gagliardetto/solana-go"
 	"golang.org/x/time/rate"
 )
 
@@ -37,11 +38,14 @@ type ReceptionHistoryCapture struct {
 
 // ReceptionHistorySampler provides only bounded in-memory copies and one-body
 // lookups. ChunkBody must check the complete recording binding before reading.
-// Neither callback may do I/O or wait for progress. The Feed owns their single
-// preparation caller and joins it on Close; HTTP never calls either callback.
+// The Feed owns the single preparation caller of Metadata and ChunkBody and
+// joins it on Close. BlockRoots is optional and serves one detached, bounded
+// lookup under the HTTP admission limit. No callback may do I/O or wait for
+// progress.
 type ReceptionHistorySampler struct {
-	Metadata  func() (ReceptionHistoryCapture, error)
-	ChunkBody func(ReceptionRecordingBinding, ReceptionChunkDescriptor) (string, bool)
+	Metadata   func() (ReceptionHistoryCapture, error)
+	ChunkBody  func(ReceptionRecordingBinding, ReceptionChunkDescriptor) (string, bool)
+	BlockRoots func(ReceptionRecordingBinding, uint64, solana.Hash) (ReceptionBlockRoots, bool)
 }
 
 type receptionHistoryGate struct {
@@ -442,6 +446,8 @@ type receptionHistoryRequest struct {
 	kind, recording, digest, metadataKind string
 	page                                  int
 	after                                 uint64
+	slot                                  uint64
+	blockID                               solana.Hash
 }
 
 func parseReceptionHistoryRequest(r *http.Request) (receptionHistoryRequest, int) {
@@ -473,6 +479,11 @@ func parseReceptionHistoryRequest(r *http.Request) (receptionHistoryRequest, int
 	case q.kind == "chunk" && len(parts) == 4 && r.URL.RawQuery == "" && validHeldScheduleDigest(parts[3]):
 		q.digest = parts[3]
 		return q, 0
+	case q.kind == "block" && len(parts) == 5 && r.URL.RawQuery == "":
+		if slot, id, ok := receptionBlockTarget(parts[3], parts[4]); ok {
+			q.slot, q.blockID = slot, id
+			return q, 0
+		}
 	case q.kind == "metadata" && len(parts) == 6 && r.URL.RawQuery == "" && validHeldScheduleDigest(parts[3]):
 		kind := receptionKindIndex(parts[4])
 		page, err := strconv.ParseUint(parts[5], 10, 8)
@@ -482,6 +493,15 @@ func parseReceptionHistoryRequest(r *http.Request) (receptionHistoryRequest, int
 		}
 	}
 	return q, http.StatusBadRequest
+}
+
+func receptionBlockTarget(slot, id string) (uint64, solana.Hash, bool) {
+	n, err := strconv.ParseUint(slot, 10, 64)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != slot || len(id) < 32 || len(id) > 44 {
+		return 0, solana.Hash{}, false
+	}
+	hash, err := solana.HashFromBase58(id)
+	return n, hash, err == nil && hash != (solana.Hash{}) && hash.String() == id
 }
 
 type receptionHistoryReply struct {
@@ -502,13 +522,14 @@ type receptionHistorySelection struct {
 	bounds     ReceptionSequenceBounds
 	next       *uint64
 	index      *ReceptionHistoryIndex
+	binding    *ReceptionRecordingBinding
 }
 
 func receptionHistoryReason(reason string) string {
 	switch reason {
 	case context.Canceled.Error(), context.DeadlineExceeded.Error():
 		return "source_unavailable"
-	case "invalid_request", "rate_limited", "query_budget", "binding_changed", "cache_gap", "metadata_expired", "chunk_unavailable", "waiting_source", "source_invalid", "source_unavailable", "source_time_invalid", "status_stale", "response_limit":
+	case "invalid_request", "rate_limited", "binding_changed", "cache_gap", "metadata_expired", "chunk_unavailable", "block_unavailable", "waiting_source", "source_invalid", "source_unavailable", "source_time_invalid", "status_stale", "response_limit":
 		return reason
 	default:
 		return "source_invalid"
@@ -538,6 +559,9 @@ func (s *receptionHistorySource) reply(q receptionHistoryRequest, now time.Time)
 	s.mu.RUnlock()
 	if selected.reason != "" {
 		return receptionHistoryError(selected.reply.status, selected.reason, selected.id, selected.bounds, selected.next)
+	}
+	if selected.binding != nil {
+		return s.blockRootsReply(q, selected)
 	}
 	if selected.index != nil {
 		body, err := PrepareReceptionHistoryIndex(*selected.index)
@@ -574,6 +598,21 @@ func (s *receptionHistorySource) selectReply(q receptionHistoryRequest, now time
 		return out
 	}
 	switch q.kind {
+	case "block":
+		remaining := s.freshUntil.Sub(now).Milliseconds()
+		if s.last.State != "fresh" || s.failure != "" || !s.gate.fresh(now) || remaining < 1 ||
+			remaining > receptionHistoryFreshFor.Milliseconds() {
+			out.reply.status, out.reason = http.StatusServiceUnavailable, "status_stale"
+			return out
+		}
+		if s.sample.BlockRoots == nil {
+			out.reply.status, out.reason = http.StatusConflict, "block_unavailable"
+			return out
+		}
+		binding := s.last.Binding
+		out.binding = &binding
+		out.reply.expires, out.reply.remaining = s.freshUntil, remaining
+		return out
 	case "index":
 		if gap || len(index.Chunks) == 0 && q.after < s.cursor {
 			if len(index.Chunks) != 0 {
@@ -643,6 +682,9 @@ func (s *receptionHistorySource) admitReply(reply receptionHistoryReply, now tim
 	if !reply.expires.IsZero() {
 		remaining := reply.expires.Sub(now).Milliseconds()
 		if reply.remaining == 0 || !fresh || remaining < 1 || remaining > receptionHistoryFreshFor.Milliseconds() {
+			if reply.stale == "" {
+				return receptionHistoryError(http.StatusServiceUnavailable, "status_stale", reply.recording, ReceptionSequenceBounds{}, nil)
+			}
 			reply.body, reply.remaining = reply.stale, 0
 		} else {
 			reply.remaining = remaining

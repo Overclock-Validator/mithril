@@ -2,8 +2,51 @@ package dashboard
 
 import (
 	"math"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
+
+const compactionWaitHeader = "Mithril-Compaction-Wait"
+
+// The ID identifies one armed worker timer within a node run. Each receiver
+// anchors the reported duration to its own monotonic request start.
+type compactionWait struct {
+	id    uint64
+	until time.Time
+}
+
+func readCompactionWait(header http.Header, started time.Time) compactionWait {
+	values := header.Values(compactionWaitHeader)
+	if len(values) != 1 || len(values[0]) > 34 {
+		return compactionWait{}
+	}
+	idText, millisecondsText, found := strings.Cut(values[0], ",")
+	id, idErr := strconv.ParseUint(idText, 10, 64)
+	ms, msErr := strconv.ParseUint(millisecondsText, 10, 64)
+	if !found || idErr != nil || msErr != nil || id == 0 || ms == 0 || ms > uint64(math.MaxInt64/int64(time.Millisecond)) ||
+		idText != strconv.FormatUint(id, 10) || millisecondsText != strconv.FormatUint(ms, 10) {
+		return compactionWait{}
+	}
+	return compactionWait{id: id, until: started.Add(time.Duration(ms) * time.Millisecond)}
+}
+
+func (w compactionWait) admit(next compactionWait, repeated bool) compactionWait {
+	if next.id == 0 || repeated && w.id != next.id {
+		return compactionWait{id: w.id}
+	}
+	if next.id == w.id && (w.until.IsZero() || w.until.Before(next.until)) {
+		return w
+	}
+	return next
+}
+
+func (w compactionWait) writeHeader(header http.Header, now time.Time) {
+	if ms := w.until.Sub(now).Milliseconds(); w.id != 0 && ms > 0 {
+		header.Set(compactionWaitHeader, strconv.FormatUint(w.id, 10)+","+strconv.FormatInt(ms, 10))
+	}
+}
 
 // Compaction records configuration and one historical returned worker cycle.
 // Enabled means configured, not that the worker is currently running or healthy.

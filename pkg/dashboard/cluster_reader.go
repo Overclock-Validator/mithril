@@ -23,7 +23,6 @@ import (
 )
 
 const clusterPageSize = 9
-const clusterVersionLimit = 16
 const clusterRemainingHeader = "Mithril-Cluster-Remaining-Milliseconds"
 
 type clusterRoute uint8
@@ -31,8 +30,6 @@ type clusterRoute uint8
 const (
 	clusterDirectoryRoute clusterRoute = iota
 	clusterMapRoute
-	clusterVersionsRoute
-	clusterPerformanceHistoryRoute
 )
 
 type clusterMetadata struct {
@@ -86,34 +83,13 @@ type clusterMap struct {
 	RPCNodes  *cluster.RPCNodes `json:"rpc_nodes,omitempty"`
 }
 
-type clusterVersion struct {
-	Version string `json:"version"`
-	Rows    int    `json:"rows"`
-}
-
-type clusterVersions struct {
-	clusterMetadata
-	TotalRows   int              `json:"total_rows"`
-	SourceRows  int              `json:"source_rows"`
-	UnknownRows int              `json:"unknown_rows"`
-	OtherRows   int              `json:"other_rows"`
-	Versions    []clusterVersion `json:"versions"`
-}
-
-type clusterPerformanceHistory struct {
-	clusterMetadata
-	History []cluster.RPCPerformance `json:"rpc_performance_history,omitempty"`
-}
-
 type clusterView struct {
-	metadata               clusterMetadata
-	pollStarted            time.Time
-	leaseStarted           time.Time
-	rows                   []cluster.Validator
-	orders                 map[string][]int
-	mapJSON                []byte
-	versionsJSON           []byte
-	performanceHistoryJSON []byte
+	metadata     clusterMetadata
+	pollStarted  time.Time
+	leaseStarted time.Time
+	rows         []cluster.Validator
+	orders       map[string][]int
+	mapJSON      []byte
 }
 
 // clusterReader consumes a separately collected public file. Neither a viewer
@@ -218,10 +194,11 @@ func projectClusterAnchored(snapshot *cluster.Snapshot, generation, state, reaso
 		v.metadata.Profile, v.metadata.Network = snapshot.Profile, snapshot.Network
 		// Keep the monotonic clock while accounting for age at the start of the poll.
 		includeAge := func(source time.Time) {
-			if age := now.Sub(source); age > 0 {
-				if start := now.Add(-age); start.Before(v.leaseStarted) {
-					v.leaseStarted = start
-				}
+			age := now.Sub(source)
+			if age < -5*time.Second {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-cluster.MaxAge))
+			} else if age > 0 {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-age))
 			}
 		}
 		includeAge(snapshot.CapturedAt)
@@ -237,29 +214,35 @@ func projectClusterAnchored(snapshot *cluster.Snapshot, generation, state, reaso
 					p.State, p.Reason = "unavailable", "not_collected"
 				}
 			}
-			if p.State == "fresh" && (state != "fresh" || p.SourceAt == nil || now.Sub(*p.SourceAt) > cluster.MaxAge || p.SourceAt.After(now.Add(5*time.Second)) || now.Sub(p.CapturedAt) > cluster.MaxAge || p.CapturedAt.After(now.Add(5*time.Second))) {
-				p.State = "stale"
+			if p.State != "fresh" {
+				continue
 			}
-			if p.State == "fresh" {
-				includeAge(p.CapturedAt)
-				includeAge(*p.SourceAt)
-				if p.ID == "rpc" {
-					if observed := snapshot.RPCNodes; observed != nil && !observed.ObservedAt.IsZero() && !observed.ObservedAt.After(now) && now.Sub(observed.ObservedAt) <= cluster.MaxAge {
-						rpcNodes = observed
-						includeAge(observed.ObservedAt)
-					}
-					if snapshot.Performance != nil {
-						includeAge(snapshot.Performance.ObservedAt)
-					}
-					for _, sample := range snapshot.PerformanceHistory {
-						includeAge(sample.ObservedAt)
-					}
+			// The projection still carries facts from this originally fresh provider.
+			// Marking it stale cannot renew the lease on those facts.
+			if p.SourceAt == nil || p.SourceAt.After(now.Add(5*time.Second)) || p.CapturedAt.After(now.Add(5*time.Second)) {
+				v.leaseStarted = minTime(v.leaseStarted, now.Add(-cluster.MaxAge))
+				p.State = "stale"
+				continue
+			}
+			includeAge(p.CapturedAt)
+			includeAge(*p.SourceAt)
+			if state != "fresh" || now.Sub(*p.SourceAt) > cluster.MaxAge || now.Sub(p.CapturedAt) > cluster.MaxAge {
+				p.State = "stale"
+				continue
+			}
+			if p.ID == "rpc" {
+				if observed := snapshot.RPCNodes; observed != nil && !observed.ObservedAt.IsZero() && !observed.ObservedAt.After(now) && now.Sub(observed.ObservedAt) <= cluster.MaxAge {
+					rpcNodes = observed
+					includeAge(observed.ObservedAt)
 				}
-				if p.ID == "titan" {
-					for _, row := range v.rows {
-						for _, window := range row.Inclusion {
-							includeAge(window.LastObservedAt)
-						}
+				if snapshot.Performance != nil {
+					includeAge(snapshot.Performance.ObservedAt)
+				}
+			}
+			if p.ID == "titan" {
+				for _, row := range v.rows {
+					for _, window := range row.Inclusion {
+						includeAge(window.LastObservedAt)
 					}
 				}
 			}
@@ -368,40 +351,6 @@ func projectClusterAnchored(snapshot *cluster.Snapshot, generation, state, reaso
 	slices.SortFunc(mapValue.Countries, func(a, b clusterCountry) int { return strings.Compare(a.Code, b.Code) })
 	v.mapJSON, _ = json.Marshal(mapValue)
 
-	versions := clusterVersions{clusterMetadata: v.metadata, TotalRows: len(v.rows), Versions: []clusterVersion{}}
-	versionCounts := make(map[string]int)
-	for _, row := range v.rows {
-		if row.DirectorySource != "solstat" && row.DirectorySource != "rpc" {
-			continue
-		}
-		versions.SourceRows++
-		if row.Version == "" {
-			versions.UnknownRows++
-		} else {
-			versionCounts[row.Version]++
-		}
-	}
-	for version, rows := range versionCounts {
-		versions.Versions = append(versions.Versions, clusterVersion{Version: version, Rows: rows})
-	}
-	slices.SortFunc(versions.Versions, func(a, b clusterVersion) int {
-		if a.Rows != b.Rows {
-			return b.Rows - a.Rows
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
-	if len(versions.Versions) > clusterVersionLimit {
-		for _, item := range versions.Versions[clusterVersionLimit:] {
-			versions.OtherRows += item.Rows
-		}
-		versions.Versions = versions.Versions[:clusterVersionLimit]
-	}
-	v.versionsJSON, _ = json.Marshal(versions)
-	performance := clusterPerformanceHistory{clusterMetadata: v.metadata}
-	if snapshot != nil {
-		performance.History = snapshot.PerformanceHistory
-	}
-	v.performanceHistoryJSON, _ = json.Marshal(performance)
 	return v
 }
 
@@ -451,10 +400,6 @@ func (c *clusterReader) handler(allowed func(*http.Request) bool, route clusterR
 		var body []byte
 		if route == clusterMapRoute {
 			body = view.mapJSON
-		} else if route == clusterVersionsRoute {
-			body = view.versionsJSON
-		} else if route == clusterPerformanceHistoryRoute {
-			body = view.performanceHistoryJSON
 		} else {
 			order := q.Get("order")
 			if order == "" {

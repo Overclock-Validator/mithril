@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -126,6 +127,17 @@ func TestHeldScheduleReaderMaximumDatasetRealUnixTransfer(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code)
 	require.Equal(t, p.body, response.Body.String())
 	require.LessOrEqual(t, response.Body.Len(), MaxHeldScheduleDataBytes)
+	body := response.Body.Bytes()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &fields))
+	require.Len(t, fields, 12)
+	var decoded HeldScheduleData
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	require.Equal(t, d.Current.StakeSet, decoded.Current.StakeSet)
+	require.Equal(t, d.Next.StakeSet, decoded.Next.StakeSet)
+	require.Less(t, len(p.digest)+len(p.binding.RunID)+len(p.nextReason), 4096)
+	_, err := decodeHeldScheduleData(bytes.Repeat([]byte{' '}, MaxHeldScheduleDataBytes+1))
+	require.Error(t, err)
 	first := r.latest.Load()
 	r.collect(context.Background())
 	require.Same(t, first.data, r.latest.Load().data)

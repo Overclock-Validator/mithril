@@ -378,11 +378,3 @@ func TestCgroupParserBoundaries(t *testing.T) {
 		t.Fatalf("oversized scope was accepted or contaminated other scopes: %+v", got)
 	}
 }
-
-func BenchmarkCgroupDisabled(b *testing.B) {
-	var sampler *CgroupSampler
-	b.ReportAllocs()
-	for b.Loop() {
-		sampler.Sample()
-	}
-}

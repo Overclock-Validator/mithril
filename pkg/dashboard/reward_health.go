@@ -34,7 +34,7 @@ type RewardHealth struct {
 }
 
 // PublicRewardHealth is identity-bound settled evidence, not node currentness.
-// The mature-target window differs from FD's replay-frontier-minus-128 policy.
+// The window covers at most 128 mature targets ending eight slots before Through.
 type PublicRewardHealth struct {
 	PublicObservation
 	Provenance       string              `json:"provenance"`

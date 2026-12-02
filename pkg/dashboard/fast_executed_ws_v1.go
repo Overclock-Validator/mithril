@@ -101,11 +101,7 @@ func fastExecutedV2Envelope(challenge fastExecutedChallenge, ttl, sourceTTL int6
 	return append(body[:len(body)-1], []byte(`,"source_expires_after_challenge_ms":`+strconv.FormatInt(sourceTTL, 10)+`}`)...)
 }
 
-// writeFastExecutedV1 has one Gorilla writer. Its watcher uses only concurrent-safe Close.
-func writeFastExecutedV1(ctx context.Context, conn *websocket.Conn, c *collector, challenge fastExecutedChallenge, p *fastExecutedPublication) (*fastExecutedPublication, time.Time, bool) {
-	return writeFastExecutedV2(ctx, conn, c, challenge, p, false)
-}
-
+// Gorilla has one writer. The watcher uses only concurrent-safe Close.
 func writeFastExecutedV2(ctx context.Context, conn *websocket.Conn, c *collector, challenge fastExecutedChallenge, p *fastExecutedPublication, separate bool) (*fastExecutedPublication, time.Time, bool) {
 	now := time.Now()
 	if now.Before(challenge.receivedAt) || !challenge.receivedAt.Add(fastExecutedV1AnchorFor).After(now) {

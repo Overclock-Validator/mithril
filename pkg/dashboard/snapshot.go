@@ -56,6 +56,8 @@ type Snapshot struct {
 	SnapshotArchive    *SnapshotArchive    `json:"snapshot_archive,omitempty"`
 	IncrementalArchive *IncrementalArchive `json:"incremental_archive,omitempty"`
 	SnapshotShardFlush *SnapshotShardFlush `json:"snapshot_shard_flush,omitempty"`
+	// CompactionWaitUntil is local to the in-process feed and retains its monotonic clock.
+	CompactionWaitUntil time.Time `json:"-"`
 }
 
 // BlockSource describes local input progress, not completed replay or tip lag.
@@ -354,6 +356,8 @@ type CompletedBlock struct {
 	ComputeUnits     uint64    `json:"compute_units,string"`
 	ExecutionSeconds float64   `json:"execution_seconds"`
 	WaitSeconds      float64   `json:"wait_seconds"`
+
+	ParentCompletionIntervalMilliseconds uint64 `json:"parent_completion_interval_ms,string,omitempty"`
 }
 
 // Runtime comes from the node's existing ten-second diagnostics sampler.

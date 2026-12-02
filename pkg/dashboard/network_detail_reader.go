@@ -379,10 +379,29 @@ func (r *networkDetailReader) serveHTTP(w http.ResponseWriter, request *http.Req
 	if reply.status == http.StatusOK && reply.remainingMilliseconds > 0 {
 		w.Header().Set(replayDetailRemainingHeader, strconv.FormatInt(reply.remainingMilliseconds, 10))
 	}
+	var sendUntil time.Time
+	if reply.remainingMilliseconds > 0 && reply.family != nil && reply.family.node != nil &&
+		request.Header.Get(networkGossipSendWindowHeader) == "1" {
+		window := reply.family.node.gossipSend
+		remaining := min(reply.remainingMilliseconds, time.Until(window.freshUntil).Milliseconds())
+		if remaining > 0 && window.member != "" {
+			target := &reply.body
+			if reply.tail != "" {
+				target = &reply.tail
+			}
+			if len(reply.body)+len(reply.tail)+len(window.member) <= MaxNetworkDetailBytes &&
+				len(*target) > 0 && (*target)[len(*target)-1] == '}' {
+				*target = (*target)[:len(*target)-1] + window.member + "}"
+				sendUntil = window.freshUntil
+				w.Header().Set(networkGossipSendRemainingHeader, strconv.FormatInt(remaining, 10))
+			}
+		}
+	}
 	w.WriteHeader(reply.status)
 	if _, err := io.WriteString(w, reply.body); err == nil && reply.tail != "" {
 		if remaining, ok := r.admit(reply); !ok || remaining.Milliseconds() < 1 ||
-			reply.remainingMilliseconds > 0 && !reply.family.sourceFreshUntil.After(time.Now()) {
+			reply.remainingMilliseconds > 0 && !reply.family.sourceFreshUntil.After(time.Now()) ||
+			!sendUntil.IsZero() && !sendUntil.After(time.Now()) {
 			panic(http.ErrAbortHandler)
 		}
 		_, _ = io.WriteString(w, reply.tail)

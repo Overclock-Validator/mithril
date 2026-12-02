@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 func localPeerLifecycleStatus(d LocalPeerDetail) Snapshot {
@@ -295,4 +298,362 @@ func TestLocalPeerReaderGenerationLeaseAndBindingRealUnix(t *testing.T) {
 	r.serveHTTP(w, httptest.NewRequest("GET", localPeerPublicPath, nil))
 	require.Equal(t, 503, w.Code)
 	require.Empty(t, w.Header().Get(replayDetailRemainingHeader))
+}
+
+// The actual Feed worker and Unix transport are used. Reader collection is
+// explicit, as in other detail integration tests, not an accelerated timer.
+func TestLocalPeerRealFeedPublicReaderBothRoles(t *testing.T) {
+	for _, role := range []string{"validator", "verifying"} {
+		t.Run(role, func(t *testing.T) {
+			ctx := context.Background()
+			path := socketPath(t)
+			var samples atomic.Int64
+			open := func(run string) (*Feed, *PreparedLocalPeers, time.Time) {
+				t.Helper()
+				now := time.Now()
+				snapshot := testSnapshot(now.UTC())
+				snapshot.Mode, snapshot.RunID = role, run
+				d := localPeerTestDetail(1)
+				d.Rows[0].Identity = (solana.PublicKey{255, 1}).String()
+				d.Limited, d.CountersSaturated = false, false
+				d.AcceptedAdverts, d.RetainedAdverts, d.CapacityRefusals = 1, 1, 0
+				snapshot.GenesisHash = d.Binding.GenesisHash
+				d.Binding = NodeNetworkBinding{RunID: run, NodeStartedAt: snapshot.StartedAt, GenesisHash: snapshot.GenesisHash}
+				d.ClientGeneration, d.RunGeneration = 1, 1
+				d.ClientStartedAt, d.RunStartedAt = snapshot.StartedAt, snapshot.StartedAt
+				d.CapturedAt, d.SampledAt, d.Rows[0].ObservedAt = now.UTC(), now.UTC(), now.UTC()
+				prepared, err := PrepareLocalPeers(d)
+				require.NoError(t, err)
+				until := now.Add(20 * time.Second)
+				feed, err := ListenFeedWithDetails(ctx, path, "", func() Snapshot { return snapshot }, DetailSamplers{
+					LocalPeers: func(time.Time) (LocalPeerCapture, error) {
+						samples.Add(1)
+						return LocalPeerCapture{Data: prepared, FreshUntil: until}, nil
+					},
+				})
+				require.NoError(t, err)
+				t.Cleanup(feed.Close)
+				require.Eventually(t, func() bool {
+					p := feed.localPeers.latest.Load()
+					return p != nil && p.reason == ""
+				}, 2*time.Second, 5*time.Millisecond, "initial peer publication")
+				return feed, prepared, until
+			}
+			feed, prepared, until := open(role + "-first")
+			c := newCollector(path)
+			c.public, c.publicOptions = true, PublicOptions{LocalPeers: true}
+			t.Cleanup(c.client.CloseIdleConnections)
+			c.poll(ctx, time.Now().UTC())
+			var status PublicSnapshot
+			require.NoError(t, json.Unmarshal(c.latest.Load().publicJSON, &status))
+			require.Equal(t, "fresh", status.SourceState)
+			require.NotNil(t, status.Node)
+			require.Equal(t, role, status.Node.Mode)
+			r, err := newLocalPeerReader(c.client, &c.localPeerGate)
+			require.NoError(t, err)
+			r.admit = func(localPeerReply) (time.Duration, bool) { return time.Second, true }
+			t.Cleanup(r.client.CloseIdleConnections)
+			r.collect(ctx)
+			require.Nil(t, r.failure.Load())
+			require.NotNil(t, r.latest.Load())
+			require.False(t, r.latest.Load().freshUntil.After(until), "transport must not extend the original source lease")
+			request := func(suffix string, want int) *httptest.ResponseRecorder {
+				t.Helper()
+				var w *httptest.ResponseRecorder
+				// The real limiter remains enabled; it may pace the last assertion.
+				require.Eventually(t, func() bool {
+					w = httptest.NewRecorder()
+					r.serveHTTP(w, httptest.NewRequest(http.MethodGet, localPeerPublicPath+suffix, nil))
+					return w.Code != http.StatusTooManyRequests
+				}, 2*time.Second, 600*time.Millisecond)
+				require.Equal(t, want, w.Code, "public peer body: %s", w.Body.String())
+				return w
+			}
+			// Close joins the source worker. Until ordinary status is recollected,
+			// the reader may serve only its already-dated, unextended cached copy.
+			feed.Close()
+			before := samples.Load()
+			for range 2 {
+				w := request("", 200)
+				require.Equal(t, prepared.Body(), w.Body.String())
+				remaining, err := parseStorageDetailRemaining(w.Header().Get(replayDetailRemainingHeader))
+				require.NoError(t, err)
+				require.Positive(t, remaining)
+				require.LessOrEqual(t, remaining, 20*time.Second)
+			}
+			summary := request("?"+localPeerSummaryQuery, 200)
+			var got localPeerSummary
+			require.NoError(t, json.Unmarshal(summary.Body.Bytes(), &got))
+			require.Equal(t, "local_signed_contact_retention", got.Scope)
+			require.Equal(t, 1, got.UsedIdentities)
+			require.Equal(t, LocalPeerCapacity, got.CapacityIdentities)
+			require.Equal(t, role+"-first", got.Binding.RunID)
+			require.NotContains(t, summary.Body.String(), `"rows"`)
+			require.NotContains(t, summary.Body.String(), `"limited"`)
+			full, err := DecodeLocalPeers([]byte(prepared.Body()))
+			require.NoError(t, err)
+			require.NotContains(t, summary.Body.String(), full.Rows[0].Identity)
+			require.NotEmpty(t, summary.Header().Get(statusRemainingHeader))
+			require.NotEmpty(t, summary.Header().Get(replayDetailRemainingHeader))
+			invalid := request("?view=summary&view=summary", 400)
+			require.NotContains(t, invalid.Body.String(), `"rows"`)
+			require.Equal(t, before, samples.Load(), "viewers must not invoke the source sampler")
+			c.poll(ctx, time.Now().UTC())
+			r.collect(ctx)
+			lost := request("?"+localPeerSummaryQuery, 503)
+			require.Empty(t, lost.Header().Get(replayDetailRemainingHeader))
+			require.Contains(t, lost.Body.String(), "source_unavailable")
+
+			replacement, next, nextUntil := open(role + "-replacement")
+			c.poll(ctx, time.Now().UTC())
+			fenced := request("", 503)
+			require.Contains(t, fenced.Body.String(), "binding_changed")
+			require.Empty(t, fenced.Header().Get(replayDetailRemainingHeader))
+			r.collect(ctx)
+			require.Nil(t, r.failure.Load())
+			require.False(t, r.latest.Load().freshUntil.After(nextUntil))
+			replacement.Close()
+			before = samples.Load()
+			current := request("", 200)
+			require.Equal(t, next.Body(), current.Body.String())
+			require.NotEqual(t, prepared.Body(), current.Body.String())
+			require.Equal(t, before, samples.Load())
+		})
+	}
+}
+
+func TestLocalPeerStatusGateRecoveryAndABA(t *testing.T) {
+	detail := localPeerTestDetail(1)
+	prepared, err := PrepareLocalPeers(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := localPeerLifecycleStatus(detail)
+	var gate atomic.Pointer[localPeerGate]
+	setGate := func(snapshot Snapshot, epoch uint64) {
+		g := advanceLocalPeerStatusGate(gate.Load(), &snapshot, "", time.Now(), epoch)
+		gate.Store(&g)
+	}
+	setGate(status, 1)
+	var requests atomic.Int64
+	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set(replayDetailRemainingHeader, "30000")
+		_, _ = w.Write([]byte(prepared.Body()))
+	})
+	r, err := newLocalPeerReader(newCollector(path).client, &gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.client.CloseIdleConnections)
+	r.limit = rate.NewLimiter(100, 100)
+	r.admit = func(localPeerReply) (time.Duration, bool) { return time.Second, true }
+	r.collect(context.Background())
+	first := r.latest.Load()
+	if first == nil {
+		t.Fatal("initial peer capture unavailable")
+	}
+	request := func() *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.serveHTTP(w, httptest.NewRequest(http.MethodGet, localPeerPublicPath, nil))
+		return w
+	}
+	if request().Code != http.StatusOK {
+		t.Fatal("initial peer capture not served")
+	}
+	setGate(status, 2)
+	if request().Code != http.StatusServiceUnavailable || r.latest.Load() != first {
+		t.Fatal("same-binding recovery exposed an old-epoch peer capture")
+	}
+	r.collect(context.Background())
+	recovered := r.latest.Load()
+	if recovered == first || recovered.nodeEpoch != 2 || recovered.freshUntil.After(first.freshUntil) ||
+		request().Code != http.StatusOK {
+		t.Fatal("validated same capture did not recover under its original deadline")
+	}
+	other := status
+	other.RunID = "replacement-run"
+	setGate(other, 3)
+	setGate(status, 4)
+	if request().Code != http.StatusServiceUnavailable || requests.Load() != 2 {
+		t.Fatal("A to B to A exposed an old peer capture without a fetch")
+	}
+	r.collect(context.Background())
+	if current := r.latest.Load(); current.nodeEpoch != 4 || current.freshUntil.After(first.freshUntil) ||
+		requests.Load() != 3 || request().Code != http.StatusOK {
+		t.Fatal("A to B to A did not recover under the original lease")
+	}
+}
+
+func TestLocalPeerFinalAdmission(t *testing.T) {
+	setup := func(t *testing.T) (*collector, *localPeerReader) {
+		t.Helper()
+		now := time.Now()
+		detail := localPeerTestDetail(1)
+		prepared, err := PrepareLocalPeers(detail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &collector{clockOrigin: now}
+		snapshot := localPeerLifecycleStatus(detail)
+		gate := advanceLocalPeerStatusGate(nil, &snapshot, "", now, 1)
+		c.localPeerGate.Store(&gate)
+		r := &localPeerReader{gate: &c.localPeerGate, limit: rate.NewLimiter(100, 100), active: make(chan struct{}, 2)}
+		r.latest.Store(&localPeerPublication{body: prepared.Body(), binding: gate.binding,
+			nodeEpoch: gate.nodeEpoch, revision: gate.revision, freshUntil: now.Add(30 * time.Second)})
+		frame := &frameSet{freshUntil: now.Add(2 * time.Second), clockOrigin: now, clockUncertain: &c.clockUncertain}
+		frame.fence.nodeEpoch, frame.fence.families[statusPeers] = gate.nodeEpoch, gate.revision
+		c.latest.Store(frame)
+		r.admit = func(reply localPeerReply) (time.Duration, bool) { return c.admitLocalPeers(r, reply) }
+		return c, r
+	}
+	request := func(r *localPeerReader) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.serveHTTP(w, httptest.NewRequest(http.MethodGet, localPeerPublicPath, nil))
+		return w
+	}
+	t.Run("independent leases and nil admission", func(t *testing.T) {
+		_, r := setup(t)
+		w := request(r)
+		detail, detailErr := parseStorageDetailRemaining(w.Header().Get(replayDetailRemainingHeader))
+		statusMS, statusErr := strconv.ParseInt(w.Header().Get(statusRemainingHeader), 10, 64)
+		if w.Code != http.StatusOK || detailErr != nil || statusErr != nil || statusMS <= 0 ||
+			detail <= time.Duration(statusMS)*time.Millisecond {
+			t.Fatal("peer and parent status leases were not independent")
+		}
+		r.admit = nil
+		if request(r).Code != http.StatusServiceUnavailable {
+			t.Fatal("missing admission exposed peer data")
+		}
+	})
+	t.Run("failure after selection", func(t *testing.T) {
+		c, r := setup(t)
+		r.admit = func(reply localPeerReply) (time.Duration, bool) {
+			g := r.gate.Load()
+			r.failure.Store(&localPeerReaderFailure{binding: g.binding, nodeEpoch: g.nodeEpoch, revision: g.revision, reason: "source_unavailable"})
+			return c.admitLocalPeers(r, reply)
+		}
+		if w := request(r); w.Code != http.StatusServiceUnavailable || w.Header().Get(replayDetailRemainingHeader) != "" {
+			t.Fatal("late source failure exposed the selected peer data")
+		}
+	})
+	t.Run("capture expires after selection", func(t *testing.T) {
+		c, r := setup(t)
+		r.admit = func(reply localPeerReply) (time.Duration, bool) {
+			// Controlled test-only expiry after selection, without a sleep.
+			reply.publication.freshUntil = time.Now().Add(-time.Second)
+			return c.admitLocalPeers(r, reply)
+		}
+		if w := request(r); w.Code != http.StatusServiceUnavailable || w.Header().Get(replayDetailRemainingHeader) != "" {
+			t.Fatal("expired peer capture retained a freshness header")
+		}
+	})
+	t.Run("gate changes after selection", func(t *testing.T) {
+		c, r := setup(t)
+		r.admit = func(reply localPeerReply) (time.Duration, bool) {
+			gate := *r.gate.Load()
+			gate.nodeEpoch, gate.revision = 2, gate.revision+1
+			r.gate.Store(&gate)
+			return c.admitLocalPeers(r, reply)
+		}
+		if request(r).Code != http.StatusServiceUnavailable {
+			t.Fatal("changed gate admitted old peer data")
+		}
+	})
+	t.Run("parent status expired", func(t *testing.T) {
+		c, r := setup(t)
+		frame := *c.latest.Load()
+		frame.freshUntil = time.Now().Add(-time.Second)
+		c.latest.Store(&frame)
+		if w := request(r); w.Code != http.StatusServiceUnavailable || w.Header().Get(statusRemainingHeader) != "" {
+			t.Fatal("expired parent status admitted peer data")
+		}
+	})
+}
+
+func TestLocalPeerSummaryWithholdsIncompleteOrBadClock(t *testing.T) {
+	detail := localPeerTestDetail(0)
+	now := detail.SampledAt.Add(time.Second)
+	if got := prepareLocalPeerSummary(detail, now); got != "" {
+		t.Fatal("limited publication supplied capacity")
+	}
+	detail.Limited, detail.CountersSaturated = false, false
+	body := prepareLocalPeerSummary(detail, now)
+	var summary localPeerSummary
+	if body == "" || json.Unmarshal([]byte(body), &summary) != nil || summary.UsedIdentities != 0 ||
+		summary.CapacityIdentities != detail.Capacity {
+		t.Fatalf("measured empty capacity was lost: %s", body)
+	}
+	for _, at := range []time.Time{detail.SampledAt.Add(-2 * time.Second), detail.SampledAt.Add(NetworkDetailFreshFor)} {
+		if got := prepareLocalPeerSummary(detail, at); got != "" {
+			t.Fatal("future or expired summary supplied capacity")
+		}
+	}
+}
+
+func TestLocalPeerLimitedSummaryRequiresOptInAndLiveLeases(t *testing.T) {
+	d := localPeerTestDetail(2)
+	d.Rows = d.Rows[1:]
+	now := time.Now().UTC()
+	start := now.Add(-2 * time.Second)
+	d.Binding.NodeStartedAt, d.ClientStartedAt, d.RunStartedAt = start, start, start
+	d.CapturedAt, d.SampledAt, d.Rows[0].ObservedAt = now, now, now
+	d.CountersSaturated = false
+	d.AcceptedAdverts, d.RetainedAdverts, d.CapacityRefusals = 3, 1, 1
+	prepared, err := PrepareLocalPeers(d)
+	require.NoError(t, err)
+	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(replayDetailRemainingHeader, "15000")
+		_, _ = io.WriteString(w, prepared.Body())
+	})
+	var gate atomic.Pointer[localPeerGate]
+	status := localPeerLifecycleStatus(d)
+	g := advanceLocalPeerStatusGate(nil, &status, "", now, 1)
+	gate.Store(&g)
+	r, err := newLocalPeerReader(newCollector(path).client, &gate)
+	require.NoError(t, err)
+	t.Cleanup(r.client.CloseIdleConnections)
+	r.admit = func(localPeerReply) (time.Duration, bool) { return time.Second, true }
+	r.collect(context.Background())
+	require.Nil(t, r.failure.Load())
+	original := r.latest.Load().freshUntil
+	request := func(values ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, localPeerPublicPath+"?"+localPeerSummaryQuery, nil)
+		for _, value := range values {
+			req.Header.Add(localPeerLowerBoundHeader, value)
+		}
+		w := httptest.NewRecorder()
+		r.serveHTTP(w, req)
+		return w
+	}
+	require.Equal(t, http.StatusServiceUnavailable, request().Code)
+	require.Equal(t, http.StatusServiceUnavailable, request("1", "1").Code)
+	lower := request("1")
+	require.Equal(t, http.StatusOK, lower.Code)
+	var summary localPeerSummary
+	require.NoError(t, json.Unmarshal(lower.Body.Bytes(), &summary))
+	require.True(t, summary.Limited)
+	require.Equal(t, 1, summary.UsedIdentities)
+	require.Equal(t, LocalPeerCapacity, summary.CapacityIdentities)
+	bad := d
+	bad.RetainedAdverts = 0
+	require.Empty(t, prepareLocalPeerSummary(bad, now))
+	bad = d
+	bad.Rows = append([]LocalPeerRow(nil), d.Rows...)
+	bad.Rows[0].ObservedAt = now.Add(time.Second)
+	require.Empty(t, prepareLocalPeerSummary(bad, now))
+	require.NotContains(t, lower.Body.String(), d.Rows[0].Identity)
+	require.NotContains(t, lower.Body.String(), `"rows"`)
+	remaining, err := parseDetailRemaining(lower.Header().Get(replayDetailRemainingHeader), NetworkDetailFreshFor)
+	require.NoError(t, err)
+	require.Positive(t, remaining)
+	require.LessOrEqual(t, remaining, 15*time.Second)
+	require.Equal(t, "1000", lower.Header().Get(statusRemainingHeader))
+	r.collect(context.Background())
+	require.Equal(t, original, r.latest.Load().freshUntil)
+	r.admit = func(localPeerReply) (time.Duration, bool) { return 0, false }
+	lost := request("1")
+	require.Equal(t, http.StatusServiceUnavailable, lost.Code)
+	require.Empty(t, lost.Header().Get(replayDetailRemainingHeader))
 }

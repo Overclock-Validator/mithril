@@ -35,6 +35,7 @@ type frameSet struct {
 	safetyPublicJSON    []byte
 	advancedMessages    [][]byte
 	advancedPublicJSON  []byte
+	compactionWait      compactionWait
 	freshUntil          time.Time
 	lease               *statusFrameLease
 	safetyUnavailable   bool
@@ -207,6 +208,7 @@ type collector struct {
 	lastAcceptedAt   time.Time
 	lastAcceptedSum  [sha256.Size]byte
 	statusLeaseSeen  bool
+	compactionWait   compactionWait
 	statusLeaseEnd   time.Time
 	statusFreshEnd   time.Time
 	statusSampleEnd  time.Time
@@ -224,15 +226,11 @@ type collector struct {
 	expectedOrigin   string
 	throughput       Throughput // owned by the collection loop, never by viewers
 	resourceCPU      resourceCPURate
-	history          *historyService
 	external         *clusterReader
-	display          *nodeDisplayOwner
-	machine          *machineDetailReader
 	detailGate       atomic.Pointer[replayDetailGate]
 	fast             *fastExecutedReader
 	networkGate      atomic.Pointer[networkDetailGate]
 	cacheGate        atomic.Pointer[cacheDetailGate]
-	productionGate   atomic.Pointer[productionDetailGate]
 	storageGate      atomic.Pointer[storageDetailGate]
 	localPeerGate    atomic.Pointer[localPeerGate]
 	receptionGate    receptionReaderStatus
@@ -355,6 +353,14 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 				c.statusLeaseSeen, c.statusLeaseEnd = false, time.Time{}
 				c.statusFreshEnd = time.Time{}
 			}
+			if !sameStatusBinding(previous, &snapshot) {
+				c.compactionWait = compactionWait{}
+			}
+			var nextWait compactionWait
+			if hasLease && remaining > 0 && snapshot.Phase != "stopping" {
+				nextWait = readCompactionWait(response.Header, collectionStarted)
+			}
+			c.compactionWait = c.compactionWait.admit(nextWait, repeatedSample)
 			if hasLease {
 				observedLeaseEnd = collectionStarted.Add(remaining)
 				until := observedLeaseEnd
@@ -424,7 +430,7 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 	encoded, err := c.encode(c.last, state, now)
 	if err != nil {
 		c.tightenStatusLeases(receivedAt, receivedAt.Round(0), receivedAt)
-		// Projection/history growth must not leave an earlier fresh frame
+		// Projection growth must not leave an earlier fresh frame
 		// cached indefinitely. Drop this observation and its rate baseline,
 		// but keep the timestamp guard against older same-run samples.
 		c.last = nil
@@ -435,6 +441,9 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 		encoded.freshUntil = c.statusFreshEnd
 		encoded.clockOrigin, encoded.clockUncertain = c.clockOrigin, &c.clockUncertain
 		encoded.lease = candidateLease
+		if c.publicOptions.Resources {
+			encoded.compactionWait = c.compactionWait
+		}
 		if len(c.statusLeases) == 16 {
 			c.statusLeases[0].tighten(receivedAt, receivedAt.Round(0))
 			copy(c.statusLeases, c.statusLeases[1:])
@@ -442,13 +451,10 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 		}
 		c.statusLeases = append(c.statusLeases, encoded.lease)
 	}
-	if c.publicOptions.CacheDetails || c.publicOptions.NetworkDetails || c.publicOptions.ProductionDetails || c.publicOptions.StorageDetails || c.publicOptions.ReplayDetails || c.publicOptions.LocalPeers || c.publicOptions.MachineDetails || c.publicOptions.ReceptionHistory {
+	if c.publicOptions.CacheDetails || c.publicOptions.NetworkDetails || c.publicOptions.StorageDetails || c.publicOptions.ReplayDetails || c.publicOptions.LocalPeers || c.publicOptions.ReceptionHistory {
 		c.statusNodeEpoch, _ = nextNodeEpoch(c.statusNodeEpoch, previous, c.last, c.statusPriorEnd, c.statusPriorWall, state, receivedAt)
 		if c.publicOptions.CacheDetails {
 			c.observeCacheDetailStatus(state, reason, receivedAt, c.statusNodeEpoch)
-		}
-		if c.publicOptions.ProductionDetails {
-			c.observeProductionDetailStatus(state, reason, receivedAt, c.statusNodeEpoch)
 		}
 		if c.publicOptions.NetworkDetails {
 			c.observeNetworkDetailStatus(state, reason, receivedAt, c.statusNodeEpoch)
@@ -467,10 +473,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 			gate := advanceLocalPeerStatusGate(c.localPeerGate.Load(), c.last, peerReason, receivedAt, c.statusNodeEpoch)
 			c.localPeerGate.Store(&gate)
 		}
-		var machineStamp statusStamp
-		if c.machine != nil {
-			machineStamp = c.machine.observeStatus(c.last, state, reason, receivedAt, c.statusNodeEpoch)
-		}
 		var receptionStamp statusStamp
 		if c.publicOptions.ReceptionHistory {
 			receptionStamp = c.observeReceptionHistoryStatus(state, receivedAt)
@@ -479,9 +481,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 			encoded.fence.nodeEpoch = c.statusNodeEpoch
 			if c.publicOptions.CacheDetails {
 				encoded.fence.families[statusCache] = c.cacheGate.Load().stamp.familyEpoch
-			}
-			if c.publicOptions.ProductionDetails {
-				encoded.fence.families[statusProduction] = c.productionGate.Load().stamp.familyEpoch
 			}
 			if c.publicOptions.NetworkDetails {
 				gate := c.networkGate.Load()
@@ -497,9 +496,6 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 			if c.publicOptions.LocalPeers {
 				encoded.fence.families[statusPeers] = c.localPeerGate.Load().revision
 			}
-			if c.machine != nil {
-				encoded.fence.families[statusMachine] = machineStamp.familyEpoch
-			}
 			if c.publicOptions.ReceptionHistory {
 				encoded.fence.families[statusReception] = receptionStamp.familyEpoch
 			}
@@ -510,30 +506,10 @@ func (c *collector) poll(ctx context.Context, now time.Time) string {
 		value := candidateLease.value.Load()
 		c.statusPriorEnd, c.statusPriorWall = value.until, value.wallUntil
 	}
-	// Clear the previous label before a replacement status can become visible.
-	// Selection uses the existing cached directory only after this status fence.
-	var displayRevision uint64
-	if c.display != nil {
-		displayRevision = c.display.observeStatus(c.last, state, now, receivedAt)
-	}
 	if err == nil {
 		c.publishStatusFrame(encoded)
-		if c.history != nil {
-			safetyFault := c.last != nil && c.last.Consensus != nil &&
-				c.last.Consensus.SafetyFault != nil && *c.last.Consensus.SafetyFault
-			c.history.offer(encoded.publicJSON, now, safetyFault)
-		}
 	} else {
 		c.publishStatusFrame(nil)
-	}
-	if c.display != nil && err == nil && c.external != nil {
-		preparedAt := time.Now()
-		wallNow := now.Add(preparedAt.Sub(receivedAt))
-		frame, displayErr := c.display.prepare(c.last, c.external.latest.Load(), wallNow, preparedAt, displayRevision)
-		if displayErr == nil {
-			frame.parent = encoded.lease
-			c.display.publish(frame, time.Now())
-		}
 	}
 	return reason
 }
@@ -551,6 +527,13 @@ func (c *collector) observeReplayDetailStatus(state, reason string, receivedAt t
 		}
 		if s.Replay != nil && s.Replay.Attempt != 0 && !s.Replay.StartedAt.IsZero() {
 			g.Attempt, g.Rewinds, g.AttemptStartedAt = s.Replay.Attempt, s.Replay.Rewinds, s.Replay.StartedAt.UTC()
+			if completed := s.Replay.Completed; completed != nil && !completed.At.Before(g.AttemptStartedAt) &&
+				!completed.At.After(s.Replay.SampledAt) && validReplayDetailHash(completed.Bankhash, false) {
+				g.completed = receptionSelectedBank{slot: completed.Slot, bankhash: completed.Bankhash, replayAt: completed.At.UTC()}
+			}
+			if durable := s.Replay.DurableSlot; durable != nil {
+				g.durable, g.hasDurable = *durable, true
+			}
 		} else {
 			g.State, g.Reason = "unavailable", "waiting_source"
 		}
@@ -641,33 +624,6 @@ func (c *collector) observeCacheDetailStatus(state, reason string, receivedAt ti
 		g.reason = "source_unavailable"
 	}
 	c.cacheGate.Store(&g)
-}
-
-// observeProductionDetailStatus copies only role and node context. Producer
-// generation remains private-detail state discovered by the reader.
-func (c *collector) observeProductionDetailStatus(state, reason string, receivedAt time.Time, nodeEpoch uint64) {
-	g := productionDetailGate{observedAt: receivedAt, reason: "source_unavailable"}
-	if c.last != nil {
-		g = productionGate(*c.last, receivedAt)
-	}
-	if state != "fresh" {
-		if reason == "" {
-			reason = "status_stale"
-		}
-		g.reason = productionDetailReason(reason)
-	}
-	var previous statusStamp
-	unchanged := false
-	if old := c.productionGate.Load(); old != nil {
-		previous = old.stamp
-		unchanged = sameProductionNode(*old, g) && old.reason == g.reason
-	}
-	var valid bool
-	g.stamp, valid = advanceStatusStamp(previous, nodeEpoch, unchanged)
-	if !valid {
-		g.reason = "source_unavailable"
-	}
-	c.productionGate.Store(&g)
 }
 
 // observeStorageDetailStatus publishes detached node context, not DB reads.
@@ -780,20 +736,17 @@ func Serve(ctx context.Context, socket, address string) error {
 
 // PublicOptions enables additional disclosure. All fields default off.
 type PublicOptions struct {
-	Resources         bool
-	Peers             bool
-	LocalPeers        bool
-	ReplayDetails     bool
-	FastExecuted      bool
-	NetworkDetails    bool
-	CacheDetails      bool
-	ProductionDetails bool
-	StorageDetails    bool
-	MachineDetails    bool
-	ReceptionHistory  bool
-	Harmonic          bool
-	HistoryDir        string
-	ClusterFile       string
+	Resources        bool
+	Peers            bool
+	LocalPeers       bool
+	ReplayDetails    bool
+	FastExecuted     bool
+	NetworkDetails   bool
+	CacheDetails     bool
+	StorageDetails   bool
+	ReceptionHistory bool
+	Harmonic         bool
+	ClusterFile      string
 }
 
 // ServePublic serves an explicitly enabled public projection on loopback.
@@ -877,20 +830,14 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 	if options.CacheDetails && (origin == "" || !options.Resources) {
 		return errors.New("dashboard cache details require the public profile and resource disclosure")
 	}
-	if options.ProductionDetails && (origin == "" || !options.Resources) {
-		return errors.New("dashboard production details require the public profile and resource disclosure")
-	}
 	if options.StorageDetails && (origin == "" || !options.Resources) {
 		return errors.New("dashboard storage details require the public profile and resource disclosure")
-	}
-	if options.MachineDetails && (origin == "" || !options.Resources) {
-		return errors.New("dashboard machine details require the public profile and resource disclosure")
 	}
 	if options.Harmonic && (origin == "" || !options.Resources) {
 		return errors.New("dashboard harmonic data require the public profile and resource disclosure")
 	}
-	if (options.HistoryDir != "" || options.ClusterFile != "") && origin == "" {
-		return errors.New("dashboard history and cluster data require the public profile")
+	if options.ClusterFile != "" && origin == "" {
+		return errors.New("dashboard cluster data requires the public profile")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -906,14 +853,6 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		return err
 	}
 	c.latest.Store(initial)
-	if options.HistoryDir != "" {
-		c.history, err = newHistoryService(options.HistoryDir, options.Resources)
-		if err != nil {
-			return err
-		}
-		go c.history.run(ctx)
-		defer func() { cancel(); <-c.history.done }()
-	}
 	var external *clusterReader
 	if options.ClusterFile != "" {
 		external, err = newClusterReader(ctx, options.ClusterFile)
@@ -921,11 +860,6 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 			return err
 		}
 		defer external.close()
-		c.external, c.display = external, &nodeDisplayOwner{}
-		display := c.display
-		display.admit = func(frame nodeDisplayFrame) (time.Duration, bool) {
-			return c.admitNodeDisplay(display, frame)
-		}
 	}
 	var details *replayDetailReader
 	if options.ReplayDetails {
@@ -963,13 +897,6 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 			return err
 		}
 	}
-	var production *productionDetailReader
-	if options.ProductionDetails {
-		production, err = newProductionDetailReader(c.client, &c.productionGate)
-		if err != nil {
-			return err
-		}
-	}
 	var storage *storageDetailReader
 	if options.StorageDetails {
 		storage, err = newStorageDetailReader(c.client, &c.storageGate)
@@ -986,11 +913,8 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		reception.admitStatus = func(selected receptionPublicSelection) (time.Duration, bool) {
 			return c.admitReceptionHistory(reception, selected)
 		}
-	}
-	if options.MachineDetails {
-		c.machine, err = newMachineDetailReader(c.client)
-		if err != nil {
-			return err
+		if details != nil {
+			details.selected.wantReception = true
 		}
 	}
 	var localPeers *localPeerReader
@@ -1027,17 +951,11 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		if caches != nil {
 			go caches.run(ctx)
 		}
-		if production != nil {
-			go production.run(ctx)
-		}
 		if storage != nil {
 			go storage.run(ctx)
 		}
 		if reception != nil {
 			go reception.run(ctx)
-		}
-		if c.machine != nil {
-			go c.machine.run(ctx)
 		}
 		if localPeers != nil {
 			go localPeers.run(ctx)
@@ -1065,17 +983,11 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 	if caches != nil {
 		defer func() { cancel(); <-caches.done }()
 	}
-	if production != nil {
-		defer func() { cancel(); <-production.done }()
-	}
 	if storage != nil {
 		defer func() { cancel(); <-storage.done }()
 	}
 	if reception != nil {
 		defer func() { cancel(); <-reception.done }()
-	}
-	if c.machine != nil {
-		defer func() { cancel(); <-c.machine.done }()
 	}
 	if localPeers != nil {
 		defer func() { cancel(); <-localPeers.done }()
@@ -1097,16 +1009,13 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		CheckOrigin: allowed}
 	mux := http.NewServeMux()
 	var receptionHandler http.HandlerFunc
-	var displayHandler http.HandlerFunc
-	var machineHandler http.HandlerFunc
 	var localPeerHandler http.HandlerFunc
 	if c.public {
 		legacyFeatures, _ := json.Marshal(struct {
 			SchemaVersion int  `json:"schema_version"`
 			History       bool `json:"history"`
 			Cluster       bool `json:"cluster"`
-			NodeDisplay   bool `json:"node_display,omitempty"`
-		}{1, c.history != nil, external != nil, false})
+		}{1, false, external != nil})
 		features, _ := json.Marshal(struct {
 			SchemaVersion        int  `json:"schema_version"`
 			History              bool `json:"history"`
@@ -1114,15 +1023,12 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 			ReplayDetails        bool `json:"replay_details,omitempty"`
 			NetworkDetails       bool `json:"network_details,omitempty"`
 			CacheDetails         bool `json:"cache_details,omitempty"`
-			ProductionDetails    bool `json:"production_details,omitempty"`
 			StorageDetails       bool `json:"storage_details,omitempty"`
 			RootedHistoryDetails bool `json:"rooted_history_details,omitempty"`
 			HeldScheduleDetails  bool `json:"held_schedule_details,omitempty"`
 			ReceptionHistory     bool `json:"reception_history,omitempty"`
-			NodeDisplay          bool `json:"node_display,omitempty"`
-			MachineDetails       bool `json:"machine_details,omitempty"`
 			LocalPeers           bool `json:"local_peers,omitempty"`
-		}{1, c.history != nil, external != nil, details != nil, network != nil, caches != nil, production != nil, storage != nil, details != nil, details != nil, reception != nil, c.display != nil, c.machine != nil, localPeers != nil})
+		}{1, false, external != nil, details != nil, network != nil, caches != nil, storage != nil, details != nil, details != nil, reception != nil, localPeers != nil})
 		mux.HandleFunc("/api/v1/features", func(w http.ResponseWriter, r *http.Request) {
 			if !allowed(r) {
 				http.Error(w, "host or origin not allowed", http.StatusForbidden)
@@ -1142,13 +1048,6 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		if external != nil {
 			mux.HandleFunc("/api/v1/cluster", external.handler(allowed, clusterDirectoryRoute))
 			mux.HandleFunc("/api/v1/cluster-map", external.handler(allowed, clusterMapRoute))
-			mux.HandleFunc("/api/v1/cluster-versions", external.handler(allowed, clusterVersionsRoute))
-			mux.HandleFunc("/api/v1/cluster-performance-history", external.handler(allowed, clusterPerformanceHistoryRoute))
-			displayHandler = c.display.handler(allowed)
-			mux.HandleFunc(nodeDisplayPublicPath, displayHandler)
-		}
-		if c.history != nil {
-			mux.HandleFunc("/api/v1/history", c.history.handler(allowed))
 		}
 		if details != nil {
 			scheduleHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -1240,17 +1139,6 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 				})
 			})
 		}
-		if production != nil {
-			mux.HandleFunc("/api/v1/details/production", func(w http.ResponseWriter, r *http.Request) {
-				if !allowed(r) {
-					http.Error(w, "host or origin not allowed", http.StatusForbidden)
-					return
-				}
-				production.serveHTTP(w, r, func(reply productionDetailReply) (time.Duration, bool) {
-					return c.admitProductionDetail(production, reply)
-				})
-			})
-		}
 		if storage != nil {
 			mux.HandleFunc("/api/v1/details/storage", func(w http.ResponseWriter, r *http.Request) {
 				if !allowed(r) {
@@ -1264,27 +1152,21 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		}
 		if reception != nil {
 			cached := reception.publicHandler()
+			selected := reception.selectedHandler(c, details.selected)
 			receptionHandler = func(w http.ResponseWriter, r *http.Request) {
 				if !allowed(r) {
 					http.Error(w, "host or origin not allowed", http.StatusForbidden)
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, receptionSelectedPath) ||
+					c.fast != nil && strings.HasPrefix(r.URL.Path, receptionReplayedPath) {
+					selected(w, r)
 					return
 				}
 				cached(w, r)
 			}
 			mux.HandleFunc(receptionHistoryPublicPath, receptionHandler)
 			mux.HandleFunc(receptionHistoryPublicPath+"/", receptionHandler)
-		}
-		if c.machine != nil {
-			machineHandler = func(w http.ResponseWriter, r *http.Request) {
-				if !allowed(r) {
-					http.Error(w, "host or origin not allowed", http.StatusForbidden)
-					return
-				}
-				c.machine.serveHTTP(w, r, func(reply machineReaderReply) (time.Duration, bool) {
-					return c.admitMachineDetail(c.machine, reply)
-				})
-			}
-			mux.HandleFunc(machineDetailPublicPath, machineHandler)
 		}
 		mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 			if !allowed(r) {
@@ -1313,12 +1195,16 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 			}
 			profile := snapshotProfile(r.URL.RawQuery)
 			if until := latest.deadlineForProfile(profile); !until.IsZero() {
-				remaining, valid := latest.remainingStatus(profile, time.Now())
+				now := time.Now()
+				remaining, valid := latest.remainingStatus(profile, now)
 				if !valid || remaining.Milliseconds() < 1 {
 					http.Error(w, "status unavailable", http.StatusServiceUnavailable)
 					return
 				}
 				w.Header().Set(statusRemainingHeader, strconv.FormatInt(remaining.Milliseconds(), 10))
+				if r.URL.RawQuery == advancedProfileQuery {
+					latest.compactionWait.writeHeader(w.Header(), now)
+				}
 			}
 			_, _ = w.Write(body)
 		})
@@ -1365,18 +1251,8 @@ func serveReader(ctx context.Context, socket string, listener net.Listener, orig
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			// Validate this closed grammar before ServeMux can redirect a dirty
-			// path into a different, canonical request. Other routes are unchanged.
-			if displayHandler != nil && (r.URL.Path == nodeDisplayPublicPath || strings.HasPrefix(r.URL.Path, nodeDisplayPublicPath+"/") || path.Clean(r.URL.Path) == nodeDisplayPublicPath) {
-				displayHandler(w, r)
-				return
-			}
 			if receptionHandler != nil && (r.URL.Path == receptionHistoryPublicPath || strings.HasPrefix(r.URL.Path, receptionHistoryPublicPath+"/")) {
 				receptionHandler(w, r)
-				return
-			}
-			if machineHandler != nil && (r.URL.Path == machineDetailPublicPath || strings.HasPrefix(r.URL.Path, machineDetailPublicPath+"/") || path.Clean(r.URL.Path) == machineDetailPublicPath) {
-				machineHandler(w, r)
 				return
 			}
 			if localPeerHandler != nil && (r.URL.Path == localPeerPublicPath || strings.HasPrefix(r.URL.Path, localPeerPublicPath+"/") || path.Clean(r.URL.Path) == localPeerPublicPath) {

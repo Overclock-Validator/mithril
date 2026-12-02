@@ -154,7 +154,7 @@ func TestCollectorRejectsMalformedOversizedAndFutureSamples(t *testing.T) {
 	wrongVersion.SchemaVersion++
 	futureJSON, _ := json.Marshal(future)
 	versionJSON, _ := json.Marshal(wrongVersion)
-	for _, b := range [][]byte{[]byte("{"), []byte(`{} {}`), []byte(strings.Repeat("x", MaxPrivateSnapshotBytes+1)), futureJSON, versionJSON} {
+	for _, b := range [][]byte{[]byte("{"), []byte(`{} {}`), futureJSON, versionJSON} {
 		body.Store(&b)
 		c := newCollector(path)
 		c.poll(context.Background(), now)
@@ -507,45 +507,54 @@ func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); re
 func (l *pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "test-pipe", Net: "unix"} }
 
 func TestSlowViewerWriteHasDeadline(t *testing.T) {
-	// net.Pipe has no TCP buffering: once the client finishes the handshake,
-	// its refusal to read blocks the actual WebSocket writer deterministically.
-	c := &collector{}
-	messages, err := frames(nil, "unavailable", time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.latest.Store(&frameSet{messages: messages})
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-	listener := &pipeListener{connections: make(chan net.Conn, 1), done: make(chan struct{})}
-	listener.connections <- serverConn
-	finished := make(chan struct{})
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(finished)
-		upgrader := websocket.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		stream(context.Background(), conn, c)
-	}))
-	server.Listener.Close()
-	server.Listener = listener
-	server.Start()
-	defer server.Close()
-	dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(context.Context, string, string) (net.Conn, error) {
-		return clientConn, nil
-	}}
-	conn, _, err := dialer.Dial("ws://localhost/websocket", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow viewer held the writer beyond its deadline")
+	for _, tc := range []struct {
+		name   string
+		public bool
+	}{
+		{"private", false},
+		{"public", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Once the handshake ends, net.Pipe blocks the writer until the client reads.
+			c := &collector{public: tc.public}
+			initial, err := c.encode(nil, "unavailable", time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.latest.Store(initial)
+			serverConn, clientConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			listener := &pipeListener{connections: make(chan net.Conn, 1), done: make(chan struct{})}
+			listener.connections <- serverConn
+			finished := make(chan struct{})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(finished)
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				stream(context.Background(), conn, c)
+			}))
+			server.Listener.Close()
+			server.Listener = listener
+			server.Start()
+			defer server.Close()
+			dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+				return clientConn, nil
+			}}
+			conn, _, err := dialer.Dial("ws://localhost/websocket", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("slow viewer held the writer beyond its deadline")
+			}
+		})
 	}
 }

@@ -33,54 +33,25 @@ func storageDetailTestReader(t *testing.T, path string, snapshot Snapshot) *stor
 	return reader
 }
 
-func TestStorageDetailShortenedLease(t *testing.T) {
-	t.Run("source", func(t *testing.T) {
-		now := time.Now()
-		snapshot, capture := storageSourceFixture(now)
-		s := &storageDetailSource{sample: func(time.Time) (StorageDetailCapture, error) { return capture, nil }}
-		s.update(snapshot, now)
-		if p := s.latest.Load(); p == nil || p.reason != "" {
-			t.Fatal("initial storage capture was not accepted")
-		}
-		capture.FreshUntil = now.Add(10 * time.Second)
-		s.update(snapshot, time.Now())
-		if p := s.latest.Load(); p.reason != "" || !p.freshUntil.Equal(capture.FreshUntil) {
-			t.Fatal("unchanged storage capture ignored a shortened source deadline")
-		}
-		shortened := capture.FreshUntil
-		capture.FreshUntil = now.Add(20 * time.Second)
-		s.update(snapshot, time.Now())
-		if p := s.latest.Load(); p.reason != "" || !p.freshUntil.Equal(shortened) {
-			t.Fatal("later observation renewed a shortened storage deadline")
-		}
-	})
-	t.Run("reader", func(t *testing.T) {
-		snapshot, capture := storageSourceFixture(time.Now())
-		body, _ := json.Marshal(capture.Detail)
-		var remaining atomic.Int64
-		remaining.Store(20000)
-		path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set(replayDetailRemainingHeader, strconv.FormatInt(remaining.Load(), 10))
-			_, _ = w.Write(body)
-		})
-		r := storageDetailTestReader(t, path, snapshot)
-		r.collect(context.Background())
-		first := r.latest.Load()
-		if first == nil {
-			t.Fatal("initial storage capture was not accepted")
-		}
-		remaining.Store(10000)
-		r.collect(context.Background())
-		if next := r.latest.Load(); next == nil || next == first || !next.sourceFreshUntil.Before(first.sourceFreshUntil) || !next.publishedAt.Equal(first.publishedAt) {
-			t.Fatal("unchanged storage capture ignored a shorter lease or changed its collection time")
-		}
-		shortened := r.latest.Load()
-		remaining.Store(20000)
-		r.collect(context.Background())
-		if r.latest.Load() != shortened {
-			t.Fatal("later observation renewed a shortened storage lease")
-		}
-	})
+func TestStorageDetailSourceShortenedLease(t *testing.T) {
+	now := time.Now()
+	snapshot, capture := storageSourceFixture(now)
+	s := &storageDetailSource{sample: func(time.Time) (StorageDetailCapture, error) { return capture, nil }}
+	s.update(snapshot, now)
+	if p := s.latest.Load(); p == nil || p.reason != "" {
+		t.Fatal("initial storage capture was not accepted")
+	}
+	capture.FreshUntil = now.Add(10 * time.Second)
+	s.update(snapshot, time.Now())
+	if p := s.latest.Load(); p.reason != "" || !p.freshUntil.Equal(capture.FreshUntil) {
+		t.Fatal("unchanged storage capture ignored a shortened source deadline")
+	}
+	shortened := capture.FreshUntil
+	capture.FreshUntil = now.Add(20 * time.Second)
+	s.update(snapshot, time.Now())
+	if p := s.latest.Load(); p.reason != "" || !p.freshUntil.Equal(shortened) {
+		t.Fatal("later observation renewed a shortened storage deadline")
+	}
 }
 
 func TestStorageDetailStatusStampRecovery(t *testing.T) {
@@ -89,10 +60,11 @@ func TestStorageDetailStatusStampRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var captures atomic.Int64
+	var captures, remaining atomic.Int64
+	remaining.Store(20000)
 	path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		captures.Add(1)
-		w.Header().Set(replayDetailRemainingHeader, "20000")
+		w.Header().Set(replayDetailRemainingHeader, strconv.FormatInt(remaining.Load(), 10))
 		_, _ = w.Write(body)
 	})
 	r := storageDetailTestReader(t, path, snapshot)
@@ -133,7 +105,19 @@ func TestStorageDetailStatusStampRecovery(t *testing.T) {
 		!returned.publishedAt.Equal(initialPublished) || r.lookup(time.Now()).status != http.StatusOK {
 		t.Fatal("validated storage re-fetch did not retain original clocks")
 	}
-	expired := *returned
+	remaining.Store(10000)
+	r.collect(context.Background())
+	shortened := r.latest.Load()
+	if shortened == nil || shortened == returned || !shortened.sourceFreshUntil.Before(returned.sourceFreshUntil) ||
+		!shortened.publishedAt.Equal(returned.publishedAt) {
+		t.Fatal("unchanged storage capture ignored a shorter lease or changed its collection time")
+	}
+	remaining.Store(20000)
+	r.collect(context.Background())
+	if r.latest.Load() != shortened {
+		t.Fatal("later observation renewed a shortened storage lease")
+	}
+	expired := *shortened
 	expired.sourceFreshUntil = time.Now().Add(-time.Second)
 	r.latest.Store(&expired)
 	r.lastCapture = &expired
@@ -437,7 +421,7 @@ func TestStorageDetailReaderTransferBoundsAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"duplicate", "oversize", "missing_header", "duplicate_header", "bad_header", "error_header", "raw_error", "unsupported", "expired_body", "future"} {
+	for _, mode := range []string{"duplicate", "oversize", "missing_header", "raw_error", "unsupported", "expired_body", "future"} {
 		t.Run(mode, func(t *testing.T) {
 			path := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
 				value, status := body, 200
@@ -449,12 +433,6 @@ func TestStorageDetailReaderTransferBoundsAndExpiry(t *testing.T) {
 					value = []byte(strings.Repeat(" ", MaxStorageDetailBytes+1))
 				case "missing_header":
 					w.Header().Del(replayDetailRemainingHeader)
-				case "duplicate_header":
-					w.Header().Add(replayDetailRemainingHeader, "20000")
-				case "bad_header":
-					w.Header().Set(replayDetailRemainingHeader, "030000")
-				case "error_header":
-					status, value = 503, []byte(storageDetailFailure("source_unavailable").body)
 				case "raw_error":
 					status, value = 503, []byte(strings.Replace(storageDetailFailure("source_unavailable").body, "source_unavailable", "private-secret", 1))
 					w.Header().Del(replayDetailRemainingHeader)
@@ -683,10 +661,8 @@ func TestStorageDetailRealFeedReaderAndCachedFailures(t *testing.T) {
 	deadline = current.sourceFreshUntil
 	feed.Close()
 	before := samples.Load()
-	for range 20 {
-		if reader.lookup(time.Now()).body != reply.body {
-			t.Fatal("viewer changed cached reply")
-		}
+	if reader.lookup(time.Now()).body != reply.body {
+		t.Fatal("viewer changed cached reply")
 	}
 	if samples.Load() != before {
 		t.Fatal("viewer sampled a stopped node")

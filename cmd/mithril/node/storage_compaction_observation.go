@@ -30,6 +30,7 @@ type compactionMonitor struct {
 type compactionState struct {
 	running    bool
 	active     bool
+	nextRun    time.Time
 	latest     *compactionObservation
 	relocation *compactionRelocation
 }
@@ -58,6 +59,24 @@ func (m *compactionMonitor) begin() {
 		s.relocation = previous.relocation
 	}
 	m.state.Store(s)
+}
+
+func (m *compactionMonitor) waiting(deadline time.Time) {
+	if previous := m.state.Load(); previous != nil && previous.running && !previous.active {
+		next := *previous
+		next.nextRun = deadline
+		m.state.Store(&next)
+	}
+}
+
+// waitDeadline reads the worker's current timer without touching AccountsDB.
+func (m *compactionMonitor) waitDeadline() time.Time {
+	if m != nil {
+		if s := m.state.Load(); s != nil && s.running && !s.active {
+			return s.nextRun
+		}
+	}
+	return time.Time{}
 }
 
 func (m *compactionMonitor) stopped() {

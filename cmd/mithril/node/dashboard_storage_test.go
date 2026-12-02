@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -208,5 +209,157 @@ func TestStorageStoreMeasurementRejectsContradictions(t *testing.T) {
 		if err != nil || (v.DurationNanoseconds != nil) != known || v.DurationNanoseconds != nil && *v.DurationNanoseconds != 0 {
 			t.Fatal("unknown and known-zero duration merged")
 		}
+	}
+}
+
+func TestPhysicalCensusExplicitOptIn(t *testing.T) {
+	t.Setenv("MITHRIL_DASHBOARD_PHYSICAL_CENSUS", "")
+	if physicalCensusEnabled() {
+		t.Fatal("default enabled physical census")
+	}
+	t.Setenv("MITHRIL_DASHBOARD_PHYSICAL_CENSUS", "true")
+	if physicalCensusEnabled() {
+		t.Fatal("unexpected value enabled physical census")
+	}
+	t.Setenv("MITHRIL_DASHBOARD_PHYSICAL_CENSUS", "1")
+	if !physicalCensusEnabled() {
+		t.Fatal("explicit opt-in ignored")
+	}
+}
+
+func TestStorageInventoryBindsReturnedCycleToDatabase(t *testing.T) {
+	db, _ := dashboardStorageDB(t)
+	d := storageNodeFixture()
+	if !d.attachStorageOwner(db) {
+		t.Fatal("owner attachment failed")
+	}
+	m := d.configureCompaction(true)
+	opened := d.storage.binding.DBOpenedAt
+	at := time.Now().Add(-time.Second)
+	c := compactionObservation{SessionStartedAt: at, StartedAt: at.Add(time.Millisecond), CompletedAt: at.Add(3 * time.Millisecond),
+		Failed: true, Stats: accountsdb.CompactStats{Inventory: accountsdb.CompactionInventoryObservation{
+			Known: true, DBOpenedAt: opened, ObservedAt: at.Add(2 * time.Millisecond),
+			DataFiles: 1, ManifestNames: 2, LogicalBytes: 3, AllocatedBytes: 4096, AllocatedBytesKnown: true},
+			Liveness: accountsdb.CompactionLivenessObservation{Known: true, ScannedCandidates: 1, CompleteCandidates: 1,
+				RewriteCandidates: 1, SourceBytes: 3, ExaminedBytes: 3, LiveBytes: 1, DeadBytes: 2}}}
+	m.state.Store(&compactionState{latest: &c})
+	capture, err := d.sampleStorageDetail(time.Now())
+	if err != nil || capture.Detail.Inventory == nil || capture.Detail.Liveness == nil || !capture.Detail.Inventory.CycleFailed || !capture.Detail.Liveness.CycleFailed ||
+		capture.Detail.Inventory.LogicalBytes != 3 || capture.Detail.Inventory.ObservedAt != c.Stats.Inventory.ObservedAt.UTC() {
+		t.Fatalf("returned cycle not copied: %+v, %v", capture.Detail.Inventory, err)
+	}
+	capture.Detail.Inventory.LogicalBytes = 99
+	*capture.Detail.Inventory.AllocatedBytes = 99
+	if c.Stats.Inventory.LogicalBytes != 3 || c.Stats.Inventory.AllocatedBytes != 4096 {
+		t.Fatal("public copy aliases source")
+	}
+	for _, mutate := range []func(*compactionObservation){
+		func(v *compactionObservation) { v.Stats.Inventory.Known = false },
+		func(v *compactionObservation) { v.Stats.Inventory.DBOpenedAt = opened.Add(time.Second) },
+		func(v *compactionObservation) { v.Stats.Inventory.ObservedAt = time.Time{} },
+		func(v *compactionObservation) { v.Stats.Inventory.ObservedAt = v.CompletedAt.Add(time.Nanosecond) },
+		func(v *compactionObservation) { v.StartedAt = v.SessionStartedAt.Add(-time.Nanosecond) },
+		func(v *compactionObservation) { v.CompletedAt = v.StartedAt.Add(-time.Nanosecond) },
+		func(v *compactionObservation) { v.Stats.Inventory.DataFiles = 0 },
+		func(v *compactionObservation) { v.Stats.Inventory.AllocatedBytesKnown = false },
+	} {
+		bad := c
+		mutate(&bad)
+		m.state.Store(&compactionState{latest: &bad})
+		capture, err := d.sampleStorageDetail(time.Now())
+		if err != nil || capture.Detail.Inventory != nil || capture.Detail.Liveness != nil {
+			t.Fatal("invalid inventory replaced valid base storage observation")
+		}
+	}
+	bad := c
+	bad.Stats.Liveness.LiveBytes = 99
+	m.state.Store(&compactionState{latest: &bad})
+	capture, err = d.sampleStorageDetail(time.Now())
+	if err != nil || capture.Detail.Inventory == nil || capture.Detail.Liveness != nil {
+		t.Fatal("invalid liveness suppressed the valid inventory or remained available")
+	}
+	c.Stats.Inventory.AllocatedBytesKnown, c.Stats.Inventory.AllocatedBytes = false, 0
+	m.state.Store(&compactionState{latest: &c})
+	capture, err = d.sampleStorageDetail(time.Now())
+	if err != nil || capture.Detail.Inventory == nil || capture.Detail.Inventory.AllocatedBytes != nil {
+		t.Fatal("unknown allocation erased other inventory fields or became zero")
+	}
+	d.configureCompaction(false)
+	capture, err = d.sampleStorageDetail(time.Now())
+	if err != nil || capture.Detail.Inventory != nil {
+		t.Fatal("disabled compactor fabricated inventory")
+	}
+}
+
+func TestStorageAccountOperationsWindowAndConcurrentCaptures(t *testing.T) {
+	at := time.Now()
+	m := &storageDashboardMonitor{binding: dashboard.StorageDetailBinding{DBOpenedAt: at.Add(-time.Hour).UTC()}}
+	o := &accountsdb.AccountOperationsObservation{StartedAt: at.Add(-time.Minute), RequestedKeys: 10, CommittedRecords: 3}
+	if m.accountOperationsWindow(o, at, at) != nil {
+		t.Fatal("one endpoint made a rate")
+	}
+	o.RequestedKeys, o.CommittedRecords = 20, 5
+	w := m.accountOperationsWindow(o, at.Add(time.Second), at.Add(time.Second))
+	if w == nil || w.DurationNanoseconds != uint64(time.Second) || w.RequestedKeys != 10 || w.CommittedRecords != 2 {
+		t.Fatalf("wrong delta %+v", w)
+	}
+	if m.accountOperationsWindow(nil, at.Add(2*time.Second), at.Add(2*time.Second)) != nil {
+		t.Fatal("missing source made a rate")
+	}
+	o.RequestedKeys = 19
+	if m.accountOperationsWindow(o, at.Add(3*time.Second), at.Add(3*time.Second)) != nil || !m.operationsRetired {
+		t.Fatal("regression after a nil gap was not retired")
+	}
+	o.RequestedKeys = 100
+	if m.accountOperationsWindow(o, at.Add(4*time.Second), at.Add(4*time.Second)) != nil {
+		t.Fatal("retired source revived")
+	}
+	m = &storageDashboardMonitor{binding: m.binding}
+	o.RequestedKeys = 10
+	m.accountOperationsWindow(o, at, at)
+	o.RequestedKeys = 20
+	if m.accountOperationsWindow(o, at.Add(31*time.Second), at.Add(31*time.Second)) != nil {
+		t.Fatal("gap made an oversized rate window")
+	}
+	o.RequestedKeys = 21
+	if w := m.accountOperationsWindow(o, at.Add(32*time.Second), at.Add(32*time.Second)); w == nil || w.RequestedKeys != 1 {
+		t.Fatal("fresh post-gap window unavailable")
+	}
+	if m.accountOperationsWindow(o, at.UTC(), at.UTC()) != nil {
+		t.Fatal("wall-only clocks admitted")
+	}
+	// Exercise actual sampleStorageDetail concurrently. Sampling and baseline
+	// update must be under the same owner mutex, not only publication.
+	db, _ := dashboardStorageDB(t)
+	d := storageNodeFixture()
+	if !d.attachStorageOwner(db) {
+		t.Fatal("runtime owner did not attach")
+	}
+	var wg sync.WaitGroup
+	failures := make(chan error, 32)
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := d.sampleStorageDetail(time.Now())
+			if err != nil {
+				failures <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	retired := d.storage.operationsRetired
+	d.mu.Unlock()
+	if retired {
+		t.Fatal("concurrent ordered captures falsely retired counters")
+	}
+	d.stopStorageOwner()
+	if _, err := d.sampleStorageDetail(time.Now()); err == nil {
+		t.Fatal("stopped owner emitted activity")
 	}
 }

@@ -46,12 +46,14 @@ func (g localPeerGate) failure(now time.Time) string {
 }
 
 type localPeerPublication struct {
-	body       string
-	binding    NodeNetworkBinding
-	nodeEpoch  uint64
-	revision   uint64
-	freshUntil time.Time
-	reason     string
+	body           string
+	summary        string
+	summaryLimited bool
+	binding        NodeNetworkBinding
+	nodeEpoch      uint64
+	revision       uint64
+	freshUntil     time.Time
+	reason         string
 }
 
 // localPeerSource is opt-in and owns one joined, low-rate preparation worker.

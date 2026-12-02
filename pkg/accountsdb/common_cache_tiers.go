@@ -13,6 +13,8 @@ import (
 
 const commonTierShards = 64
 const commonTierWays = 4
+const commonEmptySlotBytes = uint64(unsafe.Sizeof(commonTierHeader{}))
+const commonSmallSlotBytes = uint64(unsafe.Sizeof(commonTierSmall{}))
 
 // No pointers in either slot array: retained small accounts do not contribute
 // per-account pointers to the GC scan set. Gets return owned copies; eviction
@@ -67,8 +69,8 @@ func newCommonAccountCacheWithActivity(budget uint64, enabled, recordActivity bo
 	// tier the rest.
 	emptyShare, smallShare := min(budget/8, 16<<20), min(budget/4, 64<<20)
 
-	emptyN := int(emptyShare/commonTierShards/uint64(unsafe.Sizeof(commonTierHeader{}))/commonTierWays) * commonTierWays
-	smallN := int(smallShare/commonTierShards/uint64(unsafe.Sizeof(commonTierSmall{}))/commonTierWays) * commonTierWays
+	emptyN := int(emptyShare/commonTierShards/commonEmptySlotBytes/commonTierWays) * commonTierWays
+	smallN := int(smallShare/commonTierShards/commonSmallSlotBytes/commonTierWays) * commonTierWays
 	c.emptyCapacity = uint64(emptyN) * commonTierShards
 	c.smallCapacity = uint64(smallN) * commonTierShards
 	for i := range c.shards {

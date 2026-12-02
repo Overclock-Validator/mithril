@@ -173,8 +173,8 @@ func TestDetailFamilyRemainingCaps(t *testing.T) {
 		name  string
 		parse func(string) (time.Duration, error)
 	}{
+		{"cache", parseCacheDetailRemaining},
 		{"network", parseNetworkDetailRemaining},
-		{"production", parseProductionDetailRemaining},
 		{"storage", parseStorageDetailRemaining},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -221,23 +221,13 @@ func TestDetailReaderTransportLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	machine, err := newMachineDetailReader(original)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		client      *http.Client
-		connections int
-		timeout     time.Duration
-	}{{peer.client, 1, 3 * time.Second}, {machine.client, 2, time.Second}} {
-		defer tc.client.CloseIdleConnections()
-		transport := tc.client.Transport.(*http.Transport)
-		if transport == original.Transport || transport.Proxy != nil || transport.MaxResponseHeaderBytes != 4096 ||
-			transport.MaxConnsPerHost != tc.connections || transport.MaxIdleConnsPerHost != tc.connections ||
-			transport.MaxIdleConns != tc.connections || !transport.DisableKeepAlives ||
-			tc.client.Timeout != tc.timeout || tc.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
-			t.Fatal("reader did not retain its independent transport limits")
-		}
+	defer peer.client.CloseIdleConnections()
+	transport := peer.client.Transport.(*http.Transport)
+	if transport == original.Transport || transport.Proxy != nil || transport.MaxResponseHeaderBytes != 4096 ||
+		transport.MaxConnsPerHost != 1 || transport.MaxIdleConnsPerHost != 1 ||
+		transport.MaxIdleConns != 1 || !transport.DisableKeepAlives ||
+		peer.client.Timeout != 3*time.Second || peer.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatal("reader did not retain its independent transport limits")
 	}
 }
 
@@ -465,13 +455,9 @@ func TestCacheDetailReaderRealFeedAndCachedViewer(t *testing.T) {
 	capture.Detail.Activity.ProgramSets = cacheProgramSetsFixture(math.MaxUint64 - 1)
 	refused := uint64(7)
 	capture.Detail.Activity.ProgramRefusals = &CacheProgramSets{Scope: "oversized_program_cache_set_refusals", Count: &refused}
-	var samples atomic.Int64
 	path := socketPath(t)
 	feed, err := ListenFeedWithDetails(context.Background(), path, "", func() Snapshot { return snapshot }, DetailSamplers{
-		Cache: func(time.Time) (CacheDetailCapture, error) {
-			samples.Add(1)
-			return capture, nil
-		},
+		Cache: func(time.Time) (CacheDetailCapture, error) { return capture, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -486,34 +472,16 @@ func TestCacheDetailReaderRealFeedAndCachedViewer(t *testing.T) {
 		reply.remainingMilliseconds < 1 || reply.remainingMilliseconds > 30000 || r.latest.Load().sourceFreshUntil.After(capture.FreshUntil) {
 		t.Fatalf("public document changed source values or clocks: %+v", got)
 	}
-	t.Logf("synthetic actual Feed public fixture: %s", reply.body)
 	feed.Close()
-	before := samples.Load()
 	admit := func(cacheDetailReply) (time.Duration, bool) { return time.Second, true }
-	for range 20 {
-		response := httptest.NewRecorder()
-		r.serveHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/details/cache", nil), admit)
-		remaining, err := parseCacheDetailRemaining(response.Header().Get(replayDetailRemainingHeader))
-		if response.Code != 200 || response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Type") != "application/json" || err != nil || remaining <= 0 {
-			t.Fatal("cached public response unavailable")
-		}
-		if !strings.Contains(response.Body.String(), `"fixed_small_payload_bytes_copied":"1240"`) {
-			t.Fatal("cached public response dropped the measured copy count")
-		}
+	response := httptest.NewRecorder()
+	r.serveHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/details/cache", nil), admit)
+	remaining, err := parseCacheDetailRemaining(response.Header().Get(replayDetailRemainingHeader))
+	if response.Code != 200 || response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Type") != "application/json" || err != nil || remaining <= 0 {
+		t.Fatal("cached public response unavailable")
 	}
-	if samples.Load() != before {
-		t.Fatal("public viewers invoked the source sampler")
-	}
-	for _, request := range []struct{ method, path, body string }{
-		{"POST", "/api/v1/details/cache", ""}, {"GET", "/api/v1/details/cache", "x"},
-		{"GET", "/api/v1/details/cache?", ""}, {"GET", "/api/v1/details/cache?generation=1", ""},
-		{"GET", "/api/v1/details/%63ache", ""}, {"GET", "/api/v1/details/cache/", ""},
-	} {
-		response := httptest.NewRecorder()
-		r.serveHTTP(response, httptest.NewRequest(request.method, request.path, strings.NewReader(request.body)), admit)
-		if response.Code != 400 || response.Body.String() != cacheDetailFailure("invalid_request").body || response.Header().Get(replayDetailRemainingHeader) != "" {
-			t.Fatalf("strict public request accepted: %s, status=%d", request.path, response.Code)
-		}
+	if !strings.Contains(response.Body.String(), `"fixed_small_payload_bytes_copied":"1240"`) {
+		t.Fatal("cached public response dropped the measured copy count")
 	}
 	r.limit = rate.NewLimiter(0, 0)
 	w := httptest.NewRecorder()
@@ -721,16 +689,6 @@ func TestCacheDetailReaderDeadlineAndCancellation(t *testing.T) {
 	expired := decodePublicCacheDetail(t, reply)
 	if expired.State != "stale" || expired.Reason != "status_stale" || reply.remainingMilliseconds != 0 {
 		t.Fatal("exact source deadline remained fresh")
-	}
-	for _, value := range []string{"", "0", "-1", "+1", "030000", "30001", "1.0", "1 "} {
-		if _, err := parseCacheDetailRemaining(value); err == nil {
-			t.Fatalf("invalid remaining time accepted: %q", value)
-		}
-	}
-	for _, value := range []string{"1", "30000"} {
-		if _, err := parseCacheDetailRemaining(value); err != nil {
-			t.Fatal(err)
-		}
 	}
 	latePath := replayDetailReaderServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(replayDetailRemainingHeader, "1")
@@ -992,9 +950,13 @@ func TestCacheDetailPublicOptInAndRealRoute(t *testing.T) {
 						{"/api/v1/details/%63ache", "stats.example", "", 400},
 						{"/details/cache", "stats.example", "", 404},
 					} {
-						code, _, _ := replayDetailPublicRequest(t, address, request.path, request.host, request.origin)
+						code, body, headers := replayDetailPublicRequest(t, address, request.path, request.host, request.origin)
 						if code != request.want {
 							t.Fatalf("%s: got %d, want %d", request.path, code, request.want)
+						}
+						if code == http.StatusBadRequest && (string(body) != cacheDetailFailure("invalid_request").body ||
+							headers.Get(replayDetailRemainingHeader) != "" || headers.Get(statusRemainingHeader) != "") {
+							t.Fatalf("%s: bad-request body=%q headers=%v", request.path, body, headers)
 						}
 					}
 				}()

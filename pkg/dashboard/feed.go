@@ -48,11 +48,9 @@ type Feed struct {
 	fast       *fastExecutedFeed
 	network    *networkDetailSource
 	cache      *cacheDetailSource
-	production *productionDetailSource
 	storage    *storageDetailSource
 	rooted     *rootedHistorySource
 	reception  *receptionHistorySource
-	machine    *machineDetailSource
 	localPeers *localPeerSource
 }
 
@@ -61,8 +59,9 @@ const readerOriginHeader = "Mithril-Dashboard-Public-Origin"
 
 // feedStatus keeps the cached body and its original monotonic lifetime together.
 type feedStatus struct {
-	body       []byte
-	freshUntil time.Time
+	body           []byte
+	freshUntil     time.Time
+	compactionWait compactionWait
 }
 
 // DetailSamplers enables only the named private detail routes. The callbacks
@@ -78,12 +77,10 @@ type DetailSamplers struct {
 	Network         NetworkDetailSampler
 	NodeNetwork     NodeNetworkSampler
 	Cache           CacheDetailSampler
-	Production      ProductionDetailSampler
 	Storage         StorageDetailSampler
 	RootedHistory   RootedHistorySampler
 	HeldSchedules   HeldScheduleSampler
 	Reception       *ReceptionHistorySampler
-	Machine         MachineDetailSampler
 	LocalPeers      LocalPeerSampler
 }
 
@@ -206,9 +203,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	if details.Cache != nil {
 		f.cache = &cacheDetailSource{sample: details.Cache}
 	}
-	if details.Production != nil {
-		f.production = &productionDetailSource{sample: details.Production}
-	}
 	if details.Storage != nil {
 		f.storage = &storageDetailSource{sample: details.Storage}
 	}
@@ -217,9 +211,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	}
 	if details.Reception != nil {
 		f.reception = newReceptionHistorySource(*details.Reception)
-	}
-	if details.Machine != nil {
-		f.machine = newMachineDetailSource(details.Machine)
 	}
 	if details.LocalPeers != nil {
 		f.localPeers = &localPeerSource{sample: details.LocalPeers, active: make(chan struct{}, 2), done: make(chan struct{})}
@@ -257,7 +248,11 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		if f.localPeers != nil {
 			f.localPeers.observeStatus(s, now)
 		}
-		f.latest.Store(&feedStatus{body: b, freshUntil: now.Add(StaleAfter)})
+		status := &feedStatus{body: b, freshUntil: now.Add(StaleAfter)}
+		if until := s.CompactionWaitUntil; until.After(now) {
+			status.compactionWait = compactionWait{id: uint64(until.UnixNano()), until: until}
+		}
+		f.latest.Store(status)
 		if f.reception != nil {
 			f.reception.observeStatus(s, now)
 		}
@@ -273,17 +268,11 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		if f.cache != nil {
 			f.cache.update(s, now)
 		}
-		if f.production != nil {
-			f.production.update(s, now)
-		}
 		if f.storage != nil {
 			f.storage.update(s, now)
 		}
 		if f.rooted != nil {
 			f.rooted.update(s, now)
-		}
-		if f.machine != nil {
-			f.machine.update(ctx, s, now)
 		}
 		if rejected {
 			slog.Info("dashboard feed sampling recovered", "component", "dashboard", "operation", "feed_sample", "entrypoint", "private_feed")
@@ -314,9 +303,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	if f.cache != nil {
 		mux.HandleFunc("/details/cache", f.cache.serveHTTP)
 	}
-	if f.production != nil {
-		mux.HandleFunc("/details/production", f.production.serveHTTP)
-	}
 	if f.storage != nil {
 		mux.HandleFunc("/details/storage", f.storage.serveHTTP)
 	}
@@ -336,11 +322,15 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 			http.Error(w, "snapshot unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		remaining := status.freshUntil.Sub(time.Now()).Milliseconds()
+		now := time.Now()
+		remaining := status.freshUntil.Sub(now).Milliseconds()
 		remaining = max(0, min(remaining, StaleAfter.Milliseconds()))
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set(statusRemainingHeader, strconv.FormatInt(remaining, 10))
+		if remaining > 0 {
+			status.compactionWait.writeHeader(w.Header(), now)
+		}
 		if details.ReaderOrigin != "" {
 			w.Header().Set(readerOriginHeader, details.ReaderOrigin)
 		}
@@ -362,16 +352,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == localPeerPath || strings.HasPrefix(r.URL.Path, localPeerPath+"/") || urlpath.Clean(r.URL.Path) == localPeerPath {
 				f.localPeers.serveHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	if f.machine != nil {
-		next := handler
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == machineDetailPath || strings.HasPrefix(r.URL.Path, machineDetailPath+"/") {
-				f.machine.serveHTTP(w, r)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -407,8 +387,8 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 	f.server.SetKeepAlivesEnabled(false)
 	requestRate, requestBurst := feedRequestsPerSecond, feedRequestBurst
 	if details.Replay != nil || details.Cache != nil || details.SelectedWindow != nil || details.RootedHistory != nil ||
-		details.HeldSchedules != nil || details.Network != nil || details.NodeNetwork != nil || details.Machine != nil ||
-		details.LocalPeers != nil || details.Production != nil || details.Storage != nil || details.Reception != nil {
+		details.HeldSchedules != nil || details.Network != nil || details.NodeNetwork != nil ||
+		details.LocalPeers != nil || details.Storage != nil || details.Reception != nil {
 		// Replay detail can contain 128 pages; its reader has a 12-second deadline.
 		requestRate, requestBurst = detailFeedRequestsPerSecond, detailFeedRequestBurst
 	}
@@ -428,9 +408,6 @@ func listenFeed(parent context.Context, path, group string, groupMode bool, samp
 		for {
 			select {
 			case <-ctx.Done():
-				if f.machine != nil {
-					f.machine.close()
-				}
 				_ = f.server.Close()
 				return
 			case <-ticker.C:
@@ -490,9 +467,6 @@ func (f *Feed) Close() {
 		return
 	}
 	f.closed.Do(func() {
-		if f.machine != nil {
-			f.machine.close()
-		}
 		f.cancel()
 		_ = f.server.Close()
 		_ = f.listener.Close()

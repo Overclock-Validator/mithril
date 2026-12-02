@@ -1,13 +1,9 @@
 package dashboard
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -17,130 +13,26 @@ import (
 
 const receptionHistoryPublicPath = "/api/v1/details/reception"
 
-type receptionPublicRequest struct {
-	receptionHistoryRequest
-	start, end time.Time
-}
-
 // Remapping is local and fixed; no supplied URL becomes a private request.
-func parseReceptionPublicRequest(r *http.Request) (receptionPublicRequest, int) {
-	var out receptionPublicRequest
+func parseReceptionPublicRequest(r *http.Request) (receptionHistoryRequest, int) {
 	if r.Method != http.MethodGet || r.URL.Path != r.URL.EscapedPath() || r.ContentLength != 0 || len(r.TransferEncoding) != 0 ||
 		r.URL.ForceQuery || len(r.URL.RawQuery) > 512 ||
 		(r.URL.Path != receptionHistoryPublicPath && !strings.HasPrefix(r.URL.Path, receptionHistoryPublicPath+"/")) {
-		return out, http.StatusBadRequest
+		return receptionHistoryRequest{}, http.StatusBadRequest
 	}
-	suffix := strings.TrimPrefix(r.URL.Path, receptionHistoryPublicPath)
-	parts := strings.Split(suffix, "/")
-	if len(parts) < 2 || parts[1] != "cursor" && parts[1] != "query" {
-		copy, target := *r, *r.URL
-		target.Path, target.RawPath = receptionHistoryPath+suffix, ""
-		copy.URL = &target
-		var status int
-		out.receptionHistoryRequest, status = parseReceptionHistoryRequest(&copy)
-		return out, status
+	copy, target := *r, *r.URL
+	target.Path, target.RawPath = receptionHistoryPath+strings.TrimPrefix(r.URL.Path, receptionHistoryPublicPath), ""
+	copy.URL = &target
+	out, status := parseReceptionHistoryRequest(&copy)
+	if status != 0 {
+		return receptionHistoryRequest{}, status
 	}
-	if len(parts) != 3 || !validHeldScheduleDigest(parts[2]) {
-		return out, http.StatusBadRequest
-	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || values.Encode() != r.URL.RawQuery || len(values["after"]) != 1 {
-		return out, http.StatusBadRequest
-	}
-	after, err := strconv.ParseUint(values.Get("after"), 10, 64)
-	if err != nil || strconv.FormatUint(after, 10) != values.Get("after") {
-		return out, http.StatusBadRequest
-	}
-	out.kind, out.recording, out.after = parts[1], parts[2], after
-	if out.kind == "cursor" {
-		if len(values) != 1 {
-			return receptionPublicRequest{}, http.StatusBadRequest
-		}
+	switch out.kind {
+	case "root", "index", "chunk", "metadata":
 		return out, 0
+	default:
+		return receptionHistoryRequest{}, http.StatusNotFound
 	}
-	if len(values) != 3 || len(values["start_time"]) != 1 || len(values["end_time"]) != 1 {
-		return receptionPublicRequest{}, http.StatusBadRequest
-	}
-	out.start, err = time.Parse(time.RFC3339Nano, values.Get("start_time"))
-	if err != nil || !validReceptionQueryTime(out.start) || out.start.UTC().Format(time.RFC3339Nano) != values.Get("start_time") {
-		return receptionPublicRequest{}, http.StatusBadRequest
-	}
-	out.end, err = time.Parse(time.RFC3339Nano, values.Get("end_time"))
-	if err != nil || !validReceptionQueryTime(out.end) || out.end.UTC().Format(time.RFC3339Nano) != values.Get("end_time") ||
-		!out.start.Before(out.end) || out.end.Sub(out.start) > time.Minute {
-		return receptionPublicRequest{}, http.StatusBadRequest
-	}
-	return out, 0
-}
-
-// This independently dated source copy is not the atomic instant of a later
-// cache scan. In particular, its consumed-through does not bound that scan.
-type receptionPublicSourceCapture struct {
-	PublishedAt     time.Time               `json:"published_at"`
-	ConsumedThrough uint64                  `json:"consumed_through,string"`
-	SourceBounds    ReceptionSequenceBounds `json:"source_bounds"`
-	Closed          bool                    `json:"closed"`
-	Interrupted     bool                    `json:"interrupted"`
-	Exhausted       bool                    `json:"exhausted"`
-}
-
-type receptionPublicRows struct {
-	SchemaVersion  int                          `json:"schema_version"`
-	Family         string                       `json:"family"`
-	Scope          string                       `json:"scope"`
-	State          string                       `json:"state"`
-	RecordingID    string                       `json:"recording_id"`
-	Kind           string                       `json:"kind"`
-	After          uint64                       `json:"after,string"`
-	ScannedThrough uint64                       `json:"scanned_through,string"`
-	SourceCapture  receptionPublicSourceCapture `json:"source_capture"`
-	CacheBounds    ReceptionSequenceBounds      `json:"cache_bounds"`
-	CacheGaps      uint64                       `json:"cache_gaps,string"`
-	StartTime      *time.Time                   `json:"start_time"`
-	EndTime        *time.Time                   `json:"end_time"`
-	ScannedRows    int                          `json:"scanned_rows"`
-	ScannedChunks  int                          `json:"scanned_chunks"`
-	More           bool                         `json:"more"`
-	Columns        [10]string                   `json:"columns"`
-	Rows           []ReceptionHistoryRow        `json:"rows"`
-}
-
-func prepareReceptionPublicRows(q receptionPublicRequest, source receptionPublicSourceCapture, gaps uint64, read *ReceptionHistoryRead) ([]byte, error) {
-	if read == nil || q.kind != "cursor" && q.kind != "query" || read.RecordingID != q.recording || !validHeldScheduleDigest(read.RecordingID) ||
-		read.After != q.after || read.ScannedThrough < read.After || read.Count < 0 || read.Count > receptionReaderPageRows ||
-		read.ScannedRows < read.Count || read.ScannedRows > maxReceptionChunks*128 || read.ScannedChunks < 0 || read.ScannedChunks > maxReceptionChunks ||
-		!validReceptionBounds(read.CacheBounds, math.MaxUint64) || !validReplayDetailTime(source.PublishedAt) ||
-		!validReceptionBounds(source.SourceBounds, source.ConsumedThrough) {
-		return nil, errors.New("source_invalid")
-	}
-	out := receptionPublicRows{SchemaVersion: 1, Family: "reception", Scope: "authenticated_socket_occurrences", State: "historical",
-		RecordingID: read.RecordingID, Kind: q.kind, After: read.After, ScannedThrough: read.ScannedThrough,
-		SourceCapture: source, CacheBounds: read.CacheBounds, CacheGaps: gaps,
-		ScannedRows: read.ScannedRows, ScannedChunks: read.ScannedChunks, More: read.More,
-		Columns: receptionChunkColumns, Rows: read.Rows[:read.Count]}
-	if q.kind == "query" {
-		if !validReceptionQueryTime(q.start) || !validReceptionQueryTime(q.end) || !q.start.Before(q.end) || q.end.Sub(q.start) > time.Minute {
-			return nil, errors.New("source_invalid")
-		}
-		out.StartTime, out.EndTime = &q.start, &q.end
-	}
-	previous := read.After
-	for _, row := range out.Rows {
-		if row.Sequence <= previous || row.Sequence > read.ScannedThrough || read.CacheBounds.First == nil ||
-			row.Sequence < *read.CacheBounds.First || row.Sequence > *read.CacheBounds.Last ||
-			q.kind == "query" && (row.At.Before(q.start) || !row.At.Before(q.end)) {
-			return nil, errors.New("source_invalid")
-		}
-		previous = row.Sequence
-	}
-	if read.More != (read.CacheBounds.Last != nil && read.ScannedThrough < *read.CacheBounds.Last) || read.More && read.Count != receptionReaderPageRows {
-		return nil, errors.New("source_invalid")
-	}
-	body, err := json.Marshal(out)
-	if err != nil || len(body) > MaxReceptionChunkBytes {
-		return nil, errors.New("response_limit")
-	}
-	return body, nil
 }
 
 // One selected response owns one string OR encoded byte buffer, never a cache
@@ -160,14 +52,6 @@ type receptionPublicSelection struct {
 	expires           time.Time
 	remaining         int64
 	statusRemaining   int64
-}
-
-func receptionPublicBounds(b ReceptionSequenceBounds) ReceptionSequenceBounds {
-	if b.First == nil {
-		return ReceptionSequenceBounds{}
-	}
-	first, last := *b.First, *b.Last
-	return ReceptionSequenceBounds{First: &first, Last: &last}
 }
 
 // Return only the original deadline, not a bundle/header copy. The existing
@@ -190,13 +74,11 @@ func receptionPublicMetadataUntil(c *ReceptionHistoryReaderCache, id, token stri
 	return time.Time{}
 }
 
-func (r *receptionHistoryReader) selectPublic(ctx context.Context, q receptionPublicRequest, now time.Time) receptionPublicSelection {
+func (r *receptionHistoryReader) selectPublic(q receptionHistoryRequest, now time.Time) receptionPublicSelection {
 	r.gate.mu.RLock()
 	r.mu.Lock()
 	g, cache, publication := r.gate.value, r.cache, r.publication
-	id, binding, cursor, gaps, failure := r.last.RecordingID, r.last.Binding, r.cursor, r.cacheGaps, r.failure
-	source := receptionPublicSourceCapture{PublishedAt: r.last.PublishedAt, ConsumedThrough: r.last.ConsumedThrough,
-		SourceBounds: receptionPublicBounds(r.last.SourceBounds), Closed: r.last.Closed, Interrupted: r.last.Interrupted, Exhausted: r.last.Exhausted}
+	id, binding, cursor, failure := r.last.RecordingID, r.last.Binding, r.cursor, r.failure
 	r.mu.Unlock()
 	r.gate.mu.RUnlock()
 	out := receptionPublicSelection{gate: g, recording: id, bound: id != "", root: q.kind == "root", status: http.StatusOK}
@@ -230,37 +112,6 @@ func (r *receptionHistoryReader) selectPublic(ctx context.Context, q receptionPu
 			if failure != "" || !g.fresh(now) || out.remaining < 1 || out.remaining > receptionHistoryFreshFor.Milliseconds() {
 				out.body, out.remaining = out.stale, 0
 			}
-		}
-		return out
-	}
-	if q.kind == "cursor" || q.kind == "query" {
-		var read ReceptionHistoryRead
-		var err error
-		if q.kind == "cursor" {
-			read, err = cache.Cursor(ctx, id, q.after)
-		} else {
-			read, err = cache.Query(ctx, id, q.start, q.end, q.after)
-		}
-		out.bounds, out.next = read.CacheBounds, read.NextAvailable
-		if err != nil {
-			out.status, out.reason = http.StatusServiceUnavailable, "source_unavailable"
-			switch err.Error() {
-			case "cache_gap", "binding_changed":
-				out.status, out.reason = http.StatusConflict, err.Error()
-			case "query_budget":
-				out.status, out.reason = http.StatusTooManyRequests, "query_budget"
-			case "invalid_query":
-				out.status, out.reason = http.StatusBadRequest, "invalid_request"
-			}
-			return out
-		}
-		if !read.More && read.ScannedThrough < cursor {
-			out.status, out.reason = http.StatusConflict, "cache_gap"
-			return out
-		}
-		out.encoded, err = prepareReceptionPublicRows(q, source, gaps, &read)
-		if err != nil {
-			out.status, out.reason = http.StatusServiceUnavailable, receptionHistoryReason(err.Error())
 		}
 		return out
 	}
@@ -396,7 +247,7 @@ func writeReceptionPublicReply(w http.ResponseWriter, out receptionPublicSelecti
 }
 
 func (r *receptionHistoryReader) publicHandler() http.HandlerFunc {
-	queryLimit, bodyLimit, metadataLimit := rate.NewLimiter(2, 2), rate.NewLimiter(64, 16), rate.NewLimiter(64, 16)
+	bodyLimit, metadataLimit := rate.NewLimiter(64, 16), rate.NewLimiter(64, 16)
 	return func(w http.ResponseWriter, request *http.Request) {
 		if request.Context().Err() != nil {
 			return
@@ -407,16 +258,14 @@ func (r *receptionHistoryReader) publicHandler() http.HandlerFunc {
 			return
 		}
 		limit := metadataLimit
-		if q.kind == "query" {
-			limit = queryLimit
-		} else if q.kind == "cursor" || q.kind == "chunk" {
+		if q.kind == "chunk" {
 			limit = bodyLimit
 		}
 		if !limit.Allow() {
 			writeReceptionPublicReply(w, receptionPublicSelection{status: http.StatusTooManyRequests, reason: "rate_limited"})
 			return
 		}
-		out := r.selectPublic(request.Context(), q, time.Now())
+		out := r.selectPublic(q, time.Now())
 		if request.Context().Err() != nil {
 			return
 		}
@@ -449,16 +298,28 @@ func (r *receptionHistoryReader) publicHandler() http.HandlerFunc {
 
 func (c *collector) admitReceptionHistory(r *receptionHistoryReader, selected receptionPublicSelection) (time.Duration, bool) {
 	stamp := statusStamp{nodeEpoch: selected.gate.nodeEpoch, familyEpoch: selected.gate.epoch}
-	return c.admitLiveDetail(statusReception, stamp, func() (statusStamp, bool) {
-		r.gate.mu.RLock()
-		defer r.gate.mu.RUnlock()
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		g := r.gate.value
-		eligible := sameReceptionHistoryGate(selected.gate, g) && g.fresh(time.Now()) &&
-			r.failure == "" && r.publication.epoch == g.epoch && r.last.RecordingID == selected.recording &&
-			r.publication.body == selected.body && !r.publication.until.Before(selected.expires) &&
-			!r.until.IsZero() && !r.until.Before(selected.expires) && selected.expires.After(time.Now())
-		return statusStamp{nodeEpoch: g.nodeEpoch, familyEpoch: g.epoch}, eligible
-	}, time.Now())
+	return c.admitLiveDetail(statusReception, stamp, func() (statusStamp, bool) { return r.liveStamp(selected, nil) }, time.Now())
+}
+
+func (r *receptionHistoryReader) liveStamp(selected receptionPublicSelection, capture *ReceptionHistoryRoot) (statusStamp, bool) {
+	r.gate.mu.RLock()
+	defer r.gate.mu.RUnlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, now := r.gate.value, time.Now()
+	published := r.publication
+	stamp := statusStamp{nodeEpoch: g.nodeEpoch, familyEpoch: g.epoch}
+	if !sameReceptionHistoryGate(selected.gate, g) || !g.fresh(now) || r.failure != "" ||
+		published.epoch != g.epoch || r.last.RecordingID != selected.recording ||
+		published.until.Before(selected.expires) || r.until.IsZero() || r.until.Before(selected.expires) || !selected.expires.After(now) {
+		return stamp, false
+	}
+	if published.body == selected.body {
+		return stamp, true
+	}
+	// A derived bank receipt can outlast a recorder heartbeat while its
+	// original capture and the current publication still cover the proof.
+	return stamp, capture != nil && published.root.State == "fresh" && published.root.RecordingID == selected.recording &&
+		published.root.PublishedAt.After(capture.PublishedAt) && published.root.ConsumedThrough >= capture.ConsumedThrough &&
+		now.Before(receptionPublicMetadataUntil(r.cache, selected.recording, selected.metadata, now))
 }

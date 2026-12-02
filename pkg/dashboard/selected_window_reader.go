@@ -17,16 +17,17 @@ import (
 // selectedWindowReader is designed for the replay reader's joined worker and
 // fixed Unix client. Viewers only read complete, re-encoded cached generations.
 type selectedWindowReader struct {
-	client   *http.Client
-	gate     *atomic.Pointer[replayDetailGate]
-	limit    *rate.Limiter
-	active   chan struct{}
-	mu       sync.Mutex
-	cache    replayDetailCache
-	revision uint64
-	failure  *selectedWindowFailure
-	last     *selectedWindowHighWater // owned by the collection worker
-	activity *activityHistoryReader
+	client        *http.Client
+	gate          *atomic.Pointer[replayDetailGate]
+	limit         *rate.Limiter
+	active        chan struct{}
+	mu            sync.Mutex
+	cache         replayDetailCache
+	revision      uint64
+	failure       *selectedWindowFailure
+	last          *selectedWindowHighWater // owned by the collection worker
+	activity      *activityHistoryReader
+	wantReception bool
 }
 
 func (r *selectedWindowReader) fetch(ctx context.Context, query string) ([]byte, time.Time, time.Duration, string) {
@@ -222,6 +223,17 @@ func (r *selectedWindowReader) collect(parent context.Context) {
 	}
 	p := &replayDetailPrepared{binding: w.Binding, generation: m.Digest,
 		capturedAt: deadline.Add(-replayDetailFreshFor), pages: prepared.pages, bytes: prepared.bytes + len(bundle), selectedBundle: bundle}
+	if r.wantReception {
+		rows := w.Records[max(0, len(w.Records)-6*selectedWindowPageSize):]
+		p.selectedBanks = make([]receptionSelectedBank, 0, len(rows))
+		for _, row := range rows {
+			if !row.Gap && row.BlockID != nil && row.Bankhash != nil && row.Facts != nil {
+				p.selectedBanks = append(p.selectedBanks, receptionSelectedBank{
+					slot: row.Slot, blockID: *row.BlockID, bankhash: *row.Bankhash, replayAt: row.Facts.ReplayResultAt,
+				})
+			}
+		}
+	}
 	for i := range p.manifests {
 		p.manifests[i] = prepared.manifest
 	}

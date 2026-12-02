@@ -9,12 +9,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// streamFastExecutedV1 sends only v1 anchor/frame envelopes. Parent status stays
-// on its independently leased HTTP path; legacy WebSocket sessions are unchanged.
-func streamFastExecutedV1(ctx context.Context, conn *websocket.Conn, c *collector) {
-	streamFastExecutedV2(ctx, conn, c, false)
-}
-
+// Parent status stays on its independently leased HTTP path.
 func streamFastExecutedV2(ctx context.Context, conn *websocket.Conn, c *collector, separate bool) {
 	defer conn.Close()
 	conn.SetReadLimit(128)

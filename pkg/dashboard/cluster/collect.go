@@ -39,7 +39,6 @@ type collector struct {
 	rpcURL             string
 	now                func() time.Time
 	performanceSamples bool
-	performanceHistory bool
 }
 
 type epochInfo struct {
@@ -135,22 +134,16 @@ type result[T any] struct {
 // Provider failures are valid unavailable/invalid states, not zero measurements.
 // Only an unknown profile or an internal output invariant returns an error.
 func Collect(ctx context.Context, profile string) (Snapshot, error) {
-	return collectProfile(ctx, profile, false, false)
+	return collectProfile(ctx, profile, false)
 }
 
 // CollectWithPerformance adds one optional RPC sample. Readers and clients
 // must support the optional field before this mode writes their shared cache.
 func CollectWithPerformance(ctx context.Context, profile string) (Snapshot, error) {
-	return collectProfile(ctx, profile, true, false)
+	return collectProfile(ctx, profile, true)
 }
 
-// CollectWithPerformanceHistory adds up to 120 provider-reported samples.
-// Upgrade readers and clients before using this mode with their shared cache.
-func CollectWithPerformanceHistory(ctx context.Context, profile string) (Snapshot, error) {
-	return collectProfile(ctx, profile, true, true)
-}
-
-func collectProfile(ctx context.Context, profile string, performance, history bool) (Snapshot, error) {
+func collectProfile(ctx context.Context, profile string, performance bool) (Snapshot, error) {
 	if profile != "alpenglow" && profile != "mainnet" && profile != "mainnet-publicnode" {
 		return Snapshot{}, errors.New("unsupported cluster profile")
 	}
@@ -163,7 +156,7 @@ func collectProfile(ctx context.Context, profile string, performance, history bo
 	defer transport.CloseIdleConnections()
 	c := collector{
 		http: &http.Client{Transport: transport, Timeout: collectorHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect denied") }},
-		log:  slog.Default().With("entry_point", "collector", "run_id", runID), runID: runID, now: func() time.Time { return time.Now().UTC() }, performanceSamples: performance, performanceHistory: history,
+		log:  slog.Default().With("entry_point", "collector", "run_id", runID), runID: runID, now: func() time.Time { return time.Now().UTC() }, performanceSamples: performance,
 	}
 	if profile == "mainnet" || profile == "mainnet-publicnode" {
 		c.rpcURL = mainnetSourceURLs["rpc"]
@@ -228,11 +221,7 @@ func (c *collector) collect(ctx context.Context) (Snapshot, error) {
 			start := time.Now()
 			request, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			limit := 1
-			if c.performanceHistory {
-				limit = MaxPerformanceHistory
-			}
-			performance.err = c.rpc(request, "getRecentPerformanceSamples", &performance.value, limit)
+			performance.err = c.rpc(request, "getRecentPerformanceSamples", &performance.value, 1)
 			performance.at = c.now()
 			c.captureLog("rpc", "performance_sample", start, performance.err)
 		}()
@@ -295,23 +284,6 @@ func (c *collector) collect(ctx context.Context) (Snapshot, error) {
 			v.PeriodSeconds != nil && *v.PeriodSeconds > 0 && (v.NonVoteTransactions == nil || *v.NonVoteTransactions <= *v.Transactions) {
 			s.Performance = &RPCPerformance{Slot: count(*v.Slot), Transactions: count(*v.Transactions), NonVoteTransactions: countPointer(v.NonVoteTransactions),
 				Slots: count(*v.Slots), PeriodSeconds: *v.PeriodSeconds, ObservedAt: performance.at}
-		}
-	}
-	if c.performanceHistory && s.Reference != nil && performance.err == nil && fresh(performance.at, now) && len(performance.value) > 0 && len(performance.value) <= MaxPerformanceHistory {
-		var history []RPCPerformance
-		var previous uint64
-		for i, v := range performance.value {
-			if v.Slot == nil || *v.Slot > *after.AbsoluteSlot || (i > 0 && *v.Slot >= previous) || v.Transactions == nil || v.Slots == nil ||
-				v.PeriodSeconds == nil || *v.PeriodSeconds == 0 || (v.NonVoteTransactions != nil && *v.NonVoteTransactions > *v.Transactions) {
-				history = nil
-				break
-			}
-			history = append(history, RPCPerformance{Slot: count(*v.Slot), Transactions: count(*v.Transactions), NonVoteTransactions: countPointer(v.NonVoteTransactions), Slots: count(*v.Slots), PeriodSeconds: *v.PeriodSeconds, ObservedAt: performance.at})
-			previous = *v.Slot
-		}
-		if len(history) > 0 {
-			s.PerformanceHistory = history
-			s.Performance = &s.PerformanceHistory[0]
 		}
 	}
 	rows := make(map[string]Validator)

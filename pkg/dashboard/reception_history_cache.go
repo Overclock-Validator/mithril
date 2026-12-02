@@ -155,13 +155,17 @@ func (c *ReceptionHistoryCache) Index(recordingID string, after uint64) (Recepti
 	if recordingID != c.recordingID {
 		return ReceptionHistoryIndex{}, false, false
 	}
-	out := ReceptionHistoryIndex{RecordingID: recordingID, After: after, Chunks: make([]ReceptionChunkDescriptor, 0, 8)}
+	out := ReceptionHistoryIndex{RecordingID: recordingID, After: after, Chunks: []ReceptionChunkDescriptor{}}
 	if c.count == 0 {
 		return out, false, true
 	}
 	first := c.chunks[c.first].descriptor.FirstSequence
 	last := c.chunks[(c.first+c.count-1)%len(c.chunks)].descriptor.LastSequence
 	out.CacheBounds = ReceptionSequenceBounds{First: &first, Last: &last}
+	if after >= last {
+		return out, false, true
+	}
+	out.Chunks = make([]ReceptionChunkDescriptor, 0, 8)
 	for i := 0; i < c.count && len(out.Chunks) < 8; i++ {
 		d := c.chunks[(c.first+i)%len(c.chunks)].descriptor
 		if d.LastSequence > after {

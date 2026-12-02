@@ -52,7 +52,11 @@ func TestReplayProjectionPreservesAllCompletedWork(t *testing.T) {
 		Phase: "running", ExecutedBlocks: 4, ExecutedTransactions: 1<<53 + 1,
 		ExecutedComputeUnits: 1<<53 + 2, Rewinds: 1, WorkCountersSaturated: true,
 		HasCompleted: true, Completed: replay.CompletedBlock{At: now, Slot: 9, Transactions: 2, ComputeUnits: 3}}
+	p.Completed.ParentCompletionInterval = 4250*time.Millisecond + 500*time.Microsecond
 	r := replayMeasurement(p)
+	if r.Completed.ParentCompletionIntervalMilliseconds != 4250 {
+		t.Fatalf("parent completion interval in milliseconds: %d", r.Completed.ParentCompletionIntervalMilliseconds)
+	}
 	if r.ExecutedTransactions != p.ExecutedTransactions || r.ExecutedComputeUnits != p.ExecutedComputeUnits || !r.WorkCountersSaturated || r.Completed.Transactions != 2 || r.Rewinds != 1 {
 		t.Fatalf("work totals changed or confused with latest block: %+v", r)
 	}
@@ -197,8 +201,6 @@ func TestGossipProjectionCopiesBoundedPeerMetadata(t *testing.T) {
 }
 
 func TestGossipProjectionNormalizesPackedBaseVersion(t *testing.T) {
-	// Agave 965aee8e version/src/v4.rs:100-143 packs the prerelease tag
-	// into minor's upper two bits and its number into the wire patch.
 	for _, tc := range []struct {
 		name                string
 		major, minor, patch uint16
@@ -255,7 +257,7 @@ func TestDashboardTimestampsUseUTC(t *testing.T) {
 }
 
 func TestDashboardDisabledIsNoOp(t *testing.T) {
-	d := startNodeDashboard(context.Background(), time.Now().UTC(), "", "", "run", "alpenglow", "verifying", true, false, false, false, false, false, false, false, false, false, false, false)
+	d := startNodeDashboard(context.Background(), time.Now().UTC(), "", "", "run", "alpenglow", "verifying", true, false, false, false, false, false, false, false, false, false)
 	if d != nil {
 		t.Fatal("disabled dashboard created a feed")
 	}
@@ -273,7 +275,7 @@ func TestDashboardDisabledIsNoOp(t *testing.T) {
 func TestDashboardInvalidGroupDoesNotFallBack(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node.sock")
 	d := startNodeDashboard(context.Background(), time.Now().UTC(), path,
-		"mithril-dashboard-group-does-not-exist", "run", "alpenglow", "verifying", true, false, false, false, false, false, false, false, false, false, false, false)
+		"mithril-dashboard-group-does-not-exist", "run", "alpenglow", "verifying", true, false, false, false, false, false, false, false, false, false)
 	if d != nil {
 		d.close()
 		t.Fatal("invalid feed group fell back to a private feed")

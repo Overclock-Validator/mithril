@@ -9,6 +9,7 @@ import (
 	"time"
 
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/gossip"
 )
 
 func observationPrewarm(floor uint64, capacity int, observe func(TurbinePrewarmHandoverObservation)) *TurbinePrewarm {
@@ -166,15 +167,30 @@ func TestPrewarmHandoverObservationRealLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		var events []TurbinePrewarmHandoverObservation
+		var gossipAttached bool
 		cfg := TurbinePrewarmConfig{BindAddr: bind, GossipEntrypoint: peer.LocalAddr().String(), GossipBindAddr: "127.0.0.1:0", AdvertisedIP: "127.0.0.1", ShredVersion: 42}
 		if enabled {
 			cfg.ObserveHandover = func(o TurbinePrewarmHandoverObservation) { events = append(events, o) }
+		} else {
+			cfg.GossipObserver = func(client *gossip.Client) {
+				if client == nil || gossipAttached {
+					t.Fatal("bootstrap attached a nil or repeated owner")
+				}
+				gossipAttached = true
+				client.EnableMonitoring()
+				if _, known := client.MonitoringSnapshot(); known {
+					t.Fatal("attachment fabricated a diagnostic sample before Run")
+				}
+			}
 		}
 		pw, err := StartTurbinePrewarm(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(pw.Stop)
+		if !enabled && !gossipAttached {
+			t.Fatal("bootstrap client was not attached before replay exists")
+		}
 		pw.add(&b.Block{Slot: 7})
 		blocks, dropped := pw.Handover()
 		if len(blocks) != 1 || blocks[0].Slot != 7 || dropped != 0 {

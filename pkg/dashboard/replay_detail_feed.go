@@ -82,6 +82,9 @@ type replayDetailGate struct {
 	revision         uint64 // reader-local context fence; not serialized
 	retired          bool
 	stamp            statusStamp // public-reader status binding; not serialized
+	completed        receptionSelectedBank
+	durable          uint64
+	hasDurable       bool
 }
 
 // replayDetailPrepared owns immutable encoded strings. It retains neither the
@@ -94,6 +97,7 @@ type replayDetailPrepared struct {
 	manifests      [4]string
 	pages          []string
 	selectedBundle string
+	selectedBanks  []receptionSelectedBank
 	bytes          int
 }
 

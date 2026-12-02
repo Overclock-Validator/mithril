@@ -129,8 +129,9 @@ const detailRequestTimeout = "request_timeout"
 // fetchDetail reads a bounded detail response without extending its source lease.
 func fetchDetail(parent context.Context, client *http.Client, path string, maxBytes int, headers http.Header,
 	parseRemaining func(string) (time.Duration, error), decodeFailure func([]byte) string,
+	readHeaders ...func(http.Header),
 ) ([]byte, time.Duration, time.Time, string) {
-	body, remaining, started, reason := fetchDetailWithTransportReason(parent, client, path, maxBytes, headers, parseRemaining, decodeFailure)
+	body, remaining, started, reason := fetchDetailWithTransportReason(parent, client, path, maxBytes, headers, parseRemaining, decodeFailure, readHeaders...)
 	if reason == detailRequestTimeout {
 		reason = "source_unavailable"
 	}
@@ -140,6 +141,7 @@ func fetchDetail(parent context.Context, client *http.Client, path string, maxBy
 // Keep a timeout before any HTTP response distinct from a source rejection.
 func fetchDetailWithTransportReason(parent context.Context, client *http.Client, path string, maxBytes int, headers http.Header,
 	parseRemaining func(string) (time.Duration, error), decodeFailure func([]byte) string,
+	readHeaders ...func(http.Header),
 ) ([]byte, time.Duration, time.Time, string) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
@@ -191,6 +193,9 @@ func fetchDetailWithTransportReason(parent context.Context, client *http.Client,
 	remaining, err := parseRemaining(values[0])
 	if err != nil {
 		return nil, 0, started, "source_invalid"
+	}
+	for _, read := range readHeaders {
+		read(response.Header)
 	}
 	return body, remaining, started, ""
 }

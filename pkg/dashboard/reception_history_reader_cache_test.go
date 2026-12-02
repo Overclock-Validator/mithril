@@ -1,15 +1,13 @@
 package dashboard
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
 	"math"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func receptionReaderFixture(t *testing.T) (*ReceptionHistoryReaderCache, ReceptionRecordingBinding, string) {
@@ -31,38 +29,12 @@ func receptionReaderInput(p PreparedReceptionChunk) ReceptionHistoryChunkInput {
 	return ReceptionHistoryChunkInput{Descriptor: p.Descriptor(), Body: p.Body()}
 }
 
-func receptionReaderDatedInput(t *testing.T, first uint64, dates []time.Time) ReceptionHistoryChunkInput {
-	t.Helper()
-	p := receptionChunkFixture(t, first, len(dates), false)
-	var wire receptionChunkWire
-	if err := json.Unmarshal([]byte(p.Body()), &wire); err != nil {
-		t.Fatal(err)
-	}
-	minimum, maximum := dates[0], dates[0]
-	for i, at := range dates {
-		wire.Rows.values[i].At = at
-		if at.Before(minimum) {
-			minimum = at
-		}
-		if at.After(maximum) {
-			maximum = at
-		}
-	}
-	body, err := json.Marshal(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := p.Descriptor()
-	d.MinAt, d.MaxAt, d.Digest, d.Bytes = minimum, maximum, receptionDigest(body), uint64(len(body))
-	return ReceptionHistoryChunkInput{Descriptor: d, Body: string(body)}
-}
-
 func TestReceptionReaderDisabledResetAndOwnership(t *testing.T) {
 	c, err := NewReceptionHistoryReaderCache(false, ReceptionRecordingBinding{})
 	if err != nil || c != nil {
 		t.Fatal("disabled construction did work")
 	}
-	if _, err := c.Cursor(context.Background(), "", 0); err == nil || c.ImportChunks("", nil) == nil || c.Reset(ReceptionRecordingBinding{}) == nil {
+	if c.ImportChunks("", nil) == nil || c.Reset(ReceptionRecordingBinding{}) == nil {
 		t.Fatal("disabled cache accepted work")
 	}
 	if _, ok := c.ChunkBody("", ""); ok {
@@ -79,15 +51,15 @@ func TestReceptionReaderDisabledResetAndOwnership(t *testing.T) {
 	if err := c.ImportChunks(id, []ReceptionHistoryChunkInput{input}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.Cursor(context.Background(), id, 0)
-	if err != nil || got.Count != 3 || got.ScannedThrough != 3 || got.More {
-		t.Fatalf("first rows: %+v %v", got, err)
+	got, gap, ok := c.Index(id, 0)
+	if !ok || gap || len(got.Chunks) != 1 || got.Chunks[0] != input.Descriptor || got.CacheBounds.First == nil {
+		t.Fatal("first descriptor or coverage changed")
 	}
-	got.Rows[0].Slot = 99
+	got.Chunks[0].FirstSequence = 99
 	*got.CacheBounds.First = 99
-	again, err := c.Cursor(context.Background(), id, 0)
-	if err != nil || again.Rows[0].Slot != 0 || *again.CacheBounds.First != 1 {
-		t.Fatal("row or bound aliases cache")
+	again, _, ok := c.Index(id, 0)
+	if !ok || again.Chunks[0] != input.Descriptor || *again.CacheBounds.First != 1 {
+		t.Fatal("descriptor or bound aliases cache")
 	}
 	pinned, ok := c.ChunkBody(id, input.Descriptor.Digest)
 	if !ok || pinned != input.Body {
@@ -96,7 +68,7 @@ func TestReceptionReaderDisabledResetAndOwnership(t *testing.T) {
 	if err := c.Reset(binding); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := c.Cursor(context.Background(), id, 0); err != nil || again.Count != 3 {
+	if again, _, ok := c.Index(id, 0); !ok || len(again.Chunks) != 1 || again.Chunks[0] != input.Descriptor {
 		t.Fatal("same recording reset history")
 	}
 	binding.RecordingGeneration++
@@ -107,10 +79,10 @@ func TestReceptionReaderDisabledResetAndOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Cursor(context.Background(), id, 0); err == nil || c.ImportChunks(id, []ReceptionHistoryChunkInput{input}) == nil {
+	if _, _, ok := c.Index(id, 0); ok || c.ImportChunks(id, []ReceptionHistoryChunkInput{input}) == nil {
 		t.Fatal("retired recording accepted")
 	}
-	if got, err := c.Cursor(context.Background(), newID, 0); err != nil || got.Count != 0 || got.CacheBounds.First != nil {
+	if got, _, ok := c.Index(newID, 0); !ok || len(got.Chunks) != 0 || got.CacheBounds.First != nil {
 		t.Fatal("new recording inherited history")
 	}
 	if pinned != input.Body {
@@ -135,16 +107,8 @@ func TestReceptionReaderAtomicImportAndInsideChunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs[0] = ReceptionHistoryChunkInput{}
-	got, err := c.Cursor(context.Background(), id, 3)
-	if err != nil || got.Count != 128 || got.Rows[0].Sequence != 4 || got.Rows[127].Sequence != 131 || got.ScannedThrough != 131 || !got.More {
-		t.Fatal("inside-chunk continuation skipped or duplicated", err)
-	}
-	next, err := c.Cursor(context.Background(), id, got.ScannedThrough)
-	if err != nil || next.Count != 125 || next.Rows[0].Sequence != 132 || next.ScannedThrough != 256 || next.More {
-		t.Fatal("continuation consumed lookahead", err)
-	}
 	index, gap, ok := c.Index(id, 3)
-	if !ok || gap || len(index.Chunks) != 2 || index.Chunks[0].FirstSequence != 1 {
+	if !ok || gap || len(index.Chunks) != 2 || index.Chunks[0] != first.Descriptor || index.Chunks[1] != second.Descriptor {
 		t.Fatal("index lost containing descriptor")
 	}
 	bad := receptionReaderInput(receptionChunkFixture(t, 258, 1, false))
@@ -152,7 +116,7 @@ func TestReceptionReaderAtomicImportAndInsideChunk(t *testing.T) {
 	if c.ImportChunks(id, []ReceptionHistoryChunkInput{receptionReaderInput(receptionChunkFixture(t, 257, 1, false)), bad}) == nil {
 		t.Fatal("invalid batch accepted")
 	}
-	if got, err := c.Cursor(context.Background(), id, 256); err != nil || got.Count != 0 || got.ScannedThrough != 256 {
+	if got, _, ok := c.Index(id, 256); !ok || len(got.Chunks) != 0 || *got.CacheBounds.Last != 256 {
 		t.Fatal("failed batch partly installed")
 	}
 	if c.ImportChunks(id, make([]ReceptionHistoryChunkInput, 9)) == nil ||
@@ -163,49 +127,8 @@ func TestReceptionReaderAtomicImportAndInsideChunk(t *testing.T) {
 	if err := c.ImportChunks(id, []ReceptionHistoryChunkInput{first, second}); err != nil {
 		t.Fatal("exact body reuse refused", err)
 	}
-	if _, err := c.Cursor(context.Background(), strings.Repeat("0", 64), 0); err == nil {
+	if _, _, ok := c.Index(strings.Repeat("0", 64), 0); ok {
 		t.Fatal("wrong recording read accepted")
-	}
-}
-
-func TestReceptionReaderQueryWallReversalAndScannedCursor(t *testing.T) {
-	c, _, id := receptionReaderFixture(t)
-	at := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
-	dates := []time.Time{at.Add(time.Hour), at, at.Add(2 * time.Second), at.Add(time.Second), at.Add(-time.Hour)}
-	input := receptionReaderDatedInput(t, 1, dates)
-	if err := c.ImportChunks(id, []ReceptionHistoryChunkInput{input}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := c.Query(context.Background(), id, at, at.Add(2*time.Second), 0)
-	if err != nil || got.Count != 2 || got.Rows[0].Sequence != 2 || got.Rows[1].Sequence != 4 ||
-		got.ScannedThrough != 5 || got.ScannedRows != 5 || got.More {
-		t.Fatal("wall-order shortcut or match-only continuation", err)
-	}
-	if next, err := c.Query(context.Background(), id, at, at.Add(2*time.Second), got.ScannedThrough); err != nil || next.Count != 0 || next.ScannedThrough != 5 {
-		t.Fatal("query continuation repeats unmatched tail")
-	}
-	none, err := c.Query(context.Background(), id, at.Add(10*time.Second), at.Add(11*time.Second), 0)
-	if err != nil || none.Count != 0 || none.ScannedThrough != 5 {
-		t.Fatal("empty filter failed to advance scanned cursor")
-	}
-	if _, err := c.Query(context.Background(), id, at, at.Add(time.Minute), 0); err != nil {
-		t.Fatal("exact sixty-second range refused", err)
-	}
-	for name, pair := range map[string][2]time.Time{
-		"empty": {at, at}, "backwards": {at, at.Add(-time.Nanosecond)}, "too_wide": {at, at.Add(time.Minute + time.Nanosecond)},
-		"offset":            {at.In(time.FixedZone("offset", 3600)), at.Add(time.Second)},
-		"year_zero":         {time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC), at},
-		"year_ten_thousand": {at, time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := c.Query(context.Background(), id, pair[0], pair[1], 0); err == nil {
-				t.Fatal("invalid time span accepted")
-			}
-		})
-	}
-	firstDate := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
-	if got, err := c.Query(context.Background(), id, firstDate, firstDate.Add(time.Second), 0); err != nil || got.ScannedThrough != 5 {
-		t.Fatal("year-one lower query boundary treated as missing", err)
 	}
 }
 
@@ -215,67 +138,29 @@ func TestReceptionReaderGapsFutureAndMaxUint(t *testing.T) {
 	if err := c.ImportChunks(id, inputs); err != nil {
 		t.Fatal(err)
 	}
-	for _, after := range []uint64{0, 3, 4} {
-		got, err := c.Cursor(context.Background(), id, after)
-		want := uint64(6)
-		if after == 0 {
-			want = 2
-		}
-		if err == nil || err.Error() != "cache_gap" || got.NextAvailable == nil || *got.NextAvailable != want || got.Count != 0 || got.ScannedThrough != after {
-			t.Fatal("gap silently skipped", after, err)
+	for _, sample := range []struct{ after, next uint64 }{{0, 2}, {3, 6}, {4, 6}} {
+		index, gap, ok := c.Index(id, sample.after)
+		if !ok || !gap || len(index.Chunks) == 0 || index.Chunks[0].FirstSequence != sample.next {
+			t.Fatal("gap silently skipped", sample.after, index)
 		}
 	}
-	// A query cannot hide an unavailable interval just because dates in that
-	// interval might not match; cache coverage is separate from time matching.
-	at := time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := c.Query(context.Background(), id, at, at.Add(time.Second), 1); err == nil || err.Error() != "cache_gap" {
-		t.Fatal("filtered interior gap ignored")
-	}
-	if future, err := c.Cursor(context.Background(), id, 99); err != nil || future.Count != 0 || future.ScannedThrough != 99 || future.NextAvailable != nil || future.More {
-		t.Fatal("future cursor did not remain unchanged", err)
+	if future, gap, ok := c.Index(id, 99); !ok || gap || len(future.Chunks) != 0 || future.After != 99 {
+		t.Fatal("future index invented history", future)
 	}
 	maximum := receptionReaderInput(receptionChunkFixture(t, math.MaxUint64-127, 128, true))
 	if err := c.ImportChunks(id, []ReceptionHistoryChunkInput{maximum}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.Cursor(context.Background(), id, math.MaxUint64-1)
-	if err != nil || got.Count != 1 || got.Rows[0].Sequence != math.MaxUint64 || got.ScannedThrough != math.MaxUint64 || got.More {
-		t.Fatal("max cursor overflow", err)
+	if got, gap, ok := c.Index(id, math.MaxUint64-1); !ok || gap || len(got.Chunks) != 1 || got.Chunks[0] != maximum.Descriptor {
+		t.Fatal("maximum sequence descriptor lost", got)
 	}
-	got, err = c.Cursor(context.Background(), id, math.MaxUint64)
-	if err != nil || got.Count != 0 || got.ScannedThrough != math.MaxUint64 || got.NextAvailable != nil || got.More {
-		t.Fatal("future/max cursor renewed or invented gap", err)
+	if got, gap, ok := c.Index(id, math.MaxUint64); !ok || gap || got.Chunks == nil || len(got.Chunks) != 0 || got.After != math.MaxUint64 ||
+		got.CacheBounds.Last == nil || *got.CacheBounds.Last != math.MaxUint64 {
+		t.Fatal("maximum sequence invented history", got)
 	}
 }
 
-func TestReceptionReaderQueryBudgetAndNoSourceCalls(t *testing.T) {
-	c, _, id := receptionReaderFixture(t)
-	if err := c.ImportChunks(id, []ReceptionHistoryChunkInput{receptionReaderInput(receptionChunkFixture(t, 1, 128, false))}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := c.scan(context.Background(), id, 0, time.Time{}, time.Time{}, time.Now().Add(-time.Nanosecond)); err == nil || err.Error() != "query_budget" || got.Count != 0 {
-		t.Fatal("expired scan budget accepted")
-	}
-	c.scanMu.Lock()
-	_, err := c.Cursor(context.Background(), id, 0)
-	c.scanMu.Unlock()
-	if err == nil || err.Error() != "query_budget" {
-		t.Fatal("concurrent scan not bounded")
-	}
-	c.mu.Lock()
-	_, err = c.Cursor(context.Background(), id, 0)
-	c.mu.Unlock()
-	if err == nil || err.Error() != "query_budget" {
-		t.Fatal("scan waited for cache writer")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if got, err := c.Cursor(ctx, id, 0); !errors.Is(err, context.Canceled) || got.Count != 0 {
-		t.Fatal("canceled scan accepted", err)
-	}
-	// This concrete owner has no function, interface, source, client or worker
-	// field. HTTP may only use its detached result/body accessors in the later
-	// route slice; this check is not a substitute for that integration test.
+func TestReceptionReaderCacheHasNoSourceCallbacks(t *testing.T) {
 	for _, typ := range []reflect.Type{reflect.TypeFor[ReceptionHistoryReaderCache](), reflect.TypeFor[ReceptionHistoryCache]()} {
 		for i := 0; i < typ.NumField(); i++ {
 			if kind := typ.Field(i).Type.Kind(); kind == reflect.Func || kind == reflect.Interface {
@@ -434,17 +319,7 @@ func TestReceptionReaderConcurrentCopiesAndRetention(t *testing.T) {
 						t.Error("body mutated")
 					}
 				}
-				got, err := c.Cursor(context.Background(), id, 0)
-				if err != nil && err.Error() != "query_budget" && err.Error() != "cache_gap" {
-					t.Error(err)
-				}
-				if err == nil {
-					for j := 1; j < got.Count; j++ {
-						if got.Rows[j].Sequence != got.Rows[j-1].Sequence+1 {
-							t.Error("torn rows")
-						}
-					}
-				}
+
 			}
 		}()
 	}
@@ -458,11 +333,365 @@ func TestReceptionReaderConcurrentCopiesAndRetention(t *testing.T) {
 	if !ok || !gap || *index.CacheBounds.First != 9 || *index.CacheBounds.Last != 264 || c.encoded.count != 256 {
 		t.Fatal("retention changed")
 	}
-	got, err := c.Cursor(context.Background(), id, 8)
-	if err != nil || got.Count != 128 || got.Rows[0].Sequence != 9 || got.ScannedThrough != 136 {
-		t.Fatal("parsed ring did not track encoded eviction", err)
+	for i := range c.encoded.count {
+		offset := (c.encoded.first + i) % maxReceptionChunks
+		rows := c.rows[offset]
+		if rows.count != 1 || rows.values[0].Sequence != uint64(9+i) {
+			t.Fatal("parsed ring did not track encoded eviction", i)
+		}
 	}
 	if c.ImportChunks(id, []ReceptionHistoryChunkInput{receptionReaderInput(receptionChunkFixture(t, 1, 1, false))}) == nil {
 		t.Fatal("evicted interval revived")
+	}
+}
+
+func receptionCacheFixture(t *testing.T) (*ReceptionHistoryCache, ReceptionRecordingBinding, string) {
+	t.Helper()
+	b := receptionTestMetadata().Binding
+	b.RecordingGeneration = 1
+	c, err := NewReceptionHistoryCache(true, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ReceptionRecordingID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, b, id
+}
+
+func TestReceptionCacheDisabledAndReplacement(t *testing.T) {
+	c, err := NewReceptionHistoryCache(false, ReceptionRecordingBinding{})
+	if err != nil || c != nil {
+		t.Fatal("disabled construction did work")
+	}
+	if _, _, ok := c.Index("", 0); ok {
+		t.Fatal("disabled index present")
+	}
+	if _, ok := c.ChunkBody("", ""); ok {
+		t.Fatal("disabled body present")
+	}
+	if _, ok := c.MetadataManifest(""); ok {
+		t.Fatal("disabled metadata present")
+	}
+	if _, ok := c.MetadataPage("", "", "", 0); ok {
+		t.Fatal("disabled page present")
+	}
+	if c.InstallChunks("", nil) == nil || c.InstallMetadata("", nil, time.Time{}) == nil || c.Reset(ReceptionRecordingBinding{}) == nil {
+		t.Fatal("disabled write accepted")
+	}
+	c, b, id := receptionCacheFixture(t)
+	p := receptionChunkFixture(t, 1, 1, false)
+	if err := c.InstallChunks(id, []PreparedReceptionChunk{p}); err != nil {
+		t.Fatal(err)
+	}
+	if c.InstallChunks(strings.Repeat("0", 64), []PreparedReceptionChunk{p}) == nil {
+		t.Fatal("foreign recording accepted")
+	}
+	if c.Reset(ReceptionRecordingBinding{}) == nil {
+		t.Fatal("invalid reset accepted")
+	}
+	if err := c.Reset(b); err != nil {
+		t.Fatal(err)
+	}
+	if body, ok := c.ChunkBody(id, p.Descriptor().Digest); !ok || body != p.Body() {
+		t.Fatal("same binding cleared history")
+	}
+	b.RecordingGeneration++
+	if err := c.Reset(b); err != nil {
+		t.Fatal(err)
+	}
+	newID, err := ReceptionRecordingID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.ChunkBody(id, p.Descriptor().Digest); ok {
+		t.Fatal("retired recording served")
+	}
+	if index, _, ok := c.Index(newID, 0); !ok || len(index.Chunks) != 0 || index.CacheBounds.First != nil {
+		t.Fatal("new recording retained bodies")
+	}
+	b.RecordingGeneration--
+	if c.Reset(b) == nil {
+		t.Fatal("same-node generation regressed")
+	}
+	b.RunID = "new-run"
+	if err := c.Reset(b); err != nil {
+		t.Fatal("new context cannot reset generation")
+	}
+}
+
+func TestReceptionCacheBoundedImportsAndGaps(t *testing.T) {
+	c, _, id := receptionCacheFixture(t)
+	a, b := receptionChunkFixture(t, 1, 2, false), receptionChunkFixture(t, 5, 2, false)
+	batch := []PreparedReceptionChunk{a, b}
+	if err := c.InstallChunks(id, batch); err != nil {
+		t.Fatal(err)
+	}
+	batch[0] = PreparedReceptionChunk{}
+	if body, ok := c.ChunkBody(id, a.Descriptor().Digest); !ok || body != a.Body() {
+		t.Fatal("input slice aliases cache")
+	}
+	index, gap, ok := c.Index(id, 0)
+	if !ok || gap || len(index.Chunks) != 2 || *index.CacheBounds.First != 1 || *index.CacheBounds.Last != 6 {
+		t.Fatal("initial cache bounds differ")
+	}
+	index.Chunks[0].Digest = "changed"
+	*index.CacheBounds.First = 99
+	index, gap, ok = c.Index(id, 2)
+	if !ok || !gap || len(index.Chunks) != 1 || index.Chunks[0].FirstSequence != 5 || *index.CacheBounds.First != 1 {
+		t.Fatal("interior gap or detached bounds lost")
+	}
+	if _, err := PrepareReceptionHistoryIndex(index); err != nil {
+		t.Fatal(err)
+	}
+	index, gap, ok = c.Index(id, math.MaxUint64)
+	if !ok || gap || len(index.Chunks) != 0 {
+		t.Fatal("future cursor invented gap")
+	}
+	if err := c.InstallChunks(id, []PreparedReceptionChunk{a, b}); err != nil {
+		t.Fatal("exact reuse refused")
+	}
+	changed := receptionChunkFixture(t, 1, 2, true)
+	if c.InstallChunks(id, []PreparedReceptionChunk{changed}) == nil {
+		t.Fatal("same interval mutated")
+	}
+	if c.InstallChunks(id, []PreparedReceptionChunk{receptionChunkFixture(t, 2, 2, false)}) == nil {
+		t.Fatal("partial overlap accepted")
+	}
+	if c.InstallChunks(id, make([]PreparedReceptionChunk, 9)) == nil {
+		t.Fatal("nine imports accepted")
+	}
+	if c.InstallChunks(id, []PreparedReceptionChunk{receptionChunkFixture(t, 7, 1, false), PreparedReceptionChunk{}}) == nil {
+		t.Fatal("invalid batch accepted")
+	}
+	index, _, _ = c.Index(id, 6)
+	if len(index.Chunks) != 0 {
+		t.Fatal("failed batch partly committed")
+	}
+}
+
+func TestReceptionCacheEvictionAndMaxCursor(t *testing.T) {
+	c, _, id := receptionCacheFixture(t)
+	first := receptionChunkFixture(t, 1, 1, false)
+	var batch []PreparedReceptionChunk
+	for i := uint64(1); i <= 256; i++ {
+		batch = append(batch, receptionChunkFixture(t, i, 1, false))
+		if len(batch) == 8 {
+			if err := c.InstallChunks(id, batch); err != nil {
+				t.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+	}
+	pinned, ok := c.ChunkBody(id, first.Descriptor().Digest)
+	if !ok {
+		t.Fatal("first body missing")
+	}
+	if err := c.InstallChunks(id, []PreparedReceptionChunk{receptionChunkFixture(t, 257, 1, false)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.ChunkBody(id, first.Descriptor().Digest); ok || pinned != first.Body() {
+		t.Fatal("eviction or pinned string changed")
+	}
+	index, gap, ok := c.Index(id, 0)
+	if !ok || !gap || len(index.Chunks) != 8 || *index.CacheBounds.First != 2 || *index.CacheBounds.Last != 257 {
+		t.Fatal("retention bound or gap differs")
+	}
+	if c.count != 256 || c.InstallChunks(id, []PreparedReceptionChunk{first}) == nil {
+		t.Fatal("evicted chunk revived")
+	}
+	var after uint64 = 1
+	var seen int
+	for {
+		index, gap, ok = c.Index(id, after)
+		if !ok || gap {
+			t.Fatal("retained continuous cursor failed")
+		}
+		if len(index.Chunks) == 0 {
+			break
+		}
+		seen += len(index.Chunks)
+		after = index.Chunks[len(index.Chunks)-1].LastSequence
+	}
+	if seen != 256 {
+		t.Fatal("paged index shortened retention")
+	}
+	maximum := receptionChunkFixture(t, math.MaxUint64-127, 128, true)
+	if err := c.InstallChunks(id, []PreparedReceptionChunk{maximum}); err != nil {
+		t.Fatal(err)
+	}
+	index, gap, ok = c.Index(id, math.MaxUint64)
+	if !ok || gap || len(index.Chunks) != 0 {
+		t.Fatal("maximum cursor overflow")
+	}
+	index, gap, ok = c.Index(id, math.MaxUint64-1)
+	if !ok || gap || len(index.Chunks) != 1 {
+		t.Fatal("cursor inside final chunk refused")
+	}
+}
+
+func TestReceptionCacheMetadataHoldAndNoRenewal(t *testing.T) {
+	c, b, id := receptionCacheFixture(t)
+	m := receptionTestMetadata()
+	m.Binding, m.Revision = b, 1
+	m.Sources = []ReceptionSource{{Generation: 1, StartedAt: m.PublishedAt, Kind: "live"}}
+	prepare := func() *PreparedReceptionMetadata {
+		p, err := PrepareReceptionMetadata(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	now := time.Now()
+	first := prepare()
+	if c.InstallMetadata(id, first, now.UTC()) == nil {
+		t.Fatal("wall-only hold clock accepted")
+	}
+	if err := c.InstallMetadata(id, first, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.InstallMetadata(id, first, now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if c.metadataInstalledAt != now {
+		t.Fatal("same token renewed hold")
+	}
+	m.Revision++
+	m.PublishedAt = m.PublishedAt.Add(-time.Second)
+	second := prepare()
+	if c.InstallMetadata(id, second, now.Add(6*time.Second-time.Nanosecond)) == nil {
+		t.Fatal("early metadata replacement accepted")
+	}
+	if err := c.InstallMetadata(id, second, now.Add(6*time.Second)); err != nil {
+		t.Fatal("wall reversal invalidated monotonic hold", err)
+	}
+	if _, ok := c.MetadataPage(id, first.manifest.Digest, "sources", 0); !ok {
+		t.Fatal("previous advertised token retired early")
+	}
+	copy, ok := c.MetadataManifest(id)
+	if !ok {
+		t.Fatal("current metadata missing")
+	}
+	copy.Pages[0].Digest = "changed"
+	if again, _ := c.MetadataManifest(id); again.Pages[0].Digest == "changed" {
+		t.Fatal("metadata copy aliases cache")
+	}
+	m.Revision++
+	third := prepare()
+	if err := c.InstallMetadata(id, third, now.Add(12*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.MetadataPage(id, first.manifest.Digest, "sources", 0); ok {
+		t.Fatal("third bundle retained or token redirected")
+	}
+	if _, ok := c.MetadataPage(id, second.manifest.Digest, "sources", 0); !ok {
+		t.Fatal("second token lost its six-second hold")
+	}
+	if c.InstallMetadata(id, first, now.Add(18*time.Second)) == nil {
+		t.Fatal("revision regression accepted")
+	}
+	m.PublishedAt = m.PublishedAt.Add(-time.Second)
+	if c.InstallMetadata(id, prepare(), now.Add(18*time.Second)) == nil {
+		t.Fatal("same revision changed capture")
+	}
+	m.Revision++
+	m.StartupAtCapture = ReceptionStartup{State: "unknown", Limited: true}
+	if err := c.InstallMetadata(id, prepare(), now.Add(18*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	m.Revision++
+	m.StartupAtCapture = ReceptionStartup{State: "open"}
+	if c.InstallMetadata(id, prepare(), now.Add(24*time.Second)) == nil {
+		t.Fatal("terminal marker revived")
+	}
+	b.RecordingGeneration++
+	if err := c.Reset(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.MetadataPage(id, second.manifest.Digest, "sources", 0); ok {
+		t.Fatal("old recording metadata served")
+	}
+}
+
+func TestReceptionCacheOwnsInstalledMetadata(t *testing.T) {
+	c, b, id := receptionCacheFixture(t)
+	m := receptionTestMetadata()
+	m.Binding, m.Revision = b, 1
+	m.Sources = []ReceptionSource{{Generation: 1, StartedAt: m.PublishedAt, Kind: "live"}}
+	p, err := PrepareReceptionMetadata(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := p.Manifest()
+	body, ok := p.Page("sources", 0)
+	if !ok {
+		t.Fatal("fixture page missing")
+	}
+	if err := c.InstallMetadata(id, p, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	*p = PreparedReceptionMetadata{}
+	if got, ok := c.MetadataManifest(id); !ok || !reflect.DeepEqual(got, want) {
+		t.Fatal("caller overwrite changed installed metadata")
+	}
+	if got, ok := c.MetadataPage(id, want.Digest, "sources", 0); !ok || got != body {
+		t.Fatal("caller overwrite changed installed page")
+	}
+	m.Revision++
+	p, err = PrepareReceptionMetadata(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := p.Manifest()
+	if err := c.InstallMetadata(id, p, c.metadataInstalledAt.Add(receptionMetadataHold)); err != nil {
+		t.Fatal(err)
+	}
+	*p = PreparedReceptionMetadata{}
+	if got, ok := c.MetadataManifest(id); !ok || !reflect.DeepEqual(got, second) {
+		t.Fatal("caller overwrite changed replacement metadata")
+	}
+	if got, ok := c.MetadataPage(id, want.Digest, "sources", 0); !ok || got != body {
+		t.Fatal("caller overwrite changed previous page")
+	}
+}
+
+func TestReceptionCacheConcurrentCopiesAndShape(t *testing.T) {
+	c, _, id := receptionCacheFixture(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 300 {
+				index, _, ok := c.Index(id, 0)
+				if !ok {
+					t.Error("recording changed")
+					return
+				}
+				for _, d := range index.Chunks {
+					if body, ok := c.ChunkBody(id, d.Digest); ok && receptionDigest([]byte(body)) != d.Digest {
+						t.Error("body changed")
+						return
+					}
+				}
+			}
+		}()
+	}
+	for i := uint64(1); i <= 300; i++ {
+		if err := c.InstallChunks(id, []PreparedReceptionChunk{receptionChunkFixture(t, i, 1, false)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	if reflect.TypeOf(c.chunks).Kind() != reflect.Array || len(c.chunks) != 256 || unsafe.Sizeof(PreparedReceptionChunk{}) != unsafe.Sizeof(ReceptionChunkDescriptor{})+unsafe.Sizeof("") {
+		t.Fatal("cache no longer holds only fixed descriptors and body strings")
+	}
+	// The combined source/node test imports this concrete type and counts all
+	// retained bodies plus its inline array. No independent cache generation or
+	// parsed rows are retained by this type; metadata has two explicit pointers.
+	if reflect.TypeOf(c.currentMetadata) != reflect.TypeOf((*PreparedReceptionMetadata)(nil)) ||
+		reflect.TypeOf(c.previousMetadata) != reflect.TypeOf((*PreparedReceptionMetadata)(nil)) {
+		t.Fatal("metadata holder changed")
 	}
 }

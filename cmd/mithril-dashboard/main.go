@@ -48,10 +48,7 @@ func parseReaderConfig(flags *flag.FlagSet, args []string, goos string) (readerC
 	flags.BoolVar(&o.NetworkDetails, "network-details", false, "Include TVU and repair socket-memory details (requires --public-resources)")
 	flags.BoolVar(&o.ReceptionHistory, "reception-history", false, "Include bounded authenticated reception history (requires --public-resources, --replay-details and --network-details)")
 	flags.BoolVar(&o.CacheDetails, "cache-details", false, "Include AccountsDB read-cache gauges (requires --public-resources)")
-	flags.BoolVar(&o.ProductionDetails, "production-details", false, "Include local producer lifecycle and latest terminal details (requires --public-resources)")
 	flags.BoolVar(&o.StorageDetails, "storage-details", false, "Include runtime database write-stall details (requires --public-resources)")
-	flags.BoolVar(&o.MachineDetails, "machine-details", false, "Include bounded machine topology and sampled thread-mask details (requires --public-resources)")
-	flags.StringVar(&o.HistoryDir, "history-dir", "", "Private dedicated directory for 30 days of public aggregate history")
 	flags.StringVar(&o.ClusterFile, "cluster-file", "", "Read-only public snapshot written by mithril-dashboard-collect")
 	if err := flags.Parse(args); err != nil {
 		return config, err
@@ -78,8 +75,8 @@ func parseReaderConfig(flags *flag.FlagSet, args []string, goos string) (readerC
 		infer("storage-details", &o.StorageDetails, o.Resources)
 		infer("fast-executed", &o.FastExecuted, o.ReplayDetails)
 	}
-	requiresResources := o.Harmonic || o.ReplayDetails || o.NetworkDetails || o.CacheDetails || o.ProductionDetails || o.StorageDetails || o.MachineDetails || o.ReceptionHistory
-	requiresPublic := requiresResources || o.Resources || o.Peers || o.LocalPeers || o.HistoryDir != "" || o.ClusterFile != ""
+	requiresResources := o.Harmonic || o.ReplayDetails || o.NetworkDetails || o.CacheDetails || o.StorageDetails || o.ReceptionHistory
+	requiresPublic := requiresResources || o.Resources || o.Peers || o.LocalPeers || o.ClusterFile != ""
 	switch {
 	case !filepath.IsAbs(config.socket):
 		return config, errors.New("--node-socket must be an absolute path (required outside Linux)")
@@ -93,8 +90,8 @@ func parseReaderConfig(flags *flag.FlagSet, args []string, goos string) (readerC
 		return config, errors.New("detail options require --public-resources")
 	case o.ReceptionHistory && (!o.ReplayDetails || !o.NetworkDetails):
 		return config, errors.New("--reception-history requires --replay-details and --network-details")
-	case o.HistoryDir != "" && !filepath.IsAbs(o.HistoryDir), o.ClusterFile != "" && !filepath.IsAbs(o.ClusterFile):
-		return config, errors.New("--history-dir and --cluster-file, if set, must be absolute paths")
+	case o.ClusterFile != "" && !filepath.IsAbs(o.ClusterFile):
+		return config, errors.New("--cluster-file must be an absolute path")
 	}
 	return config, nil
 }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a completed Mainnet voting epoch
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=3min
+
+[Install]
+WantedBy=timers.target

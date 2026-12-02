@@ -1,0 +1,24 @@
+[Unit]
+Description=Refresh the dashboard voting comparison
+
+[Service]
+Type=oneshot
+User=mithril-dashboard-collect
+Group=mithril-dashboard
+EnvironmentFile=/etc/mithril-dashboard/voting.env
+StateDirectory=mithril-dashboard-voting
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/mithril-dashboard-voting.py --vote-account ${VOTE_ACCOUNT} --output /var/lib/mithril-dashboard-voting/voting-performance.json
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/srv/mithril-node -/run/mithril-node -/run/mithril-dashboard-feed
+TimeoutStartSec=9min
+MemoryMax=256M
+TasksMax=16

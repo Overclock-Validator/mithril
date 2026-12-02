@@ -174,7 +174,23 @@ func TestReplayDetailReaderRealFeedAllPages(t *testing.T) {
 			t.Cleanup(feed.Close)
 			client := newCollector(path)
 			t.Cleanup(client.client.CloseIdleConnections)
-			replayDetailWaitManifest(t, client.client, "http://node/details/replay")
+			native := replayDetailWaitManifest(t, client.client, "http://node/details/replay")
+			if native.Count != count || native.PageCount != (count+1)/2 {
+				t.Fatal("native manifest changed known empty or full history")
+			}
+			if count > 0 {
+				url := "http://node/details/replay?page=0&generation=" + native.Generation
+				status, body, headers := replayDetailHTTP(t, client.client, "GET", url, "")
+				var page ReplayDetailPage
+				if status != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Page != 0 ||
+					page.Generation != native.Generation || !sameReplayDetailBinding(page.Binding, native.Binding) ||
+					headers.Get(replayDetailRemainingHeader) != "" {
+					t.Fatal("invalid native page response")
+				}
+			}
+			if feed.server.ReadTimeout != 2*time.Second || feed.server.WriteTimeout != 2*time.Second || feed.server.MaxHeaderBytes != 4096 {
+				t.Fatal("native server limits changed")
+			}
 			r := replayDetailReaderFixture(t, core, time.Now(), path)
 			r.collect(context.Background())
 			got := r.lookup("", false, time.Now())

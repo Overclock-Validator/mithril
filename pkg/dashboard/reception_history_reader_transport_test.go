@@ -280,9 +280,9 @@ func TestReceptionCollectorRealUnixFixedTokenAndBudgets(t *testing.T) {
 		t.Fatal("old metadata was redated as current")
 	}
 	latest := chunks[len(chunks)-1]
-	got, err := r.cache.Cursor(context.Background(), root.RecordingID, latest.descriptor.FirstSequence-1)
-	if err != nil || got.Count != 128 || got.ScannedThrough != latest.descriptor.LastSequence || r.cacheGaps != 1 {
-		t.Fatal("latest partial retained rows or gap disclosure differ", err)
+	index, gap, ok := r.cache.Index(root.RecordingID, latest.descriptor.FirstSequence-1)
+	if !ok || gap || len(index.Chunks) != 1 || index.Chunks[0] != latest.descriptor || r.cacheGaps != 1 {
+		t.Fatal("latest partial retained descriptor or gap disclosure differs")
 	}
 	for _, p := range chunks {
 		body, ok := r.cache.ChunkBody(root.RecordingID, p.descriptor.Digest)
@@ -349,9 +349,9 @@ func TestReceptionCollectorRealUnixGapOutrunAndMaxCursor(t *testing.T) {
 	if r.cursor != 14 || r.cacheGaps != 2 || r.last.Startup.Losses != (ReceptionLosses{}) {
 		t.Fatal("gap became source loss or cursor stopped", r.cursor, r.cacheGaps)
 	}
-	read, err := r.cache.Cursor(context.Background(), r.last.RecordingID, 10)
-	if err == nil || read.NextAvailable == nil || *read.NextAvailable != 14 {
-		t.Fatal("interior availability gap disappeared", err)
+	index, gap, ok := r.cache.Index(r.last.RecordingID, 11)
+	if !ok || !gap || len(index.Chunks) != 1 || index.Chunks[0].FirstSequence != 14 {
+		t.Fatal("interior availability gap disappeared", index)
 	}
 	// Simulate a source that outruns both adapters without changing protocol
 	// counters. The next exact range still advances after explicit refusal.
@@ -845,107 +845,6 @@ func TestReceptionCollectorRealUnixCycleDeadlineKeepsValidatedPrefix(t *testing.
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Fatal("timed-out request remained active")
-	}
-}
-
-func TestReceptionCollectorActualFeedSixSecondMetadataHold(t *testing.T) {
-	m := maximumReceptionMetadata()
-	m.Binding = receptionCollectorMetadata().Binding
-	m.StartupAtCapture = ReceptionStartup{State: "open"}
-	var changed atomic.Bool
-	sample := ReceptionHistorySampler{Metadata: func() (ReceptionHistoryCapture, error) {
-		at := time.Now()
-		value := m
-		value.PublishedAt = at.UTC()
-		value.Sources = append([]ReceptionSource(nil), m.Sources...)
-		value.Sources[0].Retired = changed.Load()
-		return ReceptionHistoryCapture{Metadata: value, PublishedAt: at}, nil
-	}, ChunkBody: func(ReceptionRecordingBinding, ReceptionChunkDescriptor) (string, bool) { return "", false }}
-	snapshot := func() Snapshot {
-		s := testSnapshot(time.Now().UTC())
-		s.RunID, s.StartedAt, s.GenesisHash = m.Binding.RunID, m.Binding.NodeStartedAt, &m.Binding.GenesisHash
-		return s
-	}
-	path := socketPath(t)
-	feed, err := ListenFeedWithDetails(context.Background(), path, "", snapshot, DetailSamplers{Reception: &sample})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(feed.Close)
-	c := newCollector(path)
-	c.public, c.publicOptions = true, PublicOptions{Resources: true, ReplayDetails: true, NetworkDetails: true, ReceptionHistory: true}
-	t.Cleanup(c.client.CloseIdleConnections)
-	var first ReceptionHistoryRoot
-	waitReceptionTest(t, func() bool {
-		status, body, _ := receptionHTTPTest(t, c.client, receptionHistoryPath)
-		if status != 200 {
-			return false
-		}
-		first, err = decodeReceptionHistoryRoot([]byte(body))
-		return err == nil
-	})
-	feed.reception.mu.RLock()
-	cache := feed.reception.cache
-	cache.mu.RLock()
-	installedAt := cache.metadataInstalledAt
-	cache.mu.RUnlock()
-	feed.reception.mu.RUnlock()
-	if len(first.Metadata.Pages) != 52 || installedAt.IsZero() {
-		t.Fatal("actual source maximum token missing")
-	}
-	// Start shortly before the real six-second boundary, without rewriting a
-	// clock or token. A bounded transfer checks that the previous token remains
-	// available while the source replaces its current one.
-	if delay := time.Until(installedAt.Add(receptionMetadataHold - 600*time.Millisecond)); delay > 0 {
-		time.Sleep(delay)
-	}
-	c.poll(context.Background(), time.Now().UTC())
-	r, err := newReceptionHistoryReader(c.client, &c.receptionGate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(r.client.CloseIdleConnections)
-	transferStarted := time.Now()
-	r.collect(context.Background())
-	if r.pending == nil || r.pending.manifest.Digest != first.Metadata.Digest {
-		t.Fatal("first fixed transfer missing")
-	}
-	changed.Store(true)
-	var body, reason string
-	for time.Since(transferStarted) < receptionMetadataHold {
-		time.Sleep(receptionHistoryInterval)
-		c.poll(context.Background(), time.Now().UTC())
-		r.collect(context.Background())
-		body, _, reason = r.rootBody(time.Now())
-		if body != "" {
-			break
-		}
-	}
-	if elapsed := time.Since(transferStarted); body == "" || elapsed >= receptionMetadataHold {
-		t.Fatal("actual fixed-token transfer exceeded six-second bound", elapsed, reason)
-	}
-	root, err := decodeReceptionHistoryRoot([]byte(body))
-	if reason != "" || err != nil || root.Metadata.Digest != first.Metadata.Digest || root.Metadata.Revision != 1 {
-		t.Fatal("actual retained previous token did not finish", reason, err)
-	}
-	status, sourceBody, _ := receptionHTTPTest(t, c.client, receptionHistoryPath)
-	latest, err := decodeReceptionHistoryRoot([]byte(sourceBody))
-	if status != 200 || err != nil || latest.Metadata.Revision != 2 || latest.Metadata.Digest == first.Metadata.Digest {
-		t.Fatal("actual node6s replacement not witnessed", status, err)
-	}
-	feed.reception.mu.RLock()
-	cache = feed.reception.cache
-	cache.mu.RLock()
-	currentAt, currentDigest := cache.metadataInstalledAt, cache.currentMetadata.manifest.Digest
-	cache.mu.RUnlock()
-	feed.reception.mu.RUnlock()
-	if currentDigest != latest.Metadata.Digest || currentAt.Sub(installedAt) < receptionMetadataHold {
-		t.Fatal("source token changed before hold", currentAt.Sub(installedAt))
-	}
-	page := first.Metadata.Pages[0]
-	status, pageBody, _ := receptionHTTPTest(t, c.client, receptionHistoryPath+"/metadata/"+first.RecordingID+"/"+first.Metadata.Digest+"/"+page.Kind+"/"+strconv.Itoa(page.Page))
-	if status != 200 || receptionDigest([]byte(pageBody)) != page.Digest {
-		t.Fatal("actual previous token retired before reader completion")
 	}
 }
 

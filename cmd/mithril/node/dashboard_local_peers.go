@@ -111,12 +111,7 @@ func localPeerMeasurement(binding dashboard.NodeNetworkBinding, clientGeneration
 		RetainedAdverts: s.RetainedAdverts, CapacityRefusals: s.CapacityRefusals,
 		Rows: make([]dashboard.LocalPeerRow, 0, len(s.Rows))}
 	for _, row := range s.Rows {
-		// Match the existing recent-peer projection: Agave prerelease bits do
-		// not become an ordinary semantic minor or patch version.
-		minor, patch := row.Version.Minor&0x3fff, row.Version.Patch
-		if row.Version.Minor>>14 != 0 {
-			patch = 0
-		}
+		minor, patch := peerBaseMinorPatch(row.Version)
 		detail.Rows = append(detail.Rows, dashboard.LocalPeerRow{Identity: solana.PublicKey(row.Pubkey).String(),
 			ObservedAt: row.ReceivedAt.UTC(), Outset: row.Outset, Wallclock: row.Wallclock,
 			Version: dashboard.LocalPeerVersion{Major: row.Version.Major, Minor: minor, Patch: patch,

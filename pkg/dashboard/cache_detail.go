@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -58,8 +59,7 @@ type CacheActivityDetail struct {
 }
 
 // CacheProgramSets counts scoped program-cache Set calls, including updates.
-// Accepted and refused calls are not unique programs or current residency;
-// refusals are not FD spills. Saturation is unknown, not zero.
+// Refusals count oversized Set calls. A saturated count is unknown.
 // The count shares the enclosing activity instance and cache capture lifetime.
 type CacheProgramSets struct {
 	Scope  string  `json:"scope"`
@@ -76,6 +76,7 @@ type CacheInsertionWeights struct {
 	ProgramReason             string  `json:"program_reason"`
 	CommonLargeAdmissionBytes *uint64 `json:"common_large_admission_bytes,string"`
 	CommonLargeReason         string  `json:"common_large_reason"`
+	ProgramPreparedCostUnits  *uint64 `json:"-"` // Compatible optional response header.
 }
 
 // CacheActivityWindow holds raw observed lookup deltas, not an exact rolling
@@ -139,6 +140,9 @@ type CacheCommonDetail struct {
 	LargeEstimatedEntries     uint64  `json:"large_estimated_entries,string"`
 	FixedEmptyOccupiedEntries *uint64 `json:"fixed_empty_occupied_entries,string,omitempty"`
 	FixedSmallOccupiedEntries *uint64 `json:"fixed_small_occupied_entries,string,omitempty"`
+	// Slot widths travel separately from the strict canonical JSON.
+	FixedEmptySlotBytes uint64 `json:"-"`
+	FixedSmallSlotBytes uint64 `json:"-"`
 }
 
 // CacheDetailCapture retains the original monotonic owner deadline.
@@ -263,8 +267,90 @@ func (g cacheDetailGate) matches(b CacheDetailBinding) bool {
 		(a.GenesisHash == nil) == (b.GenesisHash == nil) && (a.GenesisHash == nil || *a.GenesisHash == *b.GenesisHash)
 }
 
+const cacheFixedSlotBytesHeader = "Mithril-Cache-Fixed-Slot-Bytes"
+const cacheProgramPreparedUnitsHeader = "Mithril-Cache-Program-Prepared-Units"
+
+// Prepared charges include updates and may include a concurrent Set before
+// it has been published. The cumulative charge must cover the resident charge.
+func (d CacheDetail) validProgramPreparedUnits(units uint64) bool {
+	if d.Program.CostUnitBytes != 1<<20 || units == ^uint64(0) || d.Activity == nil || d.Activity.InsertionWeights == nil {
+		return false
+	}
+	w := d.Activity.InsertionWeights
+	return w.ProgramCostUnits != nil && w.ProgramReason == "" && units >= *w.ProgramCostUnits
+}
+
+func readCacheProgramPreparedUnits(detail CacheDetail, values []string) string {
+	if len(values) != 1 || len(values[0]) > 20 {
+		return ""
+	}
+	units, err := strconv.ParseUint(values[0], 10, 64)
+	if err != nil || strconv.FormatUint(units, 10) != values[0] || !detail.validProgramPreparedUnits(units) {
+		return ""
+	}
+	return values[0]
+}
+
+func (c CacheCommonDetail) fixedSlotBytesHeader() string {
+	empty, small := c.FixedEmptySlotBytes, c.FixedSmallSlotBytes
+	if c.Layout != "fixed" || empty == 0 || small == 0 || c.FixedEmptyCapacityEntries == 0 ||
+		c.FixedSmallCapacityEntries == 0 || c.LargeCapacityBytes >= c.ConfiguredBudgetBytes {
+		return ""
+	}
+	budget := c.ConfiguredBudgetBytes - c.LargeCapacityBytes
+	if empty > budget/c.FixedEmptyCapacityEntries || small > (budget-empty*c.FixedEmptyCapacityEntries)/c.FixedSmallCapacityEntries {
+		return ""
+	}
+	return strconv.FormatUint(empty, 10) + "," + strconv.FormatUint(small, 10)
+}
+
+func readCacheFixedSlotBytes(common CacheCommonDetail, values []string) string {
+	if len(values) != 1 || len(values[0]) > 41 {
+		return ""
+	}
+	empty, small, ok := strings.Cut(values[0], ",")
+	if !ok {
+		return ""
+	}
+	var err error
+	common.FixedEmptySlotBytes, err = strconv.ParseUint(empty, 10, 64)
+	if err != nil {
+		return ""
+	}
+	common.FixedSmallSlotBytes, err = strconv.ParseUint(small, 10, 64)
+	if err != nil || common.fixedSlotBytesHeader() != values[0] {
+		return ""
+	}
+	return values[0]
+}
+
+// Cache response headers are bound to a single canonical capture.
+type cacheDetailHeaders struct {
+	fixedSlotBytes       string
+	programPreparedUnits string
+}
+
+func (h *cacheDetailHeaders) retainMatching(previous cacheDetailHeaders) {
+	if h.fixedSlotBytes != previous.fixedSlotBytes {
+		h.fixedSlotBytes = ""
+	}
+	if h.programPreparedUnits != previous.programPreparedUnits {
+		h.programPreparedUnits = ""
+	}
+}
+
+func (h cacheDetailHeaders) write(header http.Header) {
+	if h.fixedSlotBytes != "" {
+		header.Set(cacheFixedSlotBytesHeader, h.fixedSlotBytes)
+	}
+	if h.programPreparedUnits != "" {
+		header.Set(cacheProgramPreparedUnitsHeader, h.programPreparedUnits)
+	}
+}
+
 type cacheDetailPublication struct {
 	body       string
+	headers    cacheDetailHeaders
 	freshUntil time.Time
 	gate       cacheDetailGate
 	reason     string
@@ -317,8 +403,17 @@ func (s *cacheDetailSource) update(snapshot Snapshot, now time.Time) {
 		return
 	}
 	p.body, p.freshUntil = string(body), capture.FreshUntil
-	if previous := s.latest.Load(); previous != nil && previous.body == p.body && previous.freshUntil.Before(p.freshUntil) {
-		p.freshUntil = previous.freshUntil
+	p.headers.fixedSlotBytes = capture.Detail.Common.fixedSlotBytesHeader()
+	if a := capture.Detail.Activity; a != nil && a.InsertionWeights != nil {
+		if units := a.InsertionWeights.ProgramPreparedCostUnits; units != nil && capture.Detail.validProgramPreparedUnits(*units) {
+			p.headers.programPreparedUnits = strconv.FormatUint(*units, 10)
+		}
+	}
+	if previous := s.latest.Load(); previous != nil && previous.body == p.body {
+		p.headers.retainMatching(previous.headers)
+		if previous.freshUntil.Before(p.freshUntil) {
+			p.freshUntil = previous.freshUntil
+		}
 	}
 }
 
@@ -357,6 +452,7 @@ func (s *cacheDetailSource) serveHTTP(w http.ResponseWriter, r *http.Request) {
 					reason = "status_stale"
 				} else {
 					status, body = http.StatusOK, p.body
+					p.headers.write(w.Header())
 				}
 			}
 		}

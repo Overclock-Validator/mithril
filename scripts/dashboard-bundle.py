@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package locally built Mithril binaries with an approved viewer distribution."""
+"""Package Mithril dashboard binaries and operator files, optionally with an approved viewer."""
 
 import argparse
 from contextlib import contextmanager
@@ -28,10 +28,15 @@ RELEASE_FILES = (
     "examples/dashboard/mithril-dashboard.service",
     "examples/dashboard/mithril-dashboard-collect.service",
     "examples/dashboard/mithril-dashboard-collect.timer",
+    "examples/dashboard/mithril-dashboard-voting.service",
+    "examples/dashboard/mithril-dashboard-voting.timer",
+    "scripts/dashboard-voting.py",
     "examples/dashboard/mithril-dashboard.service.d/20-standard-origin.conf",
 )
 ASSET = re.compile(
     r"(?:assets/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:js|css)"
+    r"|assets/[a-z]{2,5}(?:-[a-z]{2,3})?-[A-Za-z0-9_-]{8}\.svg"
+    r"|brand/overclock-touch-icon\.png"
     r"|brand/[A-Za-z0-9][A-Za-z0-9._-]*\.svg"
     r"|fonts/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:ttf|woff2?)"
     r"|licenses/[A-Za-z0-9][A-Za-z0-9._-]*\.txt)"
@@ -113,14 +118,18 @@ def viewer_files(dist, manifest):
     return files, expected
 
 
-def make_bundle(binaries, dist, manifest, output, target):
+def make_bundle(binaries, dist, manifest, output, target, api_only=False):
+    if api_only and (dist is not None or manifest is not None):
+        raise ValueError("--api-only takes the binaries directory and output path only")
+    if not api_only and (dist is None or manifest is None):
+        raise ValueError("viewer bundles require both the viewer distribution and its manifest")
     if binaries.is_symlink() or not binaries.is_dir():
         raise ValueError("binary input must be a real directory")
     if target == "linux-amd64" or "linux-amd64" in output.name.lower():
         for name in BINARIES:
             check_linux_binary(binaries / name)
     repo = Path(__file__).resolve().parents[1]
-    files, expected = viewer_files(dist, manifest)
+    files, expected = ({}, {}) if api_only else viewer_files(dist, manifest)
     with tempfile.TemporaryDirectory(prefix=".dashboard-bundle-", dir=output.parent) as work:
         archive = Path(work) / "bundle.tar.gz"
         sums = []
@@ -164,13 +173,14 @@ def make_bundle(binaries, dist, manifest, output, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("native", "linux-amd64"), default="native")
+    parser.add_argument("--api-only", action="store_true", help="package the backend without a viewer")
     parser.add_argument("binaries", type=Path)
-    parser.add_argument("viewer_dist", type=Path)
-    parser.add_argument("viewer_manifest", type=Path)
+    parser.add_argument("viewer_dist", type=Path, nargs="?")
+    parser.add_argument("viewer_manifest", type=Path, nargs="?")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
-        make_bundle(args.binaries, args.viewer_dist, args.viewer_manifest, args.output, args.target)
+        make_bundle(args.binaries, args.viewer_dist, args.viewer_manifest, args.output, args.target, args.api_only)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.exit(1, f"dashboard bundle: {error}\n")
 

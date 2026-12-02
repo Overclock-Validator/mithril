@@ -307,25 +307,3 @@ func TestReceptionMonitoringSpoolAndHydration(t *testing.T) {
 	require.False(t, s.HasSlot, "spool hydration is not socket reception")
 	require.Zero(t, s.RetainedSlots)
 }
-
-func BenchmarkReceptionMonitoring(b *testing.B) {
-	for _, enabled := range []bool{false, true} {
-		name := "disabled"
-		if enabled {
-			name = "enabled"
-		}
-		b.Run(name, func(b *testing.B) {
-			r := NewUDPReceiver("")
-			if enabled {
-				r.EnableReceptionMonitoring()
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if r.reception != nil {
-					r.reception.observe(uint64(i%64), time.Now())
-				}
-			}
-		})
-	}
-}

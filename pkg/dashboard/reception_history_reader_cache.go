@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"sync"
@@ -12,7 +11,6 @@ const (
 	receptionReaderMetadataTTL   = 30 * time.Second
 	receptionReaderMetadataLimit = 3 << 20
 	receptionReaderScanBudget    = 25 * time.Millisecond
-	receptionReaderPageRows      = 128
 )
 
 // ReceptionHistoryChunkInput is one untrusted descriptor/body pair. Imports
@@ -22,34 +20,14 @@ type ReceptionHistoryChunkInput struct {
 	Body       string
 }
 
-// ReceptionHistoryRow is the exact original ten-column occurrence tuple. It
-// contains only scalar values and its original UTC date, never a source handle.
-type ReceptionHistoryRow = receptionChunkRow
-
-// ReceptionHistoryRead is a bounded detached result, not a cache generation.
-// Count is at most128; the fixed129-row capacity also bounds future encoding
-// lookahead. ScannedThrough advances over nonmatching dates as well as matches.
-// More means unscanned cached sequences exist, not that they match the filter.
-// On failure no rows/cursor advancement are returned; NextAvailable identifies
-// a gap the caller must explicitly acknowledge before continuing.
-type ReceptionHistoryRead struct {
-	RecordingID                       string
-	After, ScannedThrough             uint64
-	CacheBounds                       ReceptionSequenceBounds
-	NextAvailable                     *uint64
-	Rows                              [129]ReceptionHistoryRow
-	Count, ScannedRows, ScannedChunks int
-	More                              bool
-}
-
 type receptionReaderMetadata struct {
 	bundle      *PreparedReceptionMetadata
 	installedAt time.Time
 }
 
 // ReceptionHistoryReaderCache owns one mutable encoded ring and its parallel
-// fixed parsed rows. The encoded cache is private: callers can obtain one body,
-// eight descriptors or one fixed row result, never the cache or a generation.
+// fixed parsed rows. Historical accessors return one body or at most eight
+// descriptors, never the cache or a generation.
 // One collector imports batches; bounded gates reject overlapping import/scan
 // work. No method performs I/O, source callbacks, polling or encoding on reads.
 type ReceptionHistoryReaderCache struct {
@@ -180,120 +158,6 @@ func (c *ReceptionHistoryReaderCache) Index(recordingID string, after uint64) (R
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.encoded.Index(recordingID, after)
-}
-
-// Cursor copies the next at most128 occurrences, in sequence rather than date
-// order. History does not acquire a live source lease by being read.
-func (c *ReceptionHistoryReaderCache) Cursor(ctx context.Context, recordingID string, after uint64) (ReceptionHistoryRead, error) {
-	return c.scan(ctx, recordingID, after, time.Time{}, time.Time{}, time.Now().Add(receptionReaderScanBudget))
-}
-
-// Query applies an exact original UTC [start,end) filter over at most sixty
-// seconds. It still scans nonmatching future/reversed dates to advance through
-// every sequence. A parser at the route boundary owns canonical URL spelling.
-func (c *ReceptionHistoryReaderCache) Query(ctx context.Context, recordingID string, start, end time.Time, after uint64) (ReceptionHistoryRead, error) {
-	if !validReceptionQueryTime(start) || !validReceptionQueryTime(end) {
-		return ReceptionHistoryRead{}, errors.New("invalid_query")
-	}
-	start, end = start.UTC(), end.UTC()
-	if !start.Before(end) || end.Sub(start) > time.Minute {
-		return ReceptionHistoryRead{}, errors.New("invalid_query")
-	}
-	return c.scan(ctx, recordingID, after, start, end, time.Now().Add(receptionReaderScanBudget))
-}
-
-func validReceptionQueryTime(at time.Time) bool {
-	_, offset := at.Zone()
-	return at.Year() >= 1 && at.Year() <= 9999 && offset == 0
-}
-
-func (c *ReceptionHistoryReaderCache) scan(ctx context.Context, recordingID string, after uint64, start, end, deadline time.Time) (ReceptionHistoryRead, error) {
-	out := ReceptionHistoryRead{RecordingID: recordingID, After: after, ScannedThrough: after}
-	if c == nil {
-		return out, errors.New("source_unavailable")
-	}
-	if !c.scanMu.TryLock() {
-		return out, errors.New("query_budget")
-	}
-	defer c.scanMu.Unlock()
-	if !c.mu.TryRLock() {
-		return out, errors.New("query_budget")
-	}
-	defer c.mu.RUnlock()
-	if recordingID != c.encoded.recordingID {
-		return out, errors.New("binding_changed")
-	}
-	if ctx.Err() != nil {
-		return out, ctx.Err()
-	}
-	if !time.Now().Before(deadline) {
-		return out, errors.New("query_budget")
-	}
-	if c.encoded.count == 0 {
-		return out, nil
-	}
-	first := c.encoded.chunks[c.encoded.first].descriptor.FirstSequence
-	last := c.encoded.chunks[(c.encoded.first+c.encoded.count-1)%maxReceptionChunks].descriptor.LastSequence
-	out.CacheBounds = ReceptionSequenceBounds{First: &first, Last: &last}
-	filtered := !end.IsZero()
-	for i := 0; i < c.encoded.count; i++ {
-		index := (c.encoded.first + i) % maxReceptionChunks
-		d := c.encoded.chunks[index].descriptor
-		if d.LastSequence <= after {
-			continue
-		}
-		out.ScannedChunks++
-		if d.FirstSequence > out.ScannedThrough && d.FirstSequence-out.ScannedThrough > 1 {
-			next := d.FirstSequence
-			out.NextAvailable = &next
-			return receptionReadFailure(out, errors.New("cache_gap"))
-		}
-		for j := 0; j < c.rows[index].count; j++ {
-			row := c.rows[index].values[j]
-			if row.Sequence <= after {
-				continue
-			}
-			// ponytail: one cooperative check per32 of at most32,768 rows.
-			// No blocking lock wait or callback can extend this scan's budget.
-			if out.ScannedRows%32 == 0 {
-				if err := ctx.Err(); err != nil {
-					return receptionReadFailure(out, err)
-				}
-				if !time.Now().Before(deadline) {
-					return receptionReadFailure(out, errors.New("query_budget"))
-				}
-			}
-			out.ScannedRows++
-			out.ScannedThrough = row.Sequence
-			if !filtered || !row.At.Before(start) && row.At.Before(end) {
-				out.Rows[out.Count] = row
-				out.Count++
-				if out.Count == receptionReaderPageRows {
-					if err := ctx.Err(); err != nil {
-						return receptionReadFailure(out, err)
-					}
-					if !time.Now().Before(deadline) {
-						return receptionReadFailure(out, errors.New("query_budget"))
-					}
-					out.More = row.Sequence < last
-					return out, nil
-				}
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return receptionReadFailure(out, err)
-	}
-	if !time.Now().Before(deadline) {
-		return receptionReadFailure(out, errors.New("query_budget"))
-	}
-	return out, nil
-}
-
-func receptionReadFailure(out ReceptionHistoryRead, err error) (ReceptionHistoryRead, error) {
-	clear(out.Rows[:])
-	out.Count, out.ScannedThrough, out.More = 0, out.After, false
-	return out, err
 }
 
 // InstallMetadata retains up to six completed body-free bundles. Capacity can

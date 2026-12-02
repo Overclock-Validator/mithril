@@ -183,6 +183,9 @@ type ShredHistory struct {
 	publicationMu sync.RWMutex
 	publication   atomic.Pointer[ShredHistorySnapshot]
 	metadata      atomic.Pointer[ShredHistoryMetadata]
+	blockRootsMu  sync.RWMutex
+	blockRoots    []ShredHistoryBlockRoots
+	nextBlock     int
 	binding       ShredHistoryBinding
 	limits        shredHistoryLimits
 	// The following fields belong only to the consumer.

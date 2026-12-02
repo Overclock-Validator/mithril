@@ -16,29 +16,27 @@ profile = "standard"
 public_origin = "https://dashboard.example.com"
 ```
 
-After the one-time setup enables the reader path unit and configures the
-gateway, start Mithril through your normal node service. For a standalone node,
-the equivalent command is
+Start Mithril through its normal node service after provisioning the reader
+and gateway. For a standalone node, the equivalent command is
 
 ```sh
 mithril run --config /etc/mithril/config.toml
 ```
 
-The node starts its private feed, systemd starts the reader, and the viewer
-connects through the HTTPS address in the config.
-
-1. Complete the one-time account, reader, viewer and authenticated gateway
-   setup. [Production HTTPS setup](#production-https-setup)
+1. Provision the account, reader and authenticated HTTPS gateway. Install
+   the viewer assets if you want the gateway to serve a UI.
+   [Production HTTPS setup](#production-https-setup)
 2. Apply the node configuration at a planned restart. On first setup, verify
    the fresh feed and origin with `mithril-dashboard --from-node --check` as
    the reader account, then enable the reader path unit.
-3. Open the HTTPS address through the gateway and sign in. Check that the
-   viewer receives fresh data from the expected node run.
+3. Through the authenticated gateway, request
+   `/api/v1/status?include=advanced_status`. Check that `source_state` is
+   `fresh` and `node.run_id` identifies the expected run. If you installed
+   the viewer, open the same HTTPS origin to view those readings.
 
 The managed reader gets the validated origin through the private Unix feed
 and applies the standard API details. The reader account needs the feed
-group. Keep the node TOML and node data inaccessible to that account. TLS,
-authentication and frontend hosting are one-time gateway setup.
+group. Keep the node TOML and node data inaccessible to that account.
 
 For a local reader, enable `dashboard.enabled` or configure `dashboard.socket`
 explicitly. [Private setup](#private-setup)
@@ -77,10 +75,12 @@ provide `/api/v1/status` for the separate frontend. The public profile provides:
   has the same shape as the advanced status response. The direct reader also
   supports `/websocket` for the basic profile.
 
-For example, replace the hostname below with the configured HTTPS origin:
+For the example gateway, replace the hostname below and enter the operator
+password when prompted.
 
 ```sh
-curl --silent --show-error --max-time 5 -i https://dashboard.example.com/api/v1/status
+curl --fail --silent --show-error --max-time 5 -i --user dashboard-operator \
+  https://dashboard.example.com/api/v1/status
 ```
 
 The response can be unavailable or stale even when the reader is reachable.
@@ -125,9 +125,7 @@ reader options require a public profile and, for resource-related details,
 | `--dashboard-fast-executed` | `--fast-executed` | Provisional local-execution updates; requires replay details on both |
 | `--dashboard-network-details` | `--network-details` | Locally owned network and repair observations |
 | `--dashboard-cache-details` | `--cache-details` | AccountsDB cache observations |
-| `--dashboard-production-details` | `--production-details` | Local block-production observations |
 | `--dashboard-storage-details` | `--storage-details` | Database write-stall observations |
-| `--dashboard-machine-details` | `--machine-details` | Bounded machine and worker information |
 | `--dashboard-local-peers` | `--local-peers` | Locally observed signed-contact metadata |
 | `--dashboard-shred-history` | `--reception-history` | Bounded authenticated shred reception history |
 
@@ -135,8 +133,7 @@ The standard node and reader presets enable host, process and filesystem
 resources, replay and schedule details, provisional execution updates,
 network details and local peers, cache gauges, and storage and I/O details.
 Explicit options override the preset, including `false`. Reception recording,
-cache activity, cgroup and machine details, production details, cluster
-collection and aggregate history have separate opt-ins.
+cache activity, cgroup details and cluster collection have separate opt-ins.
 
 For fast execution, enable `--dashboard-replay-details` and
 `--dashboard-fast-executed` on the node and configure the public profile and
@@ -160,47 +157,48 @@ also required; for example:
 Replace the origin with the provisioned value. The example service
 uses the private profile by default; edit its reader options to enable this.
 
-Machine details also require the node's `--dashboard-host-resources`.
 Local peers require the node's network details. Reception history requires
 the node's replay and network details with a Turbine block source, and the
 reader's replay and network details. Cgroup resources, cache activity and
 storage I/O have separate node opt-ins. See `mithril run --help` and
 `mithril-dashboard --help` for their requirements.
+
+The enabled node's private Unix feed supports
+`GET /details/reception/block/<recording-id>/<slot>/<block-id>` under the
+recording lease. It returns the parent, assembly source generation, and
+ordered FEC roots of one accepted Alpenglow assembly, with up to 48 recent
+blocks retained. Roots are ordered by FEC start index in steps of 32 data
+shreds. A matching socket occurrence belongs to a committed FEC set. Replay
+selection, packet use by the assembler, and complete reception coverage
+require their own evidence. The reader does not expose this private route.
+
+The reader's `GET /api/v1/details/reception/selected/<slot>/<block-id>`
+joins the current selected replay bank to the private assembly proof and
+matches its retained authenticated TVU and nonce-matched repair occurrences
+from the minute before replay. It returns the observed span as
+`lower_bound_nanoseconds` with both original status and detail leases.
+Occurrence counts can include duplicate receipts. The span is a lower bound
+because the recording and its cache may omit occurrences. The route returns
+unavailable for an expired binding, a missing commitment, or fewer than two
+distinct matching receipt times. Provisional execution rows are ineligible.
+
 With cache activity enabled and the fixed common-cache layout, a measured
 cache window may report the payload bytes copied to callers on small-tier
 hits. Shared references and internal staging copies are not counted.
 The reader's `--public-harmonic` separately includes configured Harmonic
 health in the advanced status profile when public resources are enabled.
 
-The reader can also retain aggregate history with `--history-dir` or read
-an external cluster snapshot with `--cluster-file`. The latter is written
-by the separate `mithril-dashboard-collect` command, which supports fixed
-community-cluster and mainnet profiles. A provider failure is reported as such;
-external data is not proof of the linked node's state. Both paths must be
-absolute and their directories must be provisioned by the operator.
-The history directory must be owned by the reader and have mode `0700`.
-When using the example systemd service, add these settings to a service drop-in
-to give the reader a writable history path under `ProtectSystem=strict`.
-This example uses the managed browser profile. If your unit uses a different
-profile, keep its full command and append the same `--history-dir` argument.
+The reader can read an external cluster snapshot with an absolute
+`--cluster-file` path provisioned by the operator. The separate
+`mithril-dashboard-collect` command writes it for the supported community and
+Mainnet profiles. A provider failure is reported as such. External data does
+not establish the linked node's state.
 
-```ini
-[Service]
-StateDirectory=mithril-dashboard-history
-StateDirectoryMode=0700
-ExecStart=
-ExecStart=/usr/local/bin/mithril-dashboard --from-node --history-dir /var/lib/mithril-dashboard-history
-```
-
-History retains up to 30 days of observations collected after it is enabled;
-it does not reconstruct earlier data. Cgroup values describe the visible local
+Cgroup values describe the visible local
 cgroup and may not reflect limits imposed by its ancestors. A missing or stale
 peer capture is not an empty peer list.
 See [Optional routes](dashboard-api-reference.md#optional-routes) for the
 route families and freshness expectations.
-The example Nginx allowlist does not forward aggregate history or production
-details. Enabling them on the reader does not make those routes available
-through the proxy. Extend the allowlist only if your viewer needs them.
 
 ## Private setup
 
@@ -442,16 +440,17 @@ just its public fields.
 This walkthrough uses one Linux systemd host, a fixed node service account,
 a separate reader account and an authenticated gateway. Install `setpriv`
 (`util-linux` on Debian and Ubuntu). The Nginx example also uses Nginx and
-`htpasswd` (`apache2-utils` on Debian and Ubuntu). Obtain the approved
-dashboard release bundle and its expected archive SHA-256 from your release
-channel. Check that digest before extracting into a fresh directory. Then
-verify the extracted files and run the remaining commands from that directory.
+`htpasswd` (`apache2-utils` on Debian and Ubuntu). Choose the API-only
+release bundle or the bundle with a viewer. Both contain matched binaries,
+service examples and documentation. Obtain the expected archive SHA-256 from
+your release channel, check it before extracting into a fresh directory,
+then verify the extracted files there. [Building release bundles](#building-release-bundles)
 
 ```sh
 sha256sum -c SHA256SUMS
 ```
 
-Use the bundle's matched `bin/mithril`, `bin/mithril-dashboard` and `dist/`.
+Run the setup below from the verified bundle directory.
 Install `bin/mithril` through the node's normal release procedure at the
 planned restart. The setup commands below are for a new reader. For an
 upgrade, back up existing binaries and overrides and keep any site-specific
@@ -504,8 +503,8 @@ sudo systemd-analyze verify /etc/systemd/system/mithril-dashboard.service \
   /etc/systemd/system/mithril-dashboard.path
 ```
 
-Install the viewer into a new release directory. Set `release` to a fresh
-identifier for this bundle. An exclusive directory keeps the current viewer
+If serving a viewer, install it into a new release directory. Set `release` to a
+fresh identifier for this bundle. An exclusive directory keeps the current viewer
 available for rollback while the new files are copied. The viewer connects to
 the API on its own HTTPS origin.
 
@@ -526,31 +525,48 @@ Keep the gateway restricted to the operator test account. For the
 [Nginx example](../examples/dashboard/mithril-dashboard.nginx.conf), use an
 existing HTTPS certificate and put the file in a directory included by the
 `http` block. On Debian and Ubuntu this is commonly `/etc/nginx/conf.d`.
-Adjust `www-data` to your Nginx worker's group. `htpasswd` prompts for the
-operator's password.
+Before replacing an existing site, save its active configuration outside
+the Nginx include directory. If upgrading an existing operator account,
+retain its password file. Choose the document root before editing the site.
+For an API-only install, create an empty directory with
+`sudo install -d -m 0755 /srv/mithril-dashboard/api-only` and set `root` to
+that path. For a viewer install, use its release directory.
+
+In the site file, set `server_name` to the hostname in `dashboard.public_origin`
+and match its exact HTTP authority in the `$http_host` check. Include any
+non-default port and, if Nginx serves that origin directly, use the same
+port for `listen`. Set the certificate, key and password-file paths.
+Use your Nginx worker's group in place of `www-data`.
 
 ```sh
-nginx_group=www-data
 sudo install -m 0644 examples/dashboard/mithril-dashboard.nginx.conf \
   /etc/nginx/conf.d/mithril-dashboard.conf
 sudoedit /etc/nginx/conf.d/mithril-dashboard.conf
+```
+
+For a new operator account, set the password interactively. Use the existing
+password file and account on an upgrade.
+
+```sh
+nginx_group=www-data
 sudo test -f /etc/nginx/mithril-dashboard.htpasswd ||
   sudo install -m 0640 -o root -g "$nginx_group" /dev/null /etc/nginx/mithril-dashboard.htpasswd
 sudo htpasswd -B /etc/nginx/mithril-dashboard.htpasswd dashboard-operator
 sudo chown "root:$nginx_group" /etc/nginx/mithril-dashboard.htpasswd
 sudo chmod 0640 /etc/nginx/mithril-dashboard.htpasswd
+```
+
+Validate the site before applying it.
+
+```sh
 sudo nginx -t && sudo systemctl reload-or-restart nginx
 ```
 
-In the gateway file, set `server_name` to the hostname in
-`dashboard.public_origin`. Match the exact HTTP Host authority in the
-`$http_host` check, including any non-default port. When Nginx serves that
-origin directly, set `listen` to the same HTTPS port. Set the certificate,
-key and password-file paths. Set `root` to the release directory printed above. Save the
-previous site configuration before switching an existing deployment. If
-`nginx -t` fails, restore the previous site file before another reload. The
-example serves the entrypoint with `Cache-Control: no-store` so browsers load
-the active release after a reload.
+If `nginx -t` fails during an upgrade, restore the saved site configuration
+before testing and reloading again. With an empty document root, a signed-in
+request to `/` returns 404. The API and WebSocket routes use the same reader
+upstream. With a viewer, the entrypoint uses `Cache-Control: no-store`.
+
 You can also use an existing gateway. Follow the
 [reverse proxy requirements](#reverse-proxy-boundary) before starting the reader.
 
@@ -605,15 +621,116 @@ origin=https://dashboard.example.com
 )
 ```
 
-Then load the shared URL in a browser and sign in as the operator.
+Sign in through the viewer if installed, or use the
+[authenticated status request](#connecting-a-dashboard) for an API client.
 Check `/api/v1/features?include=advanced_status` for the expected families,
 `/api/v1/status?include=advanced_status` for the intended node and a positive
 remaining lease, and `/websocket?include=advanced_status` for an upgrade and
 valid status updates. If the viewer uses v2, verify the separate
 `/websocket?include=advanced_status&recent_executed=v2` upgrade and a valid
 challenge-bound frame. Confirm that wrong Origin and unlisted paths are rejected.
-Compare the viewer's replay position with the same node run before granting
-access to the intended audience.
+Compare the status response's `replay.completed.slot` with the node log for
+the same `node.run_id`. If you installed the viewer, confirm it shows the
+same replay progress before granting access.
+
+#### Collector account for optional data sources
+
+After configuring the dashboard reader, create the shared collection account
+once before enabling voting comparisons or Cluster provider data.
+
+```sh
+(
+  set -eu
+  if ! getent passwd mithril-dashboard-collect >/dev/null; then
+    sudo useradd --system --gid mithril-dashboard --no-create-home \
+      --home-dir /nonexistent --shell /usr/sbin/nologin mithril-dashboard-collect
+  fi
+  test "$(id -u mithril-dashboard-collect)" -ne 0
+  test "$(id -gn mithril-dashboard-collect)" = mithril-dashboard
+  test "$(id -G mithril-dashboard-collect)" = "$(id -g mithril-dashboard-collect)"
+)
+```
+
+#### Optional Mainnet voting comparison
+
+Overview compares a watched public Mainnet vote account with its peers across
+up to five completed epochs. **Vote arrival** measures when receivers observed
+its first-round votes. **Fast inclusion** measures how often the account
+appeared in the observed fast certificates. The importer runs independently
+of the node. The gateway serves its summary at `/voting-performance.json`
+under the viewer's existing authentication. Live local certificate counts
+use the node's own vote account and replay window.
+
+The collector account above needs `/usr/bin/python3` (3.8 or newer),
+`/usr/bin/curl`, and outbound HTTPS to `api.trillium.so` and `api.vx.tools`.
+Install the files from the same release or checkout. In the root-owned
+`/etc/mithril-dashboard/voting.env`, set `VOTE_ACCOUNT=<public-base58-vote-account>`
+using the watched vote account address. On upgrade, keep this file and any
+site-specific unit overrides. Adapt the unit's `InaccessiblePaths=` to the
+node's actual private paths.
+
+```sh
+sudo install -D -m 0644 scripts/dashboard-voting.py /usr/local/libexec/mithril-dashboard-voting.py
+sudo install -m 0644 examples/dashboard/mithril-dashboard-voting.service \
+  examples/dashboard/mithril-dashboard-voting.timer /etc/systemd/system/
+sudo install -d -m 0755 /etc/mithril-dashboard
+sudoedit /etc/mithril-dashboard/voting.env
+sudo systemctl daemon-reload
+sudo systemctl restart mithril-dashboard-voting.service &&
+  sudo systemctl enable --now mithril-dashboard-voting.timer
+```
+
+Apply the Nginx voting location with the existing host, TLS and access settings.
+Use the default `open_file_cache off` in this location so a newly published or
+withdrawn file takes effect on the next request.
+The collector writes the public summary with mode `0644` and its private
+refresh state with mode `0600`. Only the summary has a gateway route. An
+anonymous GET must return 401. After a successful import, use
+`curl --fail --user dashboard-operator "$origin/voting-performance.json"`
+and check `voteAccount` and `epoch`. An outage may leave the last completed
+comparison available for the same account and geography method. After a change
+of account or method, the importer withdraws the old summary before fetching
+from providers. A failed refresh then leaves the comparison unavailable.
+The timer checks for a new epoch hourly and rechecks recent epochs for source
+corrections after 24 hours. A private file in the service's state directory
+records the last checks. Each point retains its observation epoch and peer
+count. When the source supports a range of fast-certificate counts, the
+epoch detail shows the bounds. An unavailable observation leaves a gap.
+The browser downloads one summary of at most 16 KiB.
+
+City comparisons require matching country and locality evidence for the
+epoch. Frankfurt am Main accepts a short list of city and district names.
+The New York and Frankfurt metro comparisons cover specific sets of localities.
+
+An exact data-center comparison requires a private, dated record of the
+watched vote account and at least five measured peers at the same physical
+facility. Set the optional `VOTING_FACILITY_MAP` in the same environment file to
+the absolute path of a map readable by the collector. For example, place the
+map under `/etc/mithril-dashboard`, owned by `mithril-dashboard-collect` with
+mode `0400`. Keep it outside the web root and voting state directory. Only
+aggregate results reach the viewer.
+The map has `version: 1`, `cluster: "mainnet-beta"` and an `epochs` array.
+Each entry has a numeric `epoch` and a `records` array. Each record supplies
+`voteAccount`, `nodeIdentity`, an operator-chosen `facilityId`, `attestedBy`
+(`operator` or `hosting-provider`), and an HTTPS `source` reference. Verify that
+the evidence covers the active installation in that epoch before adding it.
+The importer also accepts a single `epoch` and `records` at the top level.
+After changing the watched account or updating or withdrawing facility
+attestations, run `sudo systemctl restart mithril-dashboard-voting.service`
+so even an active job reloads the settings. For archived inputs and history
+length, run `/usr/bin/python3 -I /usr/local/libexec/mithril-dashboard-voting.py --help`.
+
+To disable voting comparisons and withdraw the served summary, stop the
+timer and any import, then remove the two generated files.
+
+```sh
+sudo systemctl disable --now mithril-dashboard-voting.timer
+sudo systemctl stop mithril-dashboard-voting.service
+sudo rm -f /var/lib/mithril-dashboard-voting/voting-performance.json \
+  /var/lib/mithril-dashboard-voting/.voting-performance.json.import-state
+```
+
+An authenticated GET to `/voting-performance.json` should now return 404.
 
 #### Optional Cluster provider data
 
@@ -632,13 +749,6 @@ the same cache.
 ```sh
 (
   set -eu
-  if ! getent passwd mithril-dashboard-collect >/dev/null; then
-    sudo useradd --system --gid mithril-dashboard --no-create-home \
-      --home-dir /nonexistent --shell /usr/sbin/nologin mithril-dashboard-collect
-  fi
-  test "$(id -u mithril-dashboard-collect)" -ne 0
-  test "$(id -gn mithril-dashboard-collect)" = mithril-dashboard
-  test "$(id -G mithril-dashboard-collect)" = "$(id -g mithril-dashboard-collect)"
   sudo install -m 0755 bin/mithril-dashboard-collect /usr/local/bin/mithril-dashboard-collect
   sudo install -m 0644 examples/dashboard/mithril-dashboard-collect.service \
     examples/dashboard/mithril-dashboard-collect.timer /etc/systemd/system/
@@ -651,12 +761,12 @@ configuration, keys, storage and sockets. Keep the collector out of
 `mithril-dashboard-feed`. Set the command with
 `sudo systemctl edit mithril-dashboard-collect.service`. Use this override
 for Mainnet. Replace `mainnet-publicnode` with `alpenglow` for the community
-cluster. The history flag requests up to 120 provider samples.
+cluster. Use the single-sample option in place of the previous history flag.
 
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/mithril-dashboard-collect --profile mainnet-publicnode --performance-history --output /var/lib/mithril-dashboard-cluster/cluster.json
+ExecStart=/usr/local/bin/mithril-dashboard-collect --profile mainnet-publicnode --performance-sample --output /var/lib/mithril-dashboard-cluster/cluster.json
 ```
 
 ```sh
@@ -676,7 +786,7 @@ Add `--cluster-file /var/lib/mithril-dashboard-cluster/cluster.json` to the
 reader drop-in alongside `--from-node`, reload systemd and restart only the
 reader.
 
-After signing in at the HTTPS origin, run this in the viewer's browser
+After opening the authenticated status endpoint, run this in the browser
 console. It checks the gateway routes and the remaining lease of a single
 matching generation. If a collection turns over during the check, reread
 the map and retry.
@@ -700,22 +810,24 @@ the map and retry.
   if (!/^[0-9a-f]{64}$/.test(generation) || state !== 'fresh' ||
       scope !== 'independent_cluster' || !genesis || status.value.node?.genesis_hash !== genesis)
     throw new Error('Cluster map is stale or belongs to another network');
-  const details = await Promise.all(['cluster-versions', 'cluster-performance-history']
-    .map(route => read(`/api/v1/${route}?generation=${generation}`, clusterLease)));
-  if ([status, map, ...details].some(sample => sample.until <= performance.now()) ||
-      details.some(({ value }) => value.generation !== generation || value.genesis_hash !== genesis ||
-        value.state !== 'fresh' || value.captured_at !== map.value.captured_at))
+  const identity = '{validatorIdentity}'; // Use a known validator identity.
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(identity))
+    throw new Error('Set a validator identity first');
+  const directory = await read(`/api/v1/cluster?search=${identity}&generation=${generation}`, clusterLease);
+  if ([status, map, directory].some(sample => sample.until <= performance.now()) ||
+      directory.value.generation !== generation || directory.value.genesis_hash !== genesis ||
+      directory.value.state !== 'fresh' || directory.value.captured_at !== map.value.captured_at)
     throw new Error('Cluster generation or lease changed during the check');
-  console.log({
-    versionGroups: details[0].value.versions?.length ?? 'unavailable',
-    performanceSamples: details[1].value.rpc_performance_history?.length ?? 'unavailable',
-  });
+  console.log(directory.value.validators.find(row => row.identity === identity)?.version ?? 'unavailable',
+              map.value.rpc_performance ?? 'unavailable');
 })();
 ```
 
-Then open Cluster and verify that the version table and performance history
-appear when those observations are present. A version total summarizes the
-directory source rows. Missing provider history stays unavailable.
+To withdraw Cluster data, disable the timer with
+`sudo systemctl disable --now mithril-dashboard-collect.timer`, stop
+`mithril-dashboard-collect.service`, remove `--cluster-file` and its path
+from the reader options, then reload systemd and restart the reader. The
+signed-in request for `/api/v1/cluster-map` should now return 404.
 
 **Origin changes.** Stage matching gateway routing, certificate and access
 controls before changing the node origin. When a valid, fresh private
@@ -743,10 +855,14 @@ sudo systemctl start mithril-dashboard.path mithril-dashboard.service
 | Preflight succeeds but HTTPS or WebSocket fails | Check unit status, gateway authentication, certificate, exact Host and Origin, and the unchanged upgrade path and query. |
 | Reader works but fields are absent | Inspect the advanced features response and the individual observation state. Confirm matching node and reader options for that family. |
 
-**Rollback.** Restrict gateway access first. Restore the previous viewer,
-reader binary and drop-in, then reload systemd and restart only the reader.
-For a first installation with no previous viewer, stop the path unit before
-the reader so the socket cannot trigger a new reader start.
+**Rollback.** Restrict gateway access first. For an upgrade, restore the
+previous reader binary, drop-in and any changed gateway configuration.
+If the rollout replaced viewer assets, restore their previous release.
+Reload systemd and restart the reader. Test any restored Nginx configuration
+with `nginx -t` before reloading it.
+
+For a first reader installation, stop the path unit before the reader so
+the socket cannot trigger a new reader start.
 
 ```sh
 sudo systemctl disable --now mithril-dashboard.path
@@ -758,9 +874,34 @@ profile also needs to be reverted, restore the matching gateway settings
 and node TOML at a planned node restart. Keep the binary, viewer and proxy
 revisions in the rollout record.
 
-Build the Linux AMD64 release on a matching Linux host with Go 1.27.3 or
-newer, a C compiler, Make and Python 3. Supply the approved viewer build
-and its file-to-SHA-256 JSON manifest.
+### Migrating an earlier dashboard installation
+
+Check custom systemd overrides, node TOML and API clients before upgrading.
+Keep the previous matched release if a client still needs a retired dataset.
+
+| Earlier interface | Migration |
+| --- | --- |
+| Reader `--history-dir`, `/api/v1/history` | Remove the flag and preserve the existing history directory. For recent transaction rates use `/api/v1/details/activity-history`. |
+| Reader `--machine-details`, `--production-details` | Remove these flags, their node flags `--dashboard-machine-details` and `--dashboard-production-details`, and the corresponding `[dashboard]` keys `machine_details` and `production_details`. The standalone `/api/v1/details/machine` and `/api/v1/details/production` routes are retired. |
+| Collector `--performance-history`, `/api/v1/cluster-performance-history`, `/api/v1/cluster-versions` | Use `--performance-sample` and `/api/v1/cluster-map` for the latest sample. Look up an individual validator's version with `/api/v1/cluster?search=<identity>&generation=<generation>`. |
+| `/api/v1/node-display` | Read node identity and run information from `/api/v1/status?include=advanced_status`. |
+
+For clients using the example gateway, request `/api/v1/details/peers?view=summary`
+for contact counts. Use the selected or replayed bank receipt for reception data.
+The raw reception cursor and time-query interfaces are retired.
+
+### Building release bundles
+
+Build on the target Linux AMD64 host with Go 1.27.3 or newer, CGO enabled,
+a C compiler, Make and Python 3. Use a new archive name in an existing
+writable directory. For the backend and operator files only, run
+
+```sh
+make dashboard-api-bundle VERSION=release-version DASHBOARD_BUNDLE_TARGET=linux-amd64 \
+  DASHBOARD_BUNDLE="$PWD/mithril-dashboard-api-linux-amd64.tar.gz"
+```
+
+To include a viewer, supply its approved build and file-to-SHA-256 manifest.
 
 ```sh
 make dashboard-bundle VERSION=release-version DASHBOARD_BUNDLE_TARGET=linux-amd64 \

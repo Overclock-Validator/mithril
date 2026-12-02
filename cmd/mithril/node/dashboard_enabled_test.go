@@ -172,7 +172,7 @@ func TestDashboardStandardProfile(t *testing.T) {
 		if dashboardSocket != socket || !dashboardHostResources || !dashboardNetworkDetails || !dashboardLocalPeers || !dashboardCacheDetails {
 			t.Fatal("standard profile did not select the configured feed and standard observations")
 		}
-		if dashboardCacheActivity || dashboardMachineDetails || dashboardCgroupResources || dashboardShredHistory || dashboardProductionDetails {
+		if dashboardCacheActivity || dashboardCgroupResources || dashboardShredHistory {
 			t.Fatal("standard profile enabled an independently opted-in observation")
 		}
 		enabled := mode == "default"

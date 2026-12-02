@@ -1,7 +1,6 @@
 package dashboard
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -9,8 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,18 +41,13 @@ func receptionPublicFixture(t *testing.T, inputs []ReceptionHistoryChunkInput, m
 	return r, c, m
 }
 
-func receptionPublicQuery(id string, start, end time.Time, after uint64) string {
-	values := url.Values{"start_time": {start.Format(time.RFC3339Nano)}, "end_time": {end.Format(time.RFC3339Nano)}, "after": {strconv.FormatUint(after, 10)}}
-	return receptionHistoryPublicPath + "/query/" + id + "?" + values.Encode()
-}
-
 func receptionPublicGet(handler http.HandlerFunc, path string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	handler(w, httptest.NewRequest(http.MethodGet, path, nil))
 	return w
 }
 
-func receptionPublicParsed(t *testing.T, path string) receptionPublicRequest {
+func receptionPublicParsed(t *testing.T, path string) receptionHistoryRequest {
 	t.Helper()
 	q, status := parseReceptionPublicRequest(httptest.NewRequest(http.MethodGet, path, nil))
 	if status != 0 {
@@ -64,30 +56,12 @@ func receptionPublicParsed(t *testing.T, path string) receptionPublicRequest {
 	return q
 }
 
-func receptionPublicRead(t *testing.T, w *httptest.ResponseRecorder) receptionPublicRows {
-	t.Helper()
-	var out receptionPublicRows
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || len(w.Body.Bytes()) > MaxReceptionChunkBytes {
-		t.Fatal("invalid row response", w.Code, w.Body.String())
-	}
-	canonical, err := json.Marshal(out)
-	if err != nil || !bytes.Equal(canonical, w.Body.Bytes()) || out.State != "historical" || out.SchemaVersion != 1 ||
-		out.Family != "reception" || out.Scope != "authenticated_socket_occurrences" || out.Columns != receptionChunkColumns ||
-		out.Rows == nil || w.Header().Get(replayDetailRemainingHeader) != "" {
-		t.Fatal("row schema/canonical bytes/live lease changed", err)
-	}
-	return out
-}
-
 func TestReceptionPublicGrammar(t *testing.T) {
 	id, digest := strings.Repeat("a", 64), strings.Repeat("b", 64)
-	start := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
 	valid := []string{receptionHistoryPublicPath, receptionHistoryPublicPath + "/index/" + id + "?after=0",
 		receptionHistoryPublicPath + "/chunk/" + id + "/" + digest,
 		receptionHistoryPublicPath + "/metadata/" + id + "/" + digest + "/tvu_ranges/15",
-		receptionHistoryPublicPath + "/cursor/" + id + "?after=18446744073709551615",
-		receptionPublicQuery(id, start, start.Add(time.Minute), 0),
-		receptionPublicQuery(id, time.Date(9999, 12, 31, 23, 58, 59, 1, time.UTC), time.Date(9999, 12, 31, 23, 59, 59, 1, time.UTC), math.MaxUint64)}
+		receptionHistoryPublicPath + "/index/" + id + "?after=18446744073709551615"}
 	for _, path := range valid {
 		request := httptest.NewRequest(http.MethodGet, path, nil)
 		before := *request.URL
@@ -95,17 +69,13 @@ func TestReceptionPublicGrammar(t *testing.T) {
 			t.Fatal("valid grammar refused or request mutated", path, status)
 		}
 	}
-	query := receptionPublicQuery(id, start, start.Add(time.Minute), 0)
 	for name, path := range map[string]string{
 		"prefix": "/api/v1/details/reception-extra", "slash": receptionHistoryPublicPath + "/", "root_query": receptionHistoryPublicPath + "?after=0",
-		"encoded_path": strings.Replace(valid[4], "/cursor/", "/%63ursor/", 1), "extra_path": valid[4] + "/extra",
+		"encoded_path": strings.Replace(valid[4], "/index/", "/%69ndex/", 1), "extra_path": valid[4] + "/extra",
 		"upper_id": strings.Replace(valid[4], id, strings.ToUpper(id), 1), "leading_zero": strings.Replace(valid[4], "18446744073709551615", "01", 1),
-		"overflow": strings.Replace(valid[4], "18446744073709551615", "18446744073709551616", 1), "encoded_cursor": strings.Replace(valid[4], "18446744073709551615", "%31", 1),
-		"negative": strings.Replace(valid[4], "18446744073709551615", "-1", 1), "unknown": query + "&x=1", "duplicate": query + "&after=0",
-		"missing": strings.Replace(query, "after=0&", "", 1), "order": strings.Replace(query, "after=0&", "", 1) + "&after=0",
-		"offset": strings.Replace(query, "Z", "%2B00%3A00", 1), "fraction_alias": strings.Replace(query, "Z", ".0Z", 1),
-		"span_plus_ns": receptionPublicQuery(id, start, start.Add(time.Minute+time.Nanosecond), 0), "equal": receptionPublicQuery(id, start, start, 0),
-		"reverse": receptionPublicQuery(id, start.Add(time.Second), start, 0), "too_long": query + strings.Repeat("x", 513),
+		"overflow": strings.Replace(valid[4], "18446744073709551615", "18446744073709551616", 1), "encoded_after": strings.Replace(valid[4], "18446744073709551615", "%31", 1),
+		"negative": strings.Replace(valid[4], "18446744073709551615", "-1", 1), "unknown": valid[1] + "&x=1", "duplicate": valid[1] + "&after=0",
+		"too_long":      valid[1] + strings.Repeat("x", 513),
 		"metadata_page": strings.Replace(valid[3], "/15", "/16", 1), "unknown_kind": strings.Replace(valid[3], "tvu_ranges", "all", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -125,90 +95,16 @@ func TestReceptionPublicGrammar(t *testing.T) {
 			t.Fatal("unsupported request accepted")
 		}
 	}
-	private := httptest.NewRequest(http.MethodGet, receptionHistoryPath+"/cursor/"+id+"?after=0", nil)
-	if _, status := parseReceptionHistoryRequest(private); status != http.StatusNotFound {
-		t.Fatal("public parser exposed private cursor")
-	}
-}
-
-func TestReceptionPublicRowsWireAndMaxima(t *testing.T) {
-	first := uint64(math.MaxUint64 - 127)
-	input := receptionReaderInput(receptionChunkFixture(t, first, 128, true))
-	r, _, _ := receptionPublicFixture(t, []ReceptionHistoryChunkInput{input}, true)
-	r.cacheGaps = math.MaxUint64
-	path := receptionHistoryPublicPath + "/cursor/" + r.last.RecordingID + "?after=" + strconv.FormatUint(first-1, 10)
-	w := receptionPublicGet(r.publicHandler(), path)
-	out := receptionPublicRead(t, w)
-	var original receptionChunkWire
-	if json.Unmarshal([]byte(input.Body), &original) != nil || len(out.Rows) != 128 || out.After != first-1 || out.ScannedThrough != math.MaxUint64 ||
-		out.ScannedRows != 128 || out.ScannedChunks != 1 || out.More || out.CacheGaps != math.MaxUint64 || out.StartTime != nil || out.EndTime != nil {
-		t.Fatal("full-width row envelope lost precision")
-	}
-	for i, row := range out.Rows {
-		if row != original.Rows.values[i] {
-			t.Fatal("occurrence changed", i)
-		}
-	}
-	t.Logf("public full-width cursor=%d/%d bytes; existing reader model includes32 response buffers and33 fixed results", w.Body.Len(), MaxReceptionChunkBytes)
-	q := receptionPublicParsed(t, path)
-	read, err := r.cache.Cursor(context.Background(), q.recording, q.after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A separately captured source scalar may precede the cache read. It does
-	// not authorize rejecting or relabeling those correctly bound later rows.
-	source := receptionPublicSourceCapture{PublishedAt: r.last.PublishedAt, ConsumedThrough: 1}
-	if _, err := prepareReceptionPublicRows(q, source, 0, &read); err != nil {
-		t.Fatal("independent source/cache captures were forced into one instant", err)
-	}
-	for name, change := range map[string]func(*ReceptionHistoryRead){
-		"129_rows": func(v *ReceptionHistoryRead) { v.Count = 129 }, "negative": func(v *ReceptionHistoryRead) { v.Count = -1 },
-		"bad_cursor": func(v *ReceptionHistoryRead) { v.ScannedThrough = v.After - 1 }, "duplicate": func(v *ReceptionHistoryRead) { v.Rows[1].Sequence = v.Rows[0].Sequence },
-		"scans": func(v *ReceptionHistoryRead) { v.ScannedRows = 32769 }, "chunks": func(v *ReceptionHistoryRead) { v.ScannedChunks = 257 },
-		"more": func(v *ReceptionHistoryRead) { v.More = true },
+	for _, path := range []string{
+		"/block/" + id + "/1/11111111111111111111111111111112",
+		"/cursor/" + id + "?after=0",
+		"/query/" + id + "?after=0&end_time=2026-11-30T00%3A01%3A00Z&start_time=2026-11-30T00%3A00%3A00Z",
 	} {
-		t.Run(name, func(t *testing.T) {
-			v := read
-			change(&v)
-			if _, err := prepareReceptionPublicRows(q, source, 0, &v); err == nil {
-				t.Fatal("invalid detached row result encoded")
-			}
-		})
-	}
-	inside := receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/cursor/"+q.recording+"?after="+strconv.FormatUint(first+126, 10))
-	if got := receptionPublicRead(t, inside); len(got.Rows) != 1 || got.ScannedThrough != math.MaxUint64 {
-		t.Fatal("inside-chunk cursor lost final occurrence")
-	}
-	empty := receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/cursor/"+q.recording+"?after=18446744073709551615")
-	if got := receptionPublicRead(t, empty); len(got.Rows) != 0 || got.ScannedThrough != math.MaxUint64 || got.More {
-		t.Fatal("maximum future cursor wrapped")
-	}
-	at := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	dated := receptionReaderDatedInput(t, 1, []time.Time{at.Add(70 * time.Second), at.Add(2 * time.Second), at.Add(time.Second), at.Add(time.Minute)})
-	r, _, _ = receptionPublicFixture(t, []ReceptionHistoryChunkInput{dated}, false)
-	query := receptionPublicQuery(r.last.RecordingID, at, at.Add(time.Minute), 0)
-	out = receptionPublicRead(t, receptionPublicGet(r.publicHandler(), query))
-	if len(out.Rows) != 2 || out.Rows[0].Sequence != 2 || out.Rows[1].Sequence != 3 || out.ScannedThrough != 4 || out.ScannedRows != 4 || out.More || !out.StartTime.Equal(at) {
-		t.Fatal("query stopped at future date or included exclusive endpoint")
-	}
-	query = receptionPublicQuery(r.last.RecordingID, at.Add(-time.Minute), at, 0)
-	out = receptionPublicRead(t, receptionPublicGet(r.publicHandler(), query))
-	if len(out.Rows) != 0 || out.ScannedThrough != 4 || out.ScannedRows != 4 {
-		t.Fatal("nonmatching scan did not advance")
-	}
-	t.Run("full_retained_data", func(t *testing.T) {
-		first := uint64(math.MaxUint64 - maxReceptionChunks*128 + 1)
-		inputs := make([]ReceptionHistoryChunkInput, 0, maxReceptionChunks)
-		for i := range maxReceptionChunks {
-			inputs = append(inputs, receptionReaderInput(receptionChunkFixture(t, first+uint64(i*128), 128, true)))
+		w := receptionPublicGet((&receptionHistoryReader{}).publicHandler(), receptionHistoryPublicPath+path)
+		if w.Code != http.StatusNotFound || w.Header().Get(replayDetailRemainingHeader) != "" || w.Header().Get(statusRemainingHeader) != "" {
+			t.Fatalf("retired route %s returned status %d or a lease", path, w.Code)
 		}
-		r, _, _ := receptionPublicFixture(t, inputs, false)
-		query := receptionPublicQuery(r.last.RecordingID, at, at.Add(time.Minute), first-1)
-		got := receptionPublicRead(t, receptionPublicGet(r.publicHandler(), query))
-		if len(got.Rows) != 0 || got.ScannedRows != 32768 || got.ScannedChunks != 256 || got.ScannedThrough != math.MaxUint64 || got.More {
-			t.Fatal("public query did not scan the complete retained maximum")
-		}
-	})
+	}
 }
 
 func TestReceptionPublicHistoricalAvailability(t *testing.T) {
@@ -263,26 +159,25 @@ func TestReceptionPublicHistoricalAvailability(t *testing.T) {
 				r.cursor = 3
 				after = "2"
 			}
-			for _, kind := range []string{"cursor", "index"} {
-				if name == "interior" && kind == "index" {
-					after = "2"
-				}
-				w := receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/"+kind+"/"+r.last.RecordingID+"?after="+after)
-				if w.Code != 409 || !strings.Contains(w.Body.String(), `"reason":"cache_gap"`) || strings.Contains(w.Body.String(), `"rows"`) {
-					t.Fatal("missing interval became successful empty/partial history", kind, w.Code, w.Body.String())
-				}
-				if name == "tail" && !strings.Contains(w.Body.String(), `"next_sequence":null`) {
-					t.Fatal("missing tail invented a next row")
-				}
+			if name == "interior" {
+				after = "2"
+			}
+			w := receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/index/"+r.last.RecordingID+"?after="+after)
+			if w.Code != 409 || !strings.Contains(w.Body.String(), `"reason":"cache_gap"`) || strings.Contains(w.Body.String(), `"chunks"`) {
+				t.Fatal("missing interval became successful empty/partial history", w.Code, w.Body.String())
+			}
+			if name == "tail" && !strings.Contains(w.Body.String(), `"next_sequence":null`) {
+				t.Fatal("missing tail invented a next row")
 			}
 		})
 	}
 	// Consumed-through alone does not establish an import loss.
 	r, _, _ = receptionPublicFixture(t, nil, false)
 	r.last.ConsumedThrough = 100
-	out := receptionPublicRead(t, receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/cursor/"+r.last.RecordingID+"?after=0"))
-	if len(out.Rows) != 0 || out.ScannedThrough != 0 || out.SourceCapture.ConsumedThrough != 100 {
-		t.Fatal("pending source rows became invented gap/completion")
+	w = receptionPublicGet(r.publicHandler(), receptionHistoryPublicPath+"/index/"+r.last.RecordingID+"?after=0")
+	index, err := decodeReceptionHistoryIndex(w.Body.Bytes())
+	if w.Code != 200 || err != nil || len(index.Chunks) != 0 || index.CacheBounds.First != nil {
+		t.Fatal("pending source rows became invented gap/completion", w.Code, err)
 	}
 	t.Run("cached_requests_do_not_collect", func(t *testing.T) {
 		m := receptionCollectorMetadata()
@@ -294,7 +189,7 @@ func TestReceptionPublicHistoricalAvailability(t *testing.T) {
 		id := reader.last.RecordingID
 		h := reader.publicHandler()
 		for _, path := range []string{receptionHistoryPublicPath, receptionHistoryPublicPath + "/index/" + id + "?after=0",
-			receptionHistoryPublicPath + "/cursor/" + id + "?after=0", receptionHistoryPublicPath + "/chunk/" + id + "/" + chunk.descriptor.Digest,
+			receptionHistoryPublicPath + "/chunk/" + id + "/" + chunk.descriptor.Digest,
 			receptionHistoryPublicPath + "/metadata/" + id + "/" + reader.last.Metadata.Digest + "/sources/0"} {
 			if w := receptionPublicGet(h, path); w.Code != 200 {
 				t.Fatal("cached route missing", path, w.Code, w.Body.String())
@@ -324,12 +219,12 @@ func TestReceptionPublicSelectedReplyFences(t *testing.T) {
 					t.Fatal(err)
 				}
 				paths := []string{receptionHistoryPublicPath, receptionHistoryPublicPath + "/chunk/" + root.RecordingID + "/" + input.Descriptor.Digest,
-					receptionHistoryPublicPath + "/cursor/" + root.RecordingID + "?after=0", receptionHistoryPublicPath + "/index/" + root.RecordingID + "?after=0",
+					receptionHistoryPublicPath + "/index/" + root.RecordingID + "?after=0",
 					receptionHistoryPublicPath + "/metadata/" + root.RecordingID + "/" + root.Metadata.Digest + "/sources/0",
 					receptionHistoryPublicPath + "/chunk/" + root.RecordingID + "/" + strings.Repeat("a", 64)}
 				selected := make([]receptionPublicSelection, len(paths))
 				for i, path := range paths {
-					selected[i] = r.selectPublic(context.Background(), receptionPublicParsed(t, path), time.Now())
+					selected[i] = r.selectPublic(receptionPublicParsed(t, path), time.Now())
 				}
 				for i, selection := range selected {
 					want := 200
@@ -367,14 +262,14 @@ func TestReceptionPublicSelectedReplyFences(t *testing.T) {
 	t.Run("lease_and_token", func(t *testing.T) {
 		input := receptionReaderInput(receptionChunkFixture(t, 1, 1, false))
 		r, _, _ := receptionPublicFixture(t, []ReceptionHistoryChunkInput{input}, true)
-		selected := r.selectPublic(context.Background(), receptionPublicParsed(t, receptionHistoryPublicPath), time.Now())
+		selected := r.selectPublic(receptionPublicParsed(t, receptionHistoryPublicPath), time.Now())
 		got := r.admitPublic(selected, selected.expires)
 		root, err := decodeReceptionHistoryRoot([]byte(got.body))
 		if err != nil || root.State != "stale" || got.remaining != 0 {
 			t.Fatal("original lease was renewed at admission", err)
 		}
 		path := receptionHistoryPublicPath + "/metadata/" + r.last.RecordingID + "/" + r.last.Metadata.Digest + "/sources/0"
-		page := r.selectPublic(context.Background(), receptionPublicParsed(t, path), time.Now())
+		page := r.selectPublic(receptionPublicParsed(t, path), time.Now())
 		until := receptionPublicMetadataUntil(r.cache, r.last.RecordingID, r.last.Metadata.Digest, time.Now())
 		got = r.admitPublic(page, until)
 		if got.status != 409 || got.reason != "metadata_expired" || got.body != "" || got.remaining != 0 {
@@ -383,32 +278,10 @@ func TestReceptionPublicSelectedReplyFences(t *testing.T) {
 	})
 }
 
-func TestReceptionPublicLimitsAndScanBudget(t *testing.T) {
+func TestReceptionPublicIndependentLimits(t *testing.T) {
 	input := receptionReaderInput(receptionChunkFixture(t, 1, 1, false))
 	r, _, _ := receptionPublicFixture(t, []ReceptionHistoryChunkInput{input}, true)
 	id := r.last.RecordingID
-	at := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	handler := r.publicHandler()
-	query := receptionPublicQuery(id, at, at.Add(time.Minute), 0)
-	for i := 0; i < 3; i++ {
-		w := receptionPublicGet(handler, query)
-		want := 200
-		if i == 2 {
-			want = 429
-		}
-		if w.Code != want {
-			t.Fatal("query2/burst2", i, w.Code, w.Body.String())
-		}
-	}
-	if w := receptionPublicGet(handler, receptionHistoryPublicPath+"/cursor/"+id+"?after=0"); w.Code != 200 {
-		t.Fatal("query limiter consumed body budget")
-	}
-	r.cache.scanMu.Lock()
-	w := receptionPublicGet(r.publicHandler(), query)
-	r.cache.scanMu.Unlock()
-	if w.Code != 429 || !strings.Contains(w.Body.String(), `"reason":"query_budget"`) {
-		t.Fatal("overlapping scan did not fail bounded", w.Code, w.Body.String())
-	}
 	for _, group := range []string{"body", "metadata"} {
 		t.Run(group, func(t *testing.T) {
 			h := r.publicHandler()
@@ -437,8 +310,8 @@ func TestReceptionPublicLimitsAndScanBudget(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	w = httptest.NewRecorder()
-	r.publicHandler()(w, httptest.NewRequest(http.MethodGet, query, nil).WithContext(ctx))
+	w := httptest.NewRecorder()
+	r.publicHandler()(w, httptest.NewRequest(http.MethodGet, receptionHistoryPublicPath, nil).WithContext(ctx))
 	if w.Body.Len() != 0 {
 		t.Fatal("canceled request wrote a response")
 	}
@@ -468,14 +341,6 @@ func TestReceptionPublicThirtyTwoReplyHolders(t *testing.T) {
 	}
 	r, _, _ := receptionPublicFixture(t, inputs, true)
 	id := r.last.RecordingID
-	var rows [33]ReceptionHistoryRead
-	for i := range rows {
-		var err error
-		rows[i], err = r.cache.Cursor(context.Background(), id, 0)
-		if err != nil || rows[i].Count != 128 {
-			t.Fatal("holder rows", err)
-		}
-	}
 	ready, release := make(chan struct{}, 32), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -523,15 +388,9 @@ func TestReceptionPublicThirtyTwoReplyHolders(t *testing.T) {
 			t.Fatal("immutable held body changed", err)
 		}
 	}
-	for _, row := range rows {
-		if row.Count != 128 || row.Rows[0].Sequence != 1 || row.Rows[127].Sequence != 128 {
-			t.Fatal("detached result changed after reset")
-		}
-	}
-	if unsafe.Sizeof(receptionPublicSelection{}) > 1024 || unsafe.Sizeof(receptionPublicRows{}) > 1024 {
+	if unsafe.Sizeof(receptionPublicSelection{}) > 1024 {
 		t.Fatal("HTTP scalar/header allowance exceeded")
 	}
-	t.Logf("actual32 HTTP bodies +33 detached results; existing64MiB complete model unchanged; response headers=%d+%dB", unsafe.Sizeof(receptionPublicSelection{}), unsafe.Sizeof(receptionPublicRows{}))
 }
 
 func TestReceptionPublicActualFeedReaderHTTP(t *testing.T) {
@@ -617,7 +476,7 @@ func TestReceptionPublicActualFeedReaderHTTP(t *testing.T) {
 			t.Fatal("Host/Origin boundary bypass", status)
 		}
 	}
-	status, body, headers := get(receptionHistoryPublicPath+"/cursor/"+root.RecordingID+"?after=0", "dashboard.test", "https://dashboard.test")
+	status, body, headers := get(receptionHistoryPublicPath+"/index/"+root.RecordingID+"?after=0", "dashboard.test", "https://dashboard.test")
 	if root.CacheBounds.First == nil || *root.CacheBounds.First < 1 || *root.CacheBounds.First > 2 {
 		t.Fatal("unexpected retained prefix", root.CacheBounds)
 	}
@@ -631,17 +490,14 @@ func TestReceptionPublicActualFeedReaderHTTP(t *testing.T) {
 			*gap.Bounds.First != first || *gap.Bounds.Last != 2 || gap.Next == nil || *gap.Next != first || headers.Get(replayDetailRemainingHeader) != "" {
 			t.Fatal("actual retained prefix gap", status, string(body))
 		}
-		status, body, headers = get(receptionHistoryPublicPath+"/cursor/"+root.RecordingID+"?after="+strconv.FormatUint(first-1, 10), "dashboard.test", "https://dashboard.test")
+		status, body, headers = get(receptionHistoryPublicPath+"/index/"+root.RecordingID+"?after="+strconv.FormatUint(first-1, 10), "dashboard.test", "https://dashboard.test")
 	}
-	var out receptionPublicRows
-	if status != 200 || json.Unmarshal(body, &out) != nil || len(out.Rows) != int(3-first) || out.ScannedThrough != 2 ||
-		out.CacheBounds.First == nil || out.CacheBounds.Last == nil || *out.CacheBounds.First != first || *out.CacheBounds.Last != 2 || headers.Get(replayDetailRemainingHeader) != "" {
-		t.Fatal("actual Feed/reader/HTTP retained row projection", status, string(body))
-	}
-	for i, row := range out.Rows {
-		if row.Sequence != first+uint64(i) {
-			t.Fatal("missing history was invented or retained row changed", row.Sequence)
-		}
+	index, err := decodeReceptionHistoryIndex(body)
+	if status != 200 || err != nil || !receptionCanonical(body, index) || len(index.Chunks) == 0 ||
+		index.Chunks[0].FirstSequence != first || index.Chunks[len(index.Chunks)-1].LastSequence != 2 ||
+		index.CacheBounds.First == nil || index.CacheBounds.Last == nil || *index.CacheBounds.First != first ||
+		*index.CacheBounds.Last != 2 || headers.Get(replayDetailRemainingHeader) != "" {
+		t.Fatal("actual Feed/reader/HTTP retained descriptors", status, string(body), err)
 	}
 	d := capture.Chunks[len(capture.Chunks)-1]
 	status, body, headers = get(receptionHistoryPublicPath+"/chunk/"+root.RecordingID+"/"+d.Digest, "dashboard.test", "")
@@ -666,7 +522,410 @@ func TestReceptionPublicActualFeedReaderHTTP(t *testing.T) {
 	if captures.Load() != beforeCaptures || bodyReads.Load() != beforeBodies {
 		t.Fatal("public handler called stopped source")
 	}
-	if !reflect.DeepEqual(out.Columns, receptionChunkColumns) {
-		t.Fatal("columns changed")
+}
+
+func receptionCollectorMetadata() ReceptionMetadata {
+	m := receptionTestMetadata()
+	m.Binding.RunID, m.Binding.RecordingGeneration, m.Revision = "reader-reception", 1, 1
+	m.Binding.NodeStartedAt = time.Now().Add(-time.Hour).UTC()
+	return m
+}
+
+func receptionCollectorForTest(t *testing.T, root ReceptionHistoryRoot) (*receptionHistoryReader, *collector) {
+	t.Helper()
+	c := newCollector("/unused-reception-test.sock")
+	s := testSnapshot(time.Now().UTC())
+	s.RunID, s.StartedAt, s.GenesisHash, s.Replay = root.Binding.RunID, root.Binding.NodeStartedAt, &root.Binding.GenesisHash, nil
+	c.last = &s
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	r, err := newReceptionHistoryReader(c.client, &c.receptionGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.admitStatus = func(receptionPublicSelection) (time.Duration, bool) { return time.Second, true }
+	t.Cleanup(c.client.CloseIdleConnections)
+	t.Cleanup(r.client.CloseIdleConnections)
+	return r, c
+}
+
+func receptionAcceptTest(t *testing.T, r *receptionHistoryReader, root ReceptionHistoryRoot, remaining time.Duration) {
+	t.Helper()
+	if err := r.accept(context.Background(), r.status(), root, receptionReaderResponse{started: time.Now(), remaining: remaining}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func receptionInstallTest(t *testing.T, r *receptionHistoryReader, m ReceptionMetadata) {
+	t.Helper()
+	p, err := PrepareReceptionMetadata(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.cache.InstallMetadata(r.last.RecordingID, p, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r.pending = nil
+	if err := r.publish(context.Background(), r.status(), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReceptionContextFailuresReportUnavailable(t *testing.T) {
+	logs := captureFeedLogs(t)
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{"deadline", func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}},
+		{"canceled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := receptionTestRoot(t, receptionCollectorMetadata())
+			r, _ := receptionCollectorForTest(t, root)
+			g := r.status()
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			err := r.commit(ctx, g, func() error { t.Fatal("canceled commit ran"); return nil })
+			if err == nil {
+				t.Fatal("canceled context was accepted")
+			}
+			before := len(logs.records(t))
+			r.fail(g, err.Error())
+			r.fail(g, "source_unavailable")
+			source := &receptionHistorySource{gate: g}
+			source.fail(g, err.Error())
+			records := logs.records(t)
+			if r.failure != "source_unavailable" || source.failure != "source_unavailable" || len(records) != before+2 {
+				t.Fatalf("incorrect context failure state: reader=%q source=%q logs=%v", r.failure, source.failure, records)
+			}
+			for _, record := range records[before:] {
+				if record["reason"] != "source_unavailable" {
+					t.Fatalf("context failure logged as %v", record["reason"])
+				}
+			}
+		})
+	}
+	if receptionHistoryReason("unrecognized detail") != "source_invalid" {
+		t.Fatal("unknown errors stopped failing closed")
+	}
+}
+
+func TestReceptionCollectorStatusGateAndTransportOwnership(t *testing.T) {
+	root := receptionTestRoot(t, receptionCollectorMetadata())
+	r, c := receptionCollectorForTest(t, root)
+	original := c.client.Transport.(*http.Transport)
+	owned := r.client.Transport.(*http.Transport)
+	if owned == original || owned.Proxy != nil || !owned.DisableCompression || owned.MaxConnsPerHost != 2 || owned.MaxResponseHeaderBytes != 4096 || r.client.Jar != nil || r.client.Timeout != receptionReaderRequestLimit {
+		t.Fatal("reader did not own bounded fixed transport")
+	}
+	if err := r.client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+		t.Fatal("redirects allowed")
+	}
+	if _, err := newReceptionHistoryReader(nil, &c.receptionGate); err == nil {
+		t.Fatal("nil client accepted")
+	}
+	if _, err := newReceptionHistoryReader(&http.Client{}, &c.receptionGate); err == nil {
+		t.Fatal("non-Unix transport accepted")
+	}
+	for _, mode := range []string{"verifying", "validator"} {
+		t.Run(mode, func(t *testing.T) {
+			c.last.Mode, c.last.Replay = mode, nil
+			before := r.status()
+			c.observeReceptionHistoryStatus("fresh", time.Now())
+			if !r.status().fresh(time.Now()) || r.status().epoch != before.epoch {
+				t.Fatal("pre-replay/role gated or refresh invalidated")
+			}
+		})
+	}
+	before := r.status()
+	c.observeReceptionHistoryStatus("stale", time.Now())
+	if r.status().known || r.status().epoch == before.epoch {
+		t.Fatal("status failure did not fence")
+	}
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	if r.status().epoch <= before.epoch || !r.status().fresh(time.Now()) {
+		t.Fatal("recovery did not fence")
+	}
+	c.receptionGate.mu.Lock()
+	c.receptionGate.value.epoch = math.MaxUint64 - 1
+	c.receptionGate.mu.Unlock()
+	c.observeReceptionHistoryStatus("unavailable", time.Now())
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	if r.status().valid() || r.status().epoch != math.MaxUint64 {
+		t.Fatal("gate exhaustion wrapped")
+	}
+}
+
+func TestReceptionCollectorOriginalLeaseAndHistoricalMetadata(t *testing.T) {
+	m := receptionCollectorMetadata()
+	root := receptionTestRoot(t, m)
+	r, c := receptionCollectorForTest(t, root)
+	receptionAcceptTest(t, r, root, receptionHistoryFreshFor)
+	receptionInstallTest(t, r, m)
+	original := r.until
+	// Adapter changes do not become a new source capture. Neither the future
+	// original UTC date nor a renewed status sample grants a fresh lease.
+	m.Revision++
+	root.Metadata = receptionTestRoot(t, m).Metadata
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	receptionAcceptTest(t, r, root, receptionHistoryFreshFor)
+	if r.until != original {
+		t.Fatal("metadata-only change renewed source")
+	}
+	receptionInstallTest(t, r, m)
+	body, until, reason := r.rootBody(original)
+	if reason != "" || !until.IsZero() || !strings.Contains(body, `"state":"stale"`) {
+		t.Fatal("exact expiry remained fresh", reason)
+	}
+	r.fail(r.status(), "source_unavailable")
+	receptionAcceptTest(t, r, root, receptionHistoryFreshFor)
+	if r.until != original {
+		t.Fatal("failure erased original source deadline")
+	}
+	short := receptionReaderResponse{started: time.Now(), remaining: 100 * time.Millisecond}
+	if err := r.accept(context.Background(), r.status(), root, short); err != nil {
+		t.Fatal(err)
+	}
+	if !r.until.Equal(short.started.Add(100 * time.Millisecond)) {
+		t.Fatal("shorter original deadline ignored")
+	}
+	// Source wall time can reverse: a distinct observation is dated by its own
+	// private remainder, not an ordering comparison of the UTC dates.
+	root.PublishedAt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	receptionAcceptTest(t, r, root, time.Second)
+	if !r.until.After(short.started.Add(100 * time.Millisecond)) {
+		t.Fatal("reversed wall source was rejected")
+	}
+	if err := r.publish(context.Background(), r.status(), true); err != nil {
+		t.Fatal(err)
+	}
+	_, _, reason = r.rootBody(time.Now().Add(31 * time.Second))
+	if reason != "metadata_expired" {
+		t.Fatal("expired token remained advertised", reason)
+	}
+	// First publication remains absent until complete metadata, not an empty
+	// stand-in table or a token naming pages that have not been validated.
+	fresh, _ := receptionCollectorForTest(t, root)
+	receptionAcceptTest(t, fresh, root, time.Second)
+	if err := fresh.publish(context.Background(), fresh.status(), true); err == nil {
+		t.Fatal("incomplete metadata published")
+	}
+	if body, _, _ := fresh.rootBody(time.Now()); body != "" {
+		t.Fatal("pending root advertised")
+	}
+}
+
+func TestReceptionCollectorHighwaterAndContextABA(t *testing.T) {
+	m := receptionCollectorMetadata()
+	m.Binding.RecordingGeneration = 2
+	root := receptionTestRoot(t, m)
+	r, c := receptionCollectorForTest(t, root)
+	receptionAcceptTest(t, r, root, time.Second)
+	receptionInstallTest(t, r, m)
+	oldGate := r.status()
+	for _, change := range []string{"unknown", "other-node"} {
+		t.Run(change, func(t *testing.T) {
+			saved := *c.last
+			if change == "unknown" {
+				c.last.GenesisHash = nil
+			} else {
+				c.last.RunID = "other"
+			}
+			c.observeReceptionHistoryStatus("fresh", time.Now())
+			bad := root
+			if err := r.accept(context.Background(), r.status(), bad, receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+				t.Fatal("failed new binding accepted")
+			}
+			*c.last = saved
+			c.observeReceptionHistoryStatus("fresh", time.Now())
+			if err := r.accept(context.Background(), oldGate, root, receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+				t.Fatal("ABA request committed")
+			}
+			lower := m
+			lower.Binding.RecordingGeneration = 1
+			if err := r.accept(context.Background(), r.status(), receptionTestRoot(t, lower), receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+				t.Fatal("failure erased generation high-water")
+			}
+		})
+	}
+	root.ConsumedThrough = 8
+	receptionAcceptTest(t, r, root, time.Second)
+	regression := root
+	regression.ConsumedThrough = 7
+	if err := r.accept(context.Background(), r.status(), regression, receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+		t.Fatal("consumed regression accepted")
+	}
+	root.Startup = ReceptionStartup{State: "unknown", Limited: true}
+	receptionAcceptTest(t, r, root, time.Second)
+	regression = root
+	regression.Startup = ReceptionStartup{State: "open"}
+	if err := r.accept(context.Background(), r.status(), regression, receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+		t.Fatal("terminal startup regression accepted")
+	}
+	m.Revision = 2
+	m.StartupAtCapture = root.Startup
+	root.Metadata = receptionTestRoot(t, m).Metadata
+	receptionAcceptTest(t, r, root, time.Second)
+	m.Revision = 3
+	m.StartupAtCapture = ReceptionStartup{State: "open"}
+	regression = root
+	regression.Metadata = receptionTestRoot(t, m).Metadata
+	if err := r.accept(context.Background(), r.status(), regression, receptionReaderResponse{started: time.Now(), remaining: time.Second}); err == nil {
+		t.Fatal("new metadata revision retracted terminal capture")
+	}
+	// A fully valid different node can begin at generation1, but cannot retain
+	// the previous node's root, partial transfer, rows or cursor.
+	m.Binding.RunID, m.Binding.RecordingGeneration = "new-node", 1
+	root = receptionTestRoot(t, m)
+	c.last.RunID = "new-node"
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	receptionAcceptTest(t, r, root, time.Second)
+	if r.cursor != 0 || r.publication.body != "" || r.last.Binding.RecordingGeneration != 1 {
+		t.Fatal("new context inherited state")
+	}
+}
+
+func TestReceptionCollectorCommitCancellation(t *testing.T) {
+	root := receptionTestRoot(t, receptionCollectorMetadata())
+	r, c := receptionCollectorForTest(t, root)
+	g := r.status()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if err := r.commit(ctx, g, func() error { called = true; return nil }); err == nil || called {
+		t.Fatal("canceled commit ran")
+	}
+	c.observeReceptionHistoryStatus("unavailable", time.Now())
+	c.observeReceptionHistoryStatus("fresh", time.Now())
+	if err := r.commit(context.Background(), g, func() error { called = true; return nil }); err == nil || called {
+		t.Fatal("ABA commit ran")
+	}
+}
+
+func TestReceptionCollectorHistoricalRootRequiresCurrentGatePublication(t *testing.T) {
+	for _, state := range []string{"closed", "stale"} {
+		for _, transition := range []string{"other-node", "unavailable"} {
+			t.Run(state+"/"+transition, func(t *testing.T) {
+				m := receptionCollectorMetadata()
+				m.Sources = []ReceptionSource{{Generation: 1, StartedAt: m.PublishedAt, Kind: "live"}}
+				root := receptionTestRoot(t, m)
+				root.State, root.Closed, root.ConsumedThrough = state, state == "closed", 1
+				first, last := uint64(1), uint64(1)
+				root.SourceBounds = ReceptionSequenceBounds{First: &first, Last: &last}
+				if _, err := PrepareReceptionHistoryRoot(root); err != nil {
+					t.Fatal("invalid regression fixture", err)
+				}
+				r, c := receptionCollectorForTest(t, root)
+				receptionAcceptTest(t, r, root, 0)
+				chunk := receptionChunkFixture(t, 1, 1, false)
+				if err := r.cache.ImportChunks(root.RecordingID, []ReceptionHistoryChunkInput{receptionReaderInput(chunk)}); err != nil {
+					t.Fatal(err)
+				}
+				receptionInstallTest(t, r, m)
+				if body, _, reason := r.rootBody(time.Now()); body == "" || reason != "" {
+					t.Fatal("initial historical root unavailable", reason)
+				}
+				oldEpoch, saved := r.publication.epoch, *c.last
+				if transition == "other-node" {
+					c.last.RunID = "different-node"
+					c.observeReceptionHistoryStatus("fresh", time.Now())
+				} else {
+					c.observeReceptionHistoryStatus("unavailable", time.Now())
+				}
+				assertUnavailable := func(phase string) {
+					t.Helper()
+					body, deadline, reason := r.rootBody(time.Now())
+					if body != "" || !deadline.IsZero() || reason != "binding_changed" {
+						t.Errorf("%s advertised old %s root: body=%t deadline=%s reason=%q", phase, state, body != "", deadline, reason)
+					}
+				}
+				assertUnavailable("context invalidated")
+				*c.last = saved
+				c.observeReceptionHistoryStatus("fresh", time.Now())
+				if r.status().epoch == oldEpoch {
+					t.Fatal("fixture did not make a real ABA transition")
+				}
+				assertUnavailable("status recovered before source reaccept")
+				// The old token/body remain retained history, but their survival is
+				// not permission to advertise an old root as this epoch's current root.
+				if body, ok := r.cache.ChunkBody(root.RecordingID, chunk.descriptor.Digest); !ok || body != chunk.body {
+					t.Fatal("ABA erased historical chunk")
+				}
+				if _, _, ok := r.cache.MetadataPage(root.RecordingID, root.Metadata.Digest, "sources", 0, time.Now()); !ok {
+					t.Fatal("ABA erased historical metadata")
+				}
+				receptionAcceptTest(t, r, root, 0)
+				assertUnavailable("source reaccepted but not republished")
+				if err := r.publish(context.Background(), r.status(), true); err != nil {
+					t.Fatal(err)
+				}
+				body, deadline, reason := r.rootBody(time.Now())
+				if body == "" || !deadline.IsZero() || reason != "" || r.publication.epoch != r.status().epoch {
+					t.Fatal("current-gate historical publication unavailable", reason)
+				}
+			})
+		}
+	}
+}
+
+func TestReceptionCollectorPendingTransferHolderBudget(t *testing.T) {
+	m := maximumReceptionMetadata()
+	p, err := PrepareReceptionMetadata(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.manifest.Pages) != 52 {
+		t.Fatal("maximum pages shortened")
+	}
+	transfer := receptionMetadataTransfer{manifest: p.Manifest(), body: p.Body()}
+	for i, d := range p.manifest.Pages {
+		page, ok := p.Page(d.Kind, d.Page)
+		if !ok {
+			t.Fatal("missing page")
+		}
+		transfer.pages[i], err = decodeReceptionMetadataPageForCache(transfer.manifest, i, []byte(page))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	decoded, err := finishReceptionMetadata(transfer.body, transfer.pages[:52])
+	if err != nil || decoded.Body() != p.Body() {
+		t.Fatal("maximum completed transfer", err)
+	}
+	// A2.4a already reserves one512KiB metadata candidate plus four512KiB
+	// input/decode/canonical buffers. Charge the persistent transfer, completed
+	// bundle, decoded scalar arrays and conversion overlap to those allowances.
+	// Sizeof(transfer) includes all 52 immutable-body/ordering proof slots. Their
+	// bodies share the completed bundle's strings, but charge both conservatively;
+	// this is not an added allowance on top of its54,492,068B graph.
+	parts := []uintptr{
+		unsafe.Sizeof(transfer) + MaxReceptionMetadataBytes,
+		unsafe.Sizeof(*decoded) + MaxReceptionMetadataBytes,
+		maxReceptionSources*unsafe.Sizeof(ReceptionSource{}) + 3*maxReceptionRanges*unsafe.Sizeof(ReceptionRange{}),
+		2 * MaxReceptionMetadataBytes,
+		unsafe.Sizeof(receptionHistoryReader{}) + 8*MaxReceptionRootBytes,
+	}
+	var total uintptr
+	for _, n := range parts {
+		total += n
+	}
+	if total > 5*MaxReceptionMetadataBytes {
+		t.Fatalf("collector metadata holders %d exceed existing allowance", total)
+	}
+	if len(transfer.pages) != maxReceptionPages || unsafe.Sizeof(transfer.pages) != maxReceptionPages*unsafe.Sizeof(receptionValidatedMetadataPage{}) {
+		t.Fatal("fixed validated-page holders not included")
+	}
+	t.Logf("collector metadata transfer/decode/root holders=%d <= existing %dB allowance; validated_page_slots=%dB; runtime heap remains unmeasured", total, 5*MaxReceptionMetadataBytes, unsafe.Sizeof(transfer.pages))
+	// The immutable manifest body and its descriptor count remain exact after
+	// decoding; no source or full chunk-generation pointer is retained.
+	var manifest ReceptionMetadataManifest
+	if json.Unmarshal([]byte(decoded.Body()), &manifest) != nil || len(manifest.Pages) != 52 {
+		t.Fatal("complete manifest missing")
 	}
 }

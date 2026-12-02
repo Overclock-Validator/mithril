@@ -3,6 +3,7 @@ package dashboard
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 )
 
@@ -146,6 +147,8 @@ type PublicBlock struct {
 	ComputeUnits     uint64    `json:"compute_units,string"`
 	ExecutionSeconds float64   `json:"execution_seconds"`
 	WaitSeconds      float64   `json:"wait_seconds"`
+
+	ParentCompletionIntervalMilliseconds uint64 `json:"parent_completion_interval_ms,string,omitempty"`
 }
 
 // PublicConsensus separates verified progress from unverified receiver activity.
@@ -404,6 +407,9 @@ func encodePublicSnapshotProfile(s *Snapshot, state string, now time.Time, throu
 					BlockHeight: b.BlockHeight, Epoch: b.Epoch, SlotIndex: b.SlotIndex, SlotsInEpoch: b.SlotsInEpoch,
 					Transactions: b.Transactions, ComputeUnits: b.ComputeUnits,
 					ExecutionSeconds: b.ExecutionSeconds, WaitSeconds: b.WaitSeconds}
+				if manifestProfile == 4 && p.Replay.State == "fresh" && b.ParentCompletionIntervalMilliseconds <= uint64(math.MaxInt64/int64(time.Millisecond)) {
+					p.Replay.Completed.ParentCompletionIntervalMilliseconds = b.ParentCompletionIntervalMilliseconds
+				}
 			}
 		}
 		if c := s.Consensus; c != nil && s.Alpenglow && validPublicTime(c.SampledAt, now) {

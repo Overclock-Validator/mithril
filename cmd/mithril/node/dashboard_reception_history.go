@@ -113,7 +113,9 @@ func (d *nodeDashboard) enableReceptionHistory() *dashboard.ReceptionHistorySamp
 		return nil
 	}
 	d.receptionEnabled = true
-	return &dashboard.ReceptionHistorySampler{Metadata: d.sampleReceptionHistory, ChunkBody: d.receptionHistoryChunk}
+	return &dashboard.ReceptionHistorySampler{
+		Metadata: d.sampleReceptionHistory, ChunkBody: d.receptionHistoryChunk, BlockRoots: d.receptionHistoryBlockRoots,
+	}
 }
 
 // startReceptionHistory is called explicitly after genesis/ledger validation,
@@ -265,6 +267,21 @@ func (d *nodeDashboard) receptionHistoryChunk(b dashboard.ReceptionRecordingBind
 		return "", false
 	}
 	return body, true
+}
+
+func (d *nodeDashboard) receptionHistoryBlockRoots(b dashboard.ReceptionRecordingBinding, slot uint64, id solana.Hash) (dashboard.ReceptionBlockRoots, bool) {
+	m, err := d.receptionHistoryOwner()
+	if err != nil || b != m.binding {
+		return dashboard.ReceptionBlockRoots{}, false
+	}
+	proof, ok := m.owner.BlockRoots(slot, id)
+	if !ok || !d.receptionHistoryCurrent(m) {
+		return dashboard.ReceptionBlockRoots{}, false
+	}
+	return dashboard.ReceptionBlockRoots{
+		Slot: proof.Slot, BlockID: proof.BlockID, ParentSlot: proof.ParentSlot, ParentBlockID: proof.ParentBlockID,
+		SourceGeneration: proof.SourceGeneration, Roots: proof.Roots,
+	}, true
 }
 
 // receptionHistoryCapture copies only the bounded body-free publication. Wire

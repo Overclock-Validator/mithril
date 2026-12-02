@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,85 @@ func TestPublicCompactionRelocationRequiresValidOwnerSample(t *testing.T) {
 	c.ActiveSampleCompletedAt = nil
 	if p = project(); p == nil || p.Relocation != nil || p.LastCompleted == nil {
 		t.Fatal("unbracketed counter was not withheld independently of cycle history")
+	}
+}
+
+func TestCompactionWaitStatusDelivery(t *testing.T) {
+	now := time.Now()
+	sample := resourceFixture(now.UTC())
+	before, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample.CompactionWaitUntil = now.Add(time.Minute)
+	if after, err := json.Marshal(sample); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("worker timer changed the private snapshot schema")
+	}
+	header := http.Header{compactionWaitHeader: {"4,2000"}}
+	first := readCompactionWait(header, now)
+	later := readCompactionWait(header, now.Add(time.Second))
+	if first.id != 4 || first.until.Sub(now) != 2*time.Second || first.admit(later, false) != first {
+		t.Fatal("a repeat renewed the worker wait")
+	}
+	shorter := compactionWait{id: first.id, until: now.Add(time.Second)}
+	if got := first.admit(shorter, true); got != shorter || got.admit(later, false) != shorter {
+		t.Fatal("the same timer must retain its shortest observed deadline")
+	}
+	absent := first.admit(compactionWait{}, false)
+	if !absent.until.IsZero() || absent.admit(later, false) != absent {
+		t.Fatal("the same wait restored a withdrawn observation")
+	}
+	header.Add(compactionWaitHeader, "4,1000")
+	if readCompactionWait(header, now).id != 0 {
+		t.Fatal("duplicate wait header accepted")
+	}
+	header.Set(compactionWaitHeader, "05,1000")
+	if readCompactionWait(header, now).id != 0 {
+		t.Fatal("noncanonical wait header accepted")
+	}
+	header.Set(compactionWaitHeader, "5,1000")
+	next := readCompactionWait(header, now)
+	if next.id != 5 || absent.admit(next, false) != next || absent.admit(next, true) != absent {
+		t.Fatal("wait changed without a distinct status capture")
+	}
+	expired := http.Header{}
+	first.writeHeader(expired, first.until)
+	if len(expired) != 0 {
+		t.Fatal("expired wait advertised by the status publisher")
+	}
+	path := socketPath(t)
+	feed, err := ListenFeed(context.Background(), path, func() Snapshot { return sample })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(feed.Close)
+	const route = "/api/v1/status"
+	for _, resources := range []bool{true, false} {
+		address, cancel, done := replayDetailPublicServer(t, path, PublicOptions{Resources: resources})
+		defer replayDetailStopPublic(t, cancel, done)
+		var headers http.Header
+		var started time.Time
+		deadline := time.Now().Add(3 * time.Second)
+		for headers.Get(statusRemainingHeader) == "" {
+			if time.Now().After(deadline) {
+				t.Fatal("cached reader status did not become fresh")
+			}
+			started = time.Now()
+			_, _, headers = replayDetailPublicRequest(t, address, route+"?"+advancedProfileQuery, "stats.example", "")
+			if headers.Get(statusRemainingHeader) == "" {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		wait := readCompactionWait(headers, started)
+		if (wait.id != 0) != resources || resources && (wait.id != uint64(sample.CompactionWaitUntil.UnixNano()) || wait.until.After(sample.CompactionWaitUntil)) {
+			t.Fatal("worker wait missed its disclosure gate, timer identity or original deadline")
+		}
+		for _, query := range []string{"", "?" + manifestProfileQuery, "?" + readyProfileQuery, "?" + safetyProfileQuery} {
+			code, _, ordinary := replayDetailPublicRequest(t, address, route+query, "stats.example", "")
+			if code != http.StatusOK || ordinary.Get(compactionWaitHeader) != "" {
+				t.Fatalf("status profile %q: code=%d, wait=%q", query, code, ordinary.Get(compactionWaitHeader))
+			}
+		}
 	}
 }
 

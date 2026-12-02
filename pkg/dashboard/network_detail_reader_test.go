@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
 )
 
@@ -147,6 +149,127 @@ func TestNetworkDetailReaderRealFeedAndCachedViewer(t *testing.T) {
 	reader.serveHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/details/network", nil))
 	if response.Code != http.StatusTooManyRequests || !strings.Contains(response.Body.String(), `"reason":"rate_limited"`) {
 		t.Fatal("public rate limit did not fail closed")
+	}
+}
+
+func TestNetworkGossipSendWindowUsesOnlyCachedNativeObservations(t *testing.T) {
+	const optIn = "Mithril-Network-Gossip-Send-Window"
+	const lease = "Mithril-Network-Gossip-Send-Remaining-Milliseconds"
+	now := time.Now().UTC()
+	snapshot, capture := nodeNetworkSourceFixture(now)
+	detail := capture.Detail
+	count := uint64(12)
+	detail.Gossip = &GossipOperationDetail{
+		Scope: "gossip_client_totals", ClientGeneration: 1, StartedAt: snapshot.StartedAt,
+		SampledAt: now.Add(-10 * time.Second), TxPullRequests: &count, TxPushMessages: 60, TxPullResponses: 20,
+	}
+	type nativeReply struct {
+		body      []byte
+		remaining string
+	}
+	var native atomic.Pointer[nativeReply]
+	var requests atomic.Int64
+	path := socketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		if req.Method != http.MethodGet || req.URL.RequestURI() != "/details/network" ||
+			req.Header.Get(networkPullRequestsHeader) != "1" || req.Header.Get(optIn) != "" {
+			t.Error("unexpected native request")
+			http.Error(w, "unexpected native request", http.StatusBadRequest)
+			return
+		}
+		current := native.Load()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(replayDetailRemainingHeader, current.remaining)
+		_, _ = w.Write(current.body)
+	})}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); _ = ln.Close() })
+	reader := networkDetailTestReader(t, path, snapshot, now)
+	collect := func(remaining string) {
+		t.Helper()
+		body, err := json.Marshal(detail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native.Store(&nativeReply{body, remaining})
+		before := requests.Load()
+		reader.collect(context.Background())
+		if requests.Load() != before+1 || reader.failure.Load() != nil {
+			t.Fatalf("native sample was not admitted with one request: %+v", reader.failure.Load())
+		}
+	}
+	type window struct {
+		Scope    string `json:"scope"`
+		Duration string `json:"duration_nanoseconds"`
+		Pull     string `json:"tx_pull_requests"`
+		Push     string `json:"tx_push_messages"`
+		Response string `json:"tx_pull_responses"`
+	}
+	read := func(value string) (*window, int64, int64) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/details/network", nil)
+		request.Header.Set(networkPullRequestsHeader, "1")
+		if value != "" {
+			request.Header.Set(optIn, value)
+		}
+		reply := httptest.NewRecorder()
+		before := requests.Load()
+		reader.serveHTTP(reply, request)
+		if requests.Load() != before {
+			t.Fatal("public viewer issued a native request")
+		}
+		var payload struct {
+			Window *window `json:"gossip_send_window"`
+		}
+		if err := json.Unmarshal(reply.Body.Bytes(), &payload); err != nil || reply.Code != http.StatusOK || reply.Body.Len() > MaxNetworkDetailBytes {
+			t.Fatalf("invalid network response %d: %v", reply.Code, err)
+		}
+		ordinary, _ := strconv.ParseInt(reply.Header().Get(replayDetailRemainingHeader), 10, 64)
+		remaining, _ := strconv.ParseInt(reply.Header().Get(lease), 10, 64)
+		return payload.Window, ordinary, remaining
+	}
+	collect("6000")
+	firstDeadline := reader.latest.Load().sourceFreshUntil
+	if first, _, remaining := read("1"); first != nil || remaining != 0 {
+		t.Fatal("one observation produced a window")
+	}
+
+	detail.Gossip.SampledAt = now
+	detail.Gossip.TxPushMessages += 11
+	detail.Gossip.TxPullResponses += 9
+	collect("20000")
+	got, ordinary, remaining := read("1")
+	if got == nil || *got != (window{"gossip_client_local_sends", "10000000000", "0", "11", "9"}) ||
+		remaining <= 0 || ordinary <= remaining || remaining > time.Until(firstDeadline).Milliseconds()+50 {
+		t.Fatalf("window or independent lease lost: %+v, lease=%d detail=%d", got, remaining, ordinary)
+	}
+	for _, value := range []string{"", "01"} {
+		if hidden, _, remaining := read(value); hidden != nil || remaining != 0 {
+			t.Fatal("unnegotiated response changed")
+		}
+	}
+
+	detail.CapturedAt = now.Add(time.Millisecond)
+	collect("24000")
+	if repeat, _, lease := read("1"); repeat == nil || *repeat != *got || lease > remaining {
+		t.Fatal("same Gossip sample renewed or changed the window")
+	}
+	detail.Gossip.TxPushMessages++
+	collect("24000")
+	if conflict, _, lease := read("1"); conflict != nil || lease != 0 {
+		t.Fatal("same-clock disputed counter retained a window")
+	}
+	detail.Gossip.ClientGeneration++
+	detail.Gossip.StartedAt = now
+	detail.Gossip.SampledAt = now.Add(time.Millisecond)
+	collect("24000")
+	if reset, _, lease := read("1"); reset != nil || lease != 0 {
+		t.Fatal("new client acquired a cross-client estimate")
 	}
 }
 
@@ -437,6 +560,11 @@ func TestNetworkDetailPublicOptInAndRealRoute(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(features), `"network_details":true`) {
 		t.Fatal("network feature discovery missing")
 	}
+	legacyStatus, legacyFeatures, _ := replayDetailPublicRequest(t, address, "/api/v1/features", "stats.example", "")
+	var legacy map[string]json.RawMessage
+	if legacyStatus != http.StatusOK || json.Unmarshal(legacyFeatures, &legacy) != nil || legacy["network_details"] != nil {
+		t.Fatal("network detail leaked into legacy feature discovery")
+	}
 	status, ordinary, _ := replayDetailPublicRequest(t, address, "/api/v1/status", "stats.example", "")
 	if status != http.StatusOK || strings.Contains(string(ordinary), "socket_generation") || len(ordinary) > MaxSnapshotBytes {
 		t.Fatal("network detail changed the status contract")
@@ -455,5 +583,70 @@ func TestNetworkDetailPublicOptInAndRealRoute(t *testing.T) {
 		if status != request.want {
 			t.Fatalf("%s: got %d, want %d", request.path, status, request.want)
 		}
+	}
+	status, _, _ = replayDetailPublicRequest(t, address, "/api/v1/status?"+advancedProfileQuery, "stats.example", "")
+	if status != http.StatusOK || snapshotProfile(advancedProfileQuery) != 4 {
+		t.Fatalf("advanced status profile: status=%d", status)
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(address, "http://"))
+	}}
+	conn, _, err := dialer.Dial("ws://stats.example/websocket?"+advancedProfileQuery, http.Header{"Origin": {"https://stats.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, frame, err := conn.ReadMessage()
+	if err != nil || !json.Valid(frame) {
+		t.Fatalf("advanced websocket frame: %v", err)
+	}
+}
+
+func TestNetworkDetailHTTPAbortsWhenAdmissionChangesAfterBody(t *testing.T) {
+	now := time.Now()
+	snapshot, capture := nodeNetworkSourceFixture(now)
+	prepared, err := preparePublicNodeNetwork(capture.Detail, now, now.Add(20*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := statusStamp{1, 1}
+	family := &publicNetworkDetailFamily{node: prepared, publishedAt: now, sourceFreshUntil: now.Add(20 * time.Second), stamp: stamp, nodeStamp: stamp}
+	c := &collector{clockOrigin: now}
+	gate := networkGate(snapshot, now)
+	gate.stamp, gate.nodeStamp = stamp, stamp
+	c.networkGate.Store(&gate)
+	r := &networkDetailReader{gate: &c.networkGate, limit: rate.NewLimiter(100, 100)}
+	r.latest.Store(family)
+	frame := &frameSet{freshUntil: now.Add(10 * time.Second), clockOrigin: now, clockUncertain: &c.clockUncertain}
+	frame.fence.nodeEpoch, frame.fence.families[statusNetwork], frame.fence.families[statusNetworkNode] = 1, 1, 1
+	c.latest.Store(frame)
+	var calls atomic.Int32
+	r.admit = func(reply networkDetailReply) (time.Duration, bool) {
+		if calls.Add(1) == 2 {
+			return 0, false
+		}
+		return c.admitNetworkDetail(r, reply, statusNetworkNode)
+	}
+	server := httptest.NewServer(http.HandlerFunc(r.serveHTTP))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/v1/details/network", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(request)
+	if err == nil {
+		defer response.Body.Close()
+		body, readErr := io.ReadAll(response.Body)
+		if response.StatusCode == http.StatusOK && readErr == nil && json.Valid(body) {
+			t.Fatal("client received a complete successful document after admission failed")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("test did not reach the second admission: calls=%d request_error=%v", calls.Load(), err)
 	}
 }

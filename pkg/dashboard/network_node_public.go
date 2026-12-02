@@ -44,6 +44,7 @@ type nodeNetworkPublicFamily struct {
 	latestTail              string
 	latestIndependentOnly   string
 	gateTail                string
+	gossipSend              gossipSendPublication
 }
 
 // preparePublicNodeNetwork shares the canonical observation tail across the

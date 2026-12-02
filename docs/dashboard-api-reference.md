@@ -7,9 +7,6 @@ For configuration and deployment, see the [setup guide](dashboard-api.md).
 `/api/v1/features?include=advanced_status` reports optional route families enabled by the reader. It is
 not a complete list of disclosure flags. The reader does not request public
 providers; a separately run collector writes the optional cluster snapshot.
-The reader writes aggregate history only when a history directory is configured.
-Use the query above to discover node-display: the default features response
-does not advertise that route, even when it is enabled.
 
 ## Optional routes
 
@@ -23,13 +20,22 @@ stale or unverified inputs must not be interpreted as zero.
 | `--fast-executed` | `/api/v1/details/recent-executed` |
 | `--network-details` | `/api/v1/details/network` |
 | `--cache-details` | `/api/v1/details/cache` |
-| `--production-details` | `/api/v1/details/production` |
 | `--storage-details` | `/api/v1/details/storage` |
-| `--machine-details` | `/api/v1/details/machine` |
 | `--local-peers` | `/api/v1/details/peers` |
 | `--reception-history` | `/api/v1/details/reception` |
-| `--history-dir` | `/api/v1/history` |
-| `--cluster-file` | `/api/v1/cluster`, `/api/v1/cluster-map`, `/api/v1/cluster-versions`, `/api/v1/cluster-performance-history`, `/api/v1/node-display` |
+| `--cluster-file` | `/api/v1/cluster`, `/api/v1/cluster-map` |
+
+Fresh advanced status can include `replay.completed.parent_completion_interval_ms`,
+a positive decimal string. It measures whole milliseconds between local completion
+of the current bank and its verified execution parent in the same replay attempt.
+The interval includes time across skipped slot numbers.
+
+Fresh Cache detail can include `Mithril-Cache-Fixed-Slot-Bytes`. Its two
+comma-separated values give the bytes allocated per Empty and Small slot in
+the fixed AccountsDB cache. With `dashboard.cache_activity = true`, the
+optional `Mithril-Cache-Program-Prepared-Units` gives the cumulative charge
+prepared for program cache insertions, in the cost units of that capture.
+Older nodes omit these headers. Each reading expires with its original capture.
 
 The fast execution route requires node `--dashboard-fast-executed` (or
 `dashboard.fast_executed = true`), reader `--fast-executed`, and replay
@@ -74,11 +80,15 @@ newest chunk can be collected with its retained predecessor. A confirmed gap at
 the start of the window can trigger one retry at the newest position. The cache
 holds partial observations. Skipped transport spans count toward `cache_gaps`
 and describe cache coverage. Crossing a missing span returns HTTP 409 `cache_gap`.
-Under `/api/v1/details/reception`, the root has no query. Allow only the
-GET routes the viewer needs: `/index/{recording}` and `/cursor/{recording}`
-take `after`; `/query/{recording}` takes `after`, `end_time`, `start_time`
-in that order (UTC RFC3339, at most one minute). `/chunk/{recording}/{digest}`
-and `/metadata/{recording}/{digest}/{kind}/{page}` take no query.
+The example viewer gateway serves the signed-contact summary and bank receipts.
+The authorized local reader also provides full peer rows and recorder data.
+
+Under `/api/v1/details/reception`, the root takes no query. Use
+`/index/{recording}?after={sequence}` to list retained chunks, then
+`/chunk/{recording}/{digest}` to read a chunk. The
+`/metadata/{recording}/{digest}/{kind}/{page}` route takes no query.
+Use `/selected/{slot}/{block_id}` or `/replayed/{slot}/{block_id}` for
+receipts scoped to an exact bank. Both take no query.
 
 For live reception, honor `Mithril-Detail-Remaining-Milliseconds` and the
 root's `Mithril-Status-Remaining-Milliseconds`. Without a positive detail
@@ -86,10 +96,9 @@ lease, a response is not live. Expired metadata returns `metadata_expired`
 (HTTP 503 for the root, 409 for a selection); refetch the root before retrying.
 
 The cluster directory returns at most nine rows per page and accepts `offset`,
-`order`, `country`, `search` and `generation`. The cluster map, versions and
-performance-history routes accept only `generation`; node-display accepts no
-query string. Reuse a response's generation when combining or paging cluster
-views; a changed generation returns HTTP 409. Check the
+`order`, `country`, `search` and `generation`. The cluster map accepts only `generation`. Reuse a response's
+generation when combining or paging cluster views. A changed generation
+returns HTTP 409. Check the
 `Mithril-Cluster-Remaining-Milliseconds` response header: zero means the cached
 response is no longer fresh. Its shared lifetime is limited by the snapshot,
 fresh providers, included certificate windows and RPC performance receipt times.
@@ -123,23 +132,20 @@ origin and preserve this header. The reader does not add CORS headers, so a
 direct cross-origin browser request cannot read the response by default.
 Treat a missing or invalid remaining-lifetime header as unknown, not fresh.
 
-The history route returns available metrics and ranges; request bucketed data
-with `?metric=<name>&range=<range>`. History is limited to 30 days, may contain
-gaps and includes resource metrics only with `--public-resources`. For machine
-details, fetch a manifest's pages using its `generation` and zero-based `page`;
-request a new manifest after the generation expires. Both route families have
-shared request limits; configure per-client limits at the reverse proxy.
-
 Details and histories have bounded retention; they are not a ledger archive.
 Cluster routes reflect their named external providers and have their own
 freshness and availability. They do not establish the linked node's verified
-chain state. The four cluster routes share a limit of five requests per second,
+chain state. The two cluster routes share a limit of five requests per second,
 with a burst of ten, across all clients. Excess requests receive HTTP 429;
 one busy client can therefore affect other viewers. Apply appropriate
 per-client limits at the reverse proxy. See the [setup guide](dashboard-api.md#optional-dashboard-data)
 before enabling these options.
 Votor UDP socket memory is not provided because the QUIC listener owns its
 socket; an absent Votor socket observation does not mean zero usage or drops.
+
+The same rooted-history route accepts `/api/v1/details/slots?view=recent-skips`. It returns up to three skipped slots in descending order from the last 32,768 positions covered by that folded bank. The response identifies the exact bank and carries the same status and detail leases as the bitmap response. An empty list means no skips in the covered window. It includes no skip-event timestamp and transfers no bitmap.
+
+The signed-contact summary at `/api/v1/details/peers?view=summary` reports retained local identities and the configured capacity under the existing status and detail leases. It excludes individual identities. Clients that accept an incomplete population can opt in with `Mithril-Local-Peer-Lower-Bound: 1` and treat the flagged count as a lower bound.
 
 ## Experimental fast payload WebSocket (v1)
 
@@ -274,7 +280,7 @@ The same optional replay recorder works for voting and non-voting Alpenglow
 nodes with a local consensus engine and durable folds. Classic replay and
 delegated-finality paths without that evidence omit the group. It is an
 attempt-local observation, not a persistent block archive; a restart resets it.
-The sample has its own age and coverage flag. No account or history-store scan
+The sample has its own age and coverage flag. No account scan
 runs for a viewer. The unmerged history RPCs remain separate.
 
 ## Selected-chain activity
@@ -301,7 +307,7 @@ top-level instruction resolves to the Vote program; all others are counted as
 non-vote. This includes Vote-program administration and mixed transactions in
 the vote bucket. This classification does not determine a transaction's
 purpose or count Alpenglow's off-chain votes. The same rule applies to
-selected-slot counts and retained `chain_*_vote_tps` history; externally
+selected-slot counts; externally
 reported RPC performance samples retain their provider's own definitions.
 
 Both timestamps come from the accepted banks' Clock sysvar. The anchor's counts
@@ -499,6 +505,16 @@ invalid new timing withholds activity fields while valid cycle history may
 remain. Original resource freshness and leases still apply. Upgrade strict
 node-feed readers before producers emit these dates, and strict public clients
 before exposing the optional fields.
+
+The private `/snapshot` and public `/api/v1/status?include=advanced_status`
+can return `Mithril-Compaction-Wait` while the compaction worker is waiting on
+its next timer. The public header requires `--public-resources` and a fresh
+status lease. Its value is `timer_id,remaining_milliseconds` in canonical
+positive decimal integers. The timer ID belongs to the node run. Count the
+duration from the beginning of the request and stop displaying it when either
+the timer or the status lease expires. A repeat of the same timer can shorten
+the deadline. An absent header withdraws the value until a newer status
+observes a different timer. Older producers and readers omit this header.
 
 The node option `--dashboard-host-resources` (`dashboard.host_resources` in
 TOML) adds optional `resources.host` on Linux. It defaults off, requires the
@@ -1143,6 +1159,17 @@ reconnections and identity changes. Peer counts are locally known contacts,
 not verified active population. Counters and peer counts are sampled
 independently and do not expose peer addresses. Gossip messages and contacts
 are different measures.
+
+### Receipt window for a locally replayed bank
+
+With reception history and fast execution both enabled, the private reader
+accepts `GET /api/v1/details/reception/replayed/<slot>/<block-id>`. The
+`retained_replayed_block_receipts` response binds to a fast replay attempt and
+a bank above the sampled durable frontier. The current fast publication must
+also match the sampled completed bank. The reader checks the block's
+authenticated FEC commitment and matching original receipts. It exposes a
+lower bound on the observed interval and no raw receipt rows. Honor both
+remaining-lifetime headers. The selected-bank route handles folded banks.
 
 ### Recent TVU reception
 

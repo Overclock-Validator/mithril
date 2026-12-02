@@ -44,11 +44,7 @@ type nodeDashboard struct {
 	tpu                   *tpu.TPU
 	scheduler             *scheduler.Scheduler
 	pipelineStartedAt     time.Time
-	schedulerBudget       *schedulerBudgetObservation
 	hostSampler           *metrics.HostSampler // configured before the diagnostics owner starts
-	machine               *machineDashboardMonitor
-	machineGeneration     uint64 // Never resets within a node run.
-	machineRetired        bool
 	networkDetails        bool
 	localPeers            bool
 	networkRetired        bool
@@ -73,9 +69,6 @@ type nodeDashboard struct {
 	snapshotManifests     *nodeSnapshotManifests
 	snapshotArchive       *nodeSnapshotArchive
 	snapshotShardFlush    *nodeSnapshotShardFlush
-	productionDetails     bool
-	productionGeneration  uint64
-	production            *productionDashboardMonitor
 	storageDetails        bool
 	storageRetired        bool
 	storage               *storageDashboardMonitor
@@ -96,41 +89,6 @@ func (d *nodeDashboard) configureHostResources(enabled bool) {
 		}
 		d.mu.Unlock()
 	}
-}
-
-// configureMachineDetails is startup-only; observations remain diagnostics-owned.
-func (d *nodeDashboard) configureMachineDetails(enabled bool) {
-	if d == nil {
-		return
-	}
-	d.mu.Lock()
-	previous := d.machine
-	d.machine = nil
-	if !d.machineRetired {
-		d.machine = newMachineDashboardMonitor(enabled)
-	}
-	d.mu.Unlock()
-	previous.stop()
-}
-
-func (d *nodeDashboard) sampleMachineDetail(_ time.Time) (dashboard.MachineDetailCapture, error) {
-	if d == nil {
-		return (*machineDashboardMonitor)(nil).sample()
-	}
-	d.mu.Lock()
-	m := d.machine
-	d.mu.Unlock()
-	return m.sample()
-}
-
-func (d *nodeDashboard) resolvedMachineWorker(name string, count int) {
-	if d == nil {
-		return
-	}
-	d.mu.Lock()
-	m := d.machine
-	d.mu.Unlock()
-	m.resolvedWorker(name, count)
 }
 
 func dashboardFeedConfig(enabled bool, socket, group, goos string) (string, string, error) {
@@ -173,13 +131,6 @@ func validateDashboardHostResources(enabled bool, socket string) error {
 	return nil
 }
 
-func validateDashboardMachineDetails(enabled bool, socket string, hostResources bool) error {
-	if enabled && (strings.TrimSpace(socket) == "" || !hostResources) {
-		return fmt.Errorf("dashboard.machine_details requires dashboard.socket and dashboard.host_resources")
-	}
-	return nil
-}
-
 func (d *nodeDashboard) storagePaths(accounts, ledger string) {
 	if d == nil {
 		return
@@ -200,20 +151,6 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	accounts, ledger := d.accountsPath, d.ledgerPath
 	compactionConfigured, compaction := d.compactionConfigured, d.compaction
 	traffic := d.interfaces
-	machine := d.machine
-	var machineBinding metrics.RSSHistoryBinding
-	var machineGeneration uint64
-	var machineGenesis string
-	if machine != nil && !d.machineRetired {
-		machineBinding = metrics.RSSHistoryBinding{RunID: d.state.RunID, StartedAt: d.runStartedAt}
-		if d.state.GenesisHash != nil {
-			machineGenesis = *d.state.GenesisHash
-		}
-		if d.machineGeneration < ^uint64(0) {
-			d.machineGeneration++
-		}
-		machineGeneration = d.machineGeneration
-	}
 	trafficBinding := dashboard.NodeNetworkBinding{}
 	if traffic != nil {
 		trafficBinding = dashboard.NodeNetworkBinding{RunID: d.state.RunID, NodeStartedAt: d.state.StartedAt}
@@ -227,11 +164,6 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 		previous = d.state.Runtime.Pressure
 	}
 	d.mu.Unlock()
-	if machineGenesis != "" {
-		if genesis, err := solana.HashFromBase58(machineGenesis); err == nil {
-			machineBinding.GenesisHash = [32]byte(genesis)
-		}
-	}
 	r := &dashboard.Runtime{
 		SampledAt: now, HeapBytes: mem.HeapAlloc, GoBytes: mem.Sys - mem.HeapReleased,
 		NextGCBytes: mem.NextGC, GCCount: uint64(mem.NumGC), MemoryLimitBytes: debug.SetMemoryLimit(-1),
@@ -249,10 +181,6 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	if compactionConfigured {
 		resources.Compaction = compactionMeasurement(compaction)
 	}
-	var rssAt time.Time
-	if machine != nil {
-		rssAt = time.Now() // Original clock beside the existing read, not the ticker date.
-	}
 	rss := replay.ProcessRSSBytes()
 	if rss != 0 {
 		resources.RSSBytes = &rss
@@ -269,9 +197,6 @@ func (d *nodeDashboard) observeRuntime(now time.Time, mem runtime.MemStats, pres
 	d.mu.Lock()
 	d.state.Runtime, d.state.Resources = r, resources
 	d.mu.Unlock()
-	if machine != nil {
-		machine.observe(machineBinding, machineGeneration, metrics.RSSHistoryPoint{At: rssAt, Bytes: rss, Known: rss != 0}, uint32(runtime.GOMAXPROCS(0)))
-	}
 	traffic.observe(trafficBinding)
 	d.observeTPUSocket()
 	d.observeVotorSocket()
@@ -346,11 +271,11 @@ func filesystemFromStat(stat syscall.Statfs_t) *dashboard.Filesystem {
 	return &dashboard.Filesystem{TotalBytes: stat.Blocks * unit, AvailableBytes: stat.Bavail * unit, UsedBytes: &used, Inodes: stat.Files, FreeInodes: stat.Ffree}
 }
 
-func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, productionDetails, storageDetails, shredHistory, hostResources, machineDetails, localPeers, fastExecuted bool) *nodeDashboard {
-	return startNodeDashboardWithOrigin(ctx, startedAt, socket, group, runID, network, mode, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, productionDetails, storageDetails, shredHistory, hostResources, machineDetails, localPeers, fastExecuted, "")
+func startNodeDashboard(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted bool) *nodeDashboard {
+	return startNodeDashboardWithOrigin(ctx, startedAt, socket, group, runID, network, mode, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted, "")
 }
 
-func startNodeDashboardWithOrigin(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, productionDetails, storageDetails, shredHistory, hostResources, machineDetails, localPeers, fastExecuted bool, readerOrigin string) *nodeDashboard {
+func startNodeDashboardWithOrigin(ctx context.Context, startedAt time.Time, socket, group, runID, network, mode string, alpenglow, rpcConfigured, replayDetails, networkDetails, cacheDetails, storageDetails, shredHistory, hostResources, localPeers, fastExecuted bool, readerOrigin string) *nodeDashboard {
 	if socket == "" {
 		return nil
 	}
@@ -361,18 +286,14 @@ func startNodeDashboardWithOrigin(ctx context.Context, startedAt time.Time, sock
 		mlog.Log.Warnf("dashboard local peers unavailable: %v", err)
 		return nil
 	}
-	d := &nodeDashboard{runStartedAt: startedAt, productionDetails: productionDetails, storageDetails: storageDetails, networkDetails: networkDetails, localPeers: localPeers, state: dashboard.Snapshot{
+	d := &nodeDashboard{runStartedAt: startedAt, storageDetails: storageDetails, networkDetails: networkDetails, localPeers: localPeers, state: dashboard.Snapshot{
 		RunID: runID, StartedAt: startedAt.UTC(), Version: version.Semver(), Commit: version.Commit(),
 		Network: network, Mode: mode, Alpenglow: alpenglow, RPCConfigured: rpcConfigured, Phase: "starting",
 	}}
 	d.configureHostResources(hostResources)
-	d.configureMachineDetails(machineDetails)
 	var feed *dashboard.Feed
 	var err error
 	details := dashboard.DetailSamplers{ReaderOrigin: readerOrigin}
-	if machineDetails {
-		details.Machine = d.sampleMachineDetail
-	}
 	if replayDetails {
 		if err := d.progress.EnableReplayDiagnostics(runID); err != nil {
 			mlog.Log.Warnf("dashboard replay diagnostics unavailable: %v", err)
@@ -403,16 +324,13 @@ func startNodeDashboardWithOrigin(ctx context.Context, startedAt time.Time, sock
 		d.cache = &cacheDashboardMonitor{}
 		details.Cache = d.sampleCacheDetail
 	}
-	if productionDetails {
-		details.Production = d.sampleProductionDetail
-	}
 	if storageDetails {
 		details.Storage = d.sampleStorageDetail
 	}
 	if shredHistory {
 		details.Reception = d.enableReceptionHistory()
 	}
-	if readerOrigin != "" || replayDetails || networkDetails || cacheDetails || productionDetails || storageDetails || shredHistory || machineDetails {
+	if readerOrigin != "" || replayDetails || networkDetails || cacheDetails || storageDetails || shredHistory {
 		feed, err = dashboard.ListenFeedWithDetails(ctx, socket, group, d.snapshot, details)
 	} else if group == "" {
 		feed, err = dashboard.ListenFeed(ctx, socket, d.snapshot)
@@ -459,9 +377,12 @@ func (d *nodeDashboard) snapshot() dashboard.Snapshot {
 	engine := d.consensus
 	rpc := d.rpc
 	tpu, scheduler, pipelineStartedAt := d.tpu, d.scheduler, d.pipelineStartedAt
-	budgetEnabled := d.productionDetails
 	harmonicMonitor := d.harmonic
+	compaction := d.compaction
 	d.mu.Unlock()
+	if s.Phase != "stopping" {
+		s.CompactionWaitUntil = compaction.waitDeadline()
+	}
 	s.ElapsedNanoseconds = sampledRunElapsed(d.runStartedAt, time.Now())
 	if holder != nil {
 		key := holder.PublicKey().String()
@@ -489,9 +410,6 @@ func (d *nodeDashboard) snapshot() dashboard.Snapshot {
 		stats, scheduled, queued := tpu.Stats(), scheduler.Stats(), scheduler.Buffered()
 		captured := time.Now()
 		s.Pipeline = pipelineMeasurement(captured, pipelineStartedAt, stats, scheduled, queued)
-		if budgetEnabled {
-			d.observeSchedulerBudget(tpu, scheduler, s, scheduled, captured)
-		}
 	}
 	s.Harmonic = harmonicMonitor.snapshot()
 	return s
@@ -607,6 +525,9 @@ func replayMeasurement(p replay.ProgressSnapshot) *dashboard.Replay {
 			At: b.At, Slot: b.Slot, Bankhash: b.Bankhash.String(), BlockHeight: b.BlockHeight,
 			Epoch: b.Epoch, SlotIndex: b.SlotIndex, SlotsInEpoch: b.SlotsInEpoch, Transactions: b.Transactions,
 			ComputeUnits: b.ComputeUnits, ExecutionSeconds: b.Execution.Seconds(), WaitSeconds: b.Wait.Seconds(),
+		}
+		if b.ParentCompletionInterval > 0 {
+			r.Completed.ParentCompletionIntervalMilliseconds = uint64(b.ParentCompletionInterval.Milliseconds())
 		}
 	}
 	if p.HasAccountFacts {
@@ -730,6 +651,14 @@ func epochStakeMeasurement(f replay.EpochStakeFacts) dashboard.EpochStakeSet {
 	return m
 }
 
+func peerBaseMinorPatch(v gossip.Version) (uint16, uint16) {
+	// The top two minor bits tag a prerelease whose wire patch holds the prerelease number.
+	if v.Minor>>14 != 0 {
+		return v.Minor & 0x3fff, 0
+	}
+	return v.Minor, v.Patch
+}
+
 func blockSourceMeasurement(s blockstream.NetworkSnapshot) *dashboard.BlockSource {
 	m := &dashboard.BlockSource{SampledAt: s.SampledAt.UTC(), StartedAt: s.SourceStartedAt.UTC(),
 		ConfiguredSource: s.ConfiguredSource, NextSlot: s.NextSlot, LiveConnected: s.LiveConnected,
@@ -794,12 +723,7 @@ func blockSourceMeasurement(s blockstream.NetworkSnapshot) *dashboard.BlockSourc
 		}
 		for i := 0; i < g.PeerCount && i < len(g.Peers); i++ {
 			p := g.Peers[i]
-			// Agave v4 packs prerelease tags in minor and their number in patch.
-			// The dashboard contract exposes only the semantic base version.
-			minor, patch := p.Version.Minor&0x3fff, p.Version.Patch
-			if p.Version.Minor>>14 != 0 {
-				patch = 0
-			}
+			minor, patch := peerBaseMinorPatch(p.Version)
 			m.Gossip.RecentPeers = append(m.Gossip.RecentPeers, dashboard.Peer{
 				Identity: solana.PublicKey(p.Pubkey).String(),
 				Version:  strconv.Itoa(int(p.Version.Major)) + "." + strconv.Itoa(int(minor)) + "." + strconv.Itoa(int(patch)),
@@ -824,7 +748,6 @@ func (d *nodeDashboard) pipelineStarted(service *tpu.TPU, scheduler *scheduler.S
 		}
 	}
 	d.tpu, d.scheduler, d.pipelineStartedAt = service, scheduler, time.Now().UTC()
-	d.schedulerBudget = nil
 	d.mu.Unlock()
 }
 
@@ -835,7 +758,6 @@ func (d *nodeDashboard) pipelineStopped() {
 	d.mu.Lock()
 	d.tpuSocket = nil
 	d.tpu, d.scheduler, d.pipelineStartedAt = nil, nil, time.Time{}
-	d.schedulerBudget = nil
 	d.mu.Unlock()
 }
 
@@ -1052,8 +974,6 @@ func (d *nodeDashboard) stopping() {
 	d.cache.stop()
 	d.stopStorageOwner()
 	d.mu.Lock()
-	machine := d.machine
-	d.machineRetired = true
 	d.state.Phase = "stopping"
 	d.networkRetired, d.gossipClient = true, nil
 	d.tpuSocket = nil
@@ -1062,23 +982,18 @@ func (d *nodeDashboard) stopping() {
 	d.consensus = nil
 	d.rpc = nil
 	d.tpu, d.scheduler, d.pipelineStartedAt = nil, nil, time.Time{}
-	d.schedulerBudget = nil
 	d.mu.Unlock()
-	machine.stop()
 }
 
 func (d *nodeDashboard) close() {
 	if d != nil {
 		d.interruptReceptionHistory()
 		d.mu.Lock()
-		machine := d.machine
-		d.machineRetired = true
 		d.networkRetired, d.gossipClient = true, nil
 		d.tpuSocket = nil
 		d.votorSocket = nil
 		d.interfaces.stop()
 		d.mu.Unlock()
-		machine.stop()
 		d.cache.stop()
 		d.stopStorageOwner()
 		d.feed.Close()

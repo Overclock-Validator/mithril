@@ -8,11 +8,10 @@ LDFLAGS := -X github.com/Overclock-Validator/mithril/pkg/version.Version=$(VERSI
            -X github.com/Overclock-Validator/mithril/pkg/version.GitBranch=$(GIT_BRANCH) \
            -X github.com/Overclock-Validator/mithril/pkg/version.BuildDate=$(BUILD_DATE)
 
-DASHBOARD_BUNDLE ?= mithril-dashboard-bundle.tar.gz
 DASHBOARD_BUNDLE_TARGET ?= native
-export DASHBOARD_VIEWER_DIST DASHBOARD_VIEWER_MANIFEST DASHBOARD_BUNDLE DASHBOARD_BUNDLE_TARGET
+export DASHBOARD_VIEWER_DIST DASHBOARD_VIEWER_MANIFEST DASHBOARD_BUNDLE_TARGET
 
-.PHONY: build release dashboard-bundle clean server-setup disk-setup tune conformance-vectors test-conformance-elf test-conformance-vm-programs test-conformance-sbpf test-conformance-precompiles
+.PHONY: build release dashboard-bundle dashboard-api-bundle clean server-setup disk-setup tune conformance-vectors test-conformance-elf test-conformance-vm-programs test-conformance-sbpf test-conformance-precompiles
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o mithril ./cmd/mithril
@@ -20,11 +19,23 @@ build:
 release:
 	go build -ldflags "$(LDFLAGS) -s -w" -o mithril ./cmd/mithril
 
-dashboard-bundle:
+dashboard-bundle: export DASHBOARD_BUNDLE ?= mithril-dashboard-bundle.tar.gz
+dashboard-api-bundle: export DASHBOARD_BUNDLE ?= mithril-dashboard-api-bundle.tar.gz
+dashboard-bundle dashboard-api-bundle:
 	@set -eu; \
-		if [ -z "$$DASHBOARD_VIEWER_DIST" ] || [ -z "$$DASHBOARD_VIEWER_MANIFEST" ]; then \
+		if [ "$@" = dashboard-api-bundle ]; then \
+			if [ -n "$${DASHBOARD_VIEWER_DIST:-}$${DASHBOARD_VIEWER_MANIFEST:-}" ]; then \
+				echo "dashboard-api-bundle accepts no viewer inputs" >&2; exit 2; \
+			fi; \
+			set -- --api-only; \
+		elif [ -n "$${DASHBOARD_VIEWER_DIST:-}" ] && [ -n "$${DASHBOARD_VIEWER_MANIFEST:-}" ]; then \
+			set -- "$$DASHBOARD_VIEWER_DIST" "$$DASHBOARD_VIEWER_MANIFEST"; \
+		else \
 			echo "Set DASHBOARD_VIEWER_DIST and DASHBOARD_VIEWER_MANIFEST to the approved built viewer and its JSON asset map" >&2; \
 			exit 2; \
+		fi; \
+		if [ -e "$$DASHBOARD_BUNDLE" ] || [ -L "$$DASHBOARD_BUNDLE" ]; then \
+			echo "Dashboard bundle output already exists: $$DASHBOARD_BUNDLE" >&2; exit 2; \
 		fi; \
 		case "$$DASHBOARD_BUNDLE_TARGET" in \
 			native|linux-amd64) ;; \
@@ -40,8 +51,7 @@ dashboard-bundle:
 		trap 'rm -rf -- "$$stage"' EXIT; \
 		go build -trimpath -ldflags "$(LDFLAGS) -s -w" -o "$$stage/" \
 			./cmd/mithril ./cmd/mithril-dashboard ./cmd/mithril-dashboard-collect; \
-		python3 scripts/dashboard-bundle.py --target "$$target" "$$stage" "$$DASHBOARD_VIEWER_DIST" \
-			"$$DASHBOARD_VIEWER_MANIFEST" "$$DASHBOARD_BUNDLE"
+		python3 scripts/dashboard-bundle.py --target "$$target" "$$stage" "$$@" "$$DASHBOARD_BUNDLE"
 
 clean:
 	rm -f mithril

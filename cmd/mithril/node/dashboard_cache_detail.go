@@ -215,6 +215,10 @@ func cacheDetailMeasurement(binding dashboard.CacheDetailBinding, o cacheDashboa
 			large, largeReason := cacheInsertionWeightMeasurement(a.CommonLargeInsertionWeight)
 			activity.InsertionWeights = &dashboard.CacheInsertionWeights{Scope: "approximate_stored_insertion_weight",
 				ProgramCostUnits: program, ProgramReason: programReason, CommonLargeAdmissionBytes: large, CommonLargeReason: largeReason}
+			if program != nil {
+				prepared := a.ProgramInsertionWeight.PreparedWeight
+				activity.InsertionWeights.ProgramPreparedCostUnits = &prepared
+			}
 		}
 	}
 	return dashboard.CacheDetailCapture{FreshUntil: deadline, Detail: dashboard.CacheDetail{
@@ -226,6 +230,7 @@ func cacheDetailMeasurement(binding dashboard.CacheDetailBinding, o cacheDashboa
 			CostUnitBytes: v.ProgramCostUnitBytes, EstimatedEntries: v.ProgramEstimatedEntries},
 		Common: dashboard.CacheCommonDetail{Layout: v.CommonLayout, ConfiguredBudgetBytes: v.CommonConfiguredBudgetBytes,
 			FixedEmptyCapacityEntries: v.CommonFixedEmptyCapacityEntries, FixedSmallCapacityEntries: v.CommonFixedSmallCapacityEntries,
+			FixedEmptySlotBytes: v.CommonFixedEmptySlotBytes, FixedSmallSlotBytes: v.CommonFixedSmallSlotBytes,
 			FixedEmptyOccupiedEntries: emptyUsed, FixedSmallOccupiedEntries: smallUsed,
 			LargeCapacityBytes: v.CommonLargeCapacityBytes, LargeEstimatedEntries: v.CommonLargeEstimatedEntries},
 	}}, nil

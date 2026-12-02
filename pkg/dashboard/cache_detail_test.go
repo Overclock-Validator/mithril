@@ -328,6 +328,11 @@ func TestCacheDetailSourcePublicationAndRefusals(t *testing.T) {
 	genesis := "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4S6DYF4wW"
 	snapshot.GenesisHash, capture.Detail.Binding.GenesisHash = &genesis, &genesis
 	capture.FreshUntil = now.Add(20 * time.Second)
+	capture.Detail.Common.FixedEmptySlotBytes, capture.Detail.Common.FixedSmallSlotBytes = 96, 296
+	act := &CacheActivityDetail{Instance: 1, InsertionWeights: cacheInsertionWeightsFixture(3, 0)}
+	prepared := uint64(5)
+	act.InsertionWeights.ProgramPreparedCostUnits = &prepared
+	capture.Detail.Activity = act
 	s := &cacheDetailSource{sample: func(time.Time) (CacheDetailCapture, error) { return capture, nil }}
 	read := func() (int, string, string) {
 		w := httptest.NewRecorder()
@@ -339,7 +344,27 @@ func TestCacheDetailSourcePublicationAndRefusals(t *testing.T) {
 	if status != 200 {
 		t.Fatal(original)
 	}
+	headers := s.latest.Load().headers
+	if headers.fixedSlotBytes != "96,296" || headers.programPreparedUnits != "5" {
+		t.Fatalf("missing capture headers: %+v", headers)
+	}
+	if readCacheFixedSlotBytes(capture.Detail.Common, []string{"18446744073709551615,296"}) != "" ||
+		readCacheFixedSlotBytes(capture.Detail.Common, []string{"096,296"}) != "" ||
+		readCacheFixedSlotBytes(capture.Detail.Common, []string{"96,296", "96,296"}) != "" ||
+		readCacheProgramPreparedUnits(capture.Detail, []string{"2"}) != "" ||
+		readCacheProgramPreparedUnits(capture.Detail, []string{"05"}) != "" {
+		t.Fatal("invalid cache header admitted")
+	}
 	deadline := s.latest.Load().freshUntil
+	capture.Detail.Common.FixedEmptySlotBytes++
+	for range 2 {
+		s.update(snapshot, time.Now())
+		got := s.latest.Load()
+		if got.headers.fixedSlotBytes != "" || got.headers.programPreparedUnits != "5" || got.freshUntil.After(deadline) {
+			t.Fatal("conflicting width changed the other measurement or the original lease")
+		}
+		capture.Detail.Common.FixedEmptySlotBytes = 96
+	}
 	capture.FreshUntil = now.Add(25 * time.Second)
 	s.update(snapshot, time.Now())
 	if s.latest.Load().freshUntil != deadline {

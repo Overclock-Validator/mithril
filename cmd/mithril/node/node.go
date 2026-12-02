@@ -95,7 +95,6 @@ var (
 	dashboardPublicOrigin            string
 	dashboardEnabled                 bool
 	dashboardHostResources           bool
-	dashboardMachineDetails          bool
 	dashboardCgroupResources         bool
 	dashboardReplayDetails           bool
 	dashboardFastExecuted            bool
@@ -104,7 +103,6 @@ var (
 	dashboardShredHistory            bool
 	dashboardCacheDetails            bool
 	dashboardCacheActivity           bool
-	dashboardProductionDetails       bool
 	dashboardStorageDetails          bool
 	dashboardIODetails               bool
 	disableMetricsServer             bool
@@ -169,8 +167,9 @@ var (
 	paramArenaSizeMB         uint64
 	borrowedAccountArenaSize uint64
 
-	rpcPort        int
-	rpcBindAddress string
+	rpcPort         int
+	rpcBindAddress  string
+	metricsBindAddr string
 
 	// Lightbringer sidecar config
 	lightbringerEnabled          bool
@@ -563,6 +562,9 @@ func init() {
 	Run.Flags().StringVar(&clusterGenesisHash, "genesis-hash", "", "Expected genesis hash; required for a custom cluster, must match the built-in genesis otherwise")
 	Run.Flags().StringVar(&legacyGenesisHash, "legacy-genesis-hash", "", "Genesis hash owning legacy unbound AccountsDB/ledger artifacts (one-time re-genesis safety acknowledgement)")
 
+	// [metrics] section flags
+	Run.Flags().StringVar(&metricsBindAddr, "metrics-bind-addr", config.MetricsBindAddrDefault, "Prometheus HTTP listen address (host:port); use 127.0.0.1:9090 for local-only access")
+
 	// [rpc] section flags (Mithril's RPC server)
 	Run.Flags().IntVar(&rpcPort, "rpc-port", 0, "RPC server port. Default off.")
 	Run.Flags().StringVar(&rpcBindAddress, "rpc-bind-address", "0.0.0.0", "RPC listener IP; use 127.0.0.1 for local access only")
@@ -573,7 +575,6 @@ func init() {
 	Run.Flags().String("dashboard-profile", "", "Dashboard preset: standard enables common observations for the HTTPS reader")
 	Run.Flags().String("dashboard-public-origin", "", "HTTPS origin for the managed dashboard reader (requires the standard profile and provisioned Linux feed)")
 	Run.Flags().BoolVar(&dashboardHostResources, "dashboard-host-resources", false, "Collect visible-host CPU/load/memory in the private dashboard feed (requires a dashboard feed; default off)")
-	Run.Flags().BoolVar(&dashboardMachineDetails, "dashboard-machine-details", false, "Collect bounded machine topology, sampled thread affinity and RSS history (requires a dashboard feed and --dashboard-host-resources; default off)")
 	Run.Flags().BoolVar(&dashboardCgroupResources, "dashboard-cgroup-resources", false, "Collect visible domain-cgroup settings, counters and pressure in the private dashboard feed (requires a dashboard feed; default off)")
 	Run.Flags().BoolVar(&dashboardReplayDetails, "dashboard-replay-details", false, "Retain bounded replay diagnostics and rooted-bank history for the private dashboard feed (requires a dashboard feed; default off)")
 	Run.Flags().BoolVar(&dashboardFastExecuted, "dashboard-fast-executed", false, "Retain a provisional local-execution tail (requires --dashboard-replay-details; default off)")
@@ -582,7 +583,6 @@ func init() {
 	Run.Flags().BoolVar(&dashboardShredHistory, "dashboard-shred-history", false, "Retain bounded authenticated shred reception history (requires dashboard socket, replay details, network details and block.source=turbine; default off)")
 	Run.Flags().BoolVar(&dashboardCacheDetails, "dashboard-cache-details", false, "Expose AccountsDB read-cache capacities and approximate entry counts in the private dashboard feed (requires a dashboard feed; default off)")
 	Run.Flags().BoolVar(&dashboardCacheActivity, "dashboard-cache-activity", false, "Record optional AccountsDB cache lookup and eviction counters (requires --dashboard-cache-details; default off)")
-	Run.Flags().BoolVar(&dashboardProductionDetails, "dashboard-production-details", false, "Expose the latest local production outcome and accepted-bank costs in the private dashboard feed (requires a dashboard feed; default off)")
 	Run.Flags().BoolVar(&dashboardStorageDetails, "dashboard-storage-details", false, "Expose runtime database write-stall observations in the private dashboard feed (requires a dashboard feed; default off)")
 	Run.Flags().BoolVar(&dashboardIODetails, "dashboard-io-details", false, "Collect process and shared mounted-block I/O counters (requires --dashboard-storage-details; default off)")
 
@@ -984,10 +984,6 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if err := validateDashboardHostResources(dashboardHostResources, dashboardSocket); err != nil {
 		return err
 	}
-	dashboardMachineDetails = getBool("dashboard-machine-details", "dashboard.machine_details")
-	if err := validateDashboardMachineDetails(dashboardMachineDetails, dashboardSocket, dashboardHostResources); err != nil {
-		return err
-	}
 	dashboardCgroupResources = getBool("dashboard-cgroup-resources", "dashboard.cgroup_resources")
 	if err := validateDashboardCgroupResources(dashboardCgroupResources, dashboardSocket); err != nil {
 		return err
@@ -1017,10 +1013,6 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if err := validateDashboardCacheDetails(dashboardCacheDetails, dashboardSocket); err != nil {
 		return err
 	}
-	dashboardProductionDetails = getBool("dashboard-production-details", "dashboard.production_details")
-	if err := validateDashboardProductionDetails(dashboardProductionDetails, dashboardSocket); err != nil {
-		return err
-	}
 	dashboardStorageDetails = getDashboardBool("storage_details", standardDashboard)
 	dashboardIODetails = getDashboardBool("io_details", standardDashboard && dashboardStorageDetails)
 	if dashboardIODetails && !dashboardStorageDetails {
@@ -1028,6 +1020,16 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	}
 	if err := validateDashboardStorageDetails(dashboardStorageDetails, dashboardSocket); err != nil {
 		return err
+	}
+
+	// [metrics] section - Prometheus HTTP listener
+	metricsBindAddr = strings.TrimSpace(getString("metrics-bind-addr", "metrics.bind_addr"))
+	_, metricsPort, err := net.SplitHostPort(metricsBindAddr)
+	if err != nil {
+		return fmt.Errorf("invalid metrics.bind_addr %q: %w", metricsBindAddr, err)
+	}
+	if port, err := strconv.Atoi(metricsPort); err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid metrics.bind_addr %q: port must be a number from 0 to 65535", metricsBindAddr)
 	}
 
 	// Top-level
@@ -1600,7 +1602,7 @@ func runLive(c *cobra.Command, args []string) error {
 			fmt.Printf("  ⚠ Killed %d existing mithril process(es)\n\n", killed)
 		}
 	}
-	dashboard := startNodeDashboardWithOrigin(ctx, runStartedAt, dashboardSocket, dashboardSocketGroup, replay.CurrentRunID, cluster, consensusMode, true, rpcPort != 0, dashboardReplayDetails, dashboardNetworkDetails, dashboardCacheDetails, dashboardProductionDetails, dashboardStorageDetails, dashboardShredHistory, dashboardHostResources, dashboardMachineDetails, dashboardLocalPeers, dashboardFastExecuted, dashboardPublicOrigin)
+	dashboard := startNodeDashboardWithOrigin(ctx, runStartedAt, dashboardSocket, dashboardSocketGroup, replay.CurrentRunID, cluster, consensusMode, true, rpcPort != 0, dashboardReplayDetails, dashboardNetworkDetails, dashboardCacheDetails, dashboardStorageDetails, dashboardShredHistory, dashboardHostResources, dashboardLocalPeers, dashboardFastExecuted, dashboardPublicOrigin)
 	defer dashboard.close()
 	dashboard.storagePaths(accountsPath, blockstorePath)
 	dashboard.configureCgroupResources(dashboardCgroupResources)
@@ -1633,7 +1635,7 @@ func runLive(c *cobra.Command, args []string) error {
 
 	// Start the optional metrics listener after the banner.
 	if !disableMetricsServer {
-		statsd.StartMetricsServer()
+		statsd.StartMetricsServer(metricsBindAddr)
 	}
 
 	// Chain lineage is a startup gate, not part of AccountsDB bootstrap. Resolve
@@ -2964,7 +2966,6 @@ postBootstrap:
 		if err != nil {
 			klog.Fatalf("start validator TPU: %v", err)
 		}
-		dashboard.resolvedMachineWorker("tpu_sigverify", tpuCfg.Pipeline.SigverifyWorkers)
 		dashboard.pipelineStarted(tpuService, topicSink)
 		defer func() {
 			dashboard.pipelineStopped()
@@ -2990,7 +2991,6 @@ postBootstrap:
 			if err != nil {
 				klog.Fatalf("start Harmonic: %v", err)
 			}
-			dashboard.resolvedMachineWorker("harmonic_bundles", harmonicConfig.workers)
 			// Defers run in reverse: the leader loop, which calls the hooks,
 			// stops first, then Harmonic, then the TPU it submits to.
 			defer stopHarmonic()
@@ -3058,18 +3058,9 @@ postBootstrap:
 		if dashboard != nil {
 			certificateObservationVoteAccount = validatorVoteAccount
 		}
-		productionMonitor := dashboard.attachProduction()
-		var observeProduction func(blockprod.LeaderTerminalObservation)
-		var observeParentReady func(blockprod.LeaderParentReadyObservation)
-		if productionMonitor != nil {
-			observeProduction = productionMonitor.observe
-			observeParentReady = productionMonitor.observeParentReady
-		}
 		leaderLoop := blockprod.NewLeaderLoop(blockprod.LeaderLoopConfig{
 			CertificateObservationVoteAccount: certificateObservationVoteAccount,
 			CaptureSelectedSlotFacts:          dashboard != nil && dashboardReplayDetails,
-			ObserveTerminal:                   observeProduction,
-			ObserveParentReady:                observeParentReady,
 			Controller:                        controller,
 			Identity:                          validatorIdentity,
 			AccountsDb:                        accountsDb,
@@ -3137,10 +3128,6 @@ postBootstrap:
 		})
 		go func() {
 			defer close(leaderDone)
-			if productionMonitor != nil {
-				productionMonitor.running()
-				defer productionMonitor.stopped()
-			}
 			leaderLoop.Run(leaderStop)
 		}()
 		defer func() {
@@ -3256,7 +3243,6 @@ postBootstrap:
 	}
 	dashboard.replaying(validatorIdentity)
 	dashboard.selectedRecovery(mithrilState)
-	dashboard.resolvedMachineWorker("replay_transactions", int(txParallelism))
 	result := runReplayWithRecovery(ctx, accountsDb, accountsPath, manifest, resumeState, uint64(startSlot), liveEndSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, uint16(turbineShredVersion), turbineAlpenglowAddr, validatorIdentity, blockstorePath, int(txParallelism), true, useLightbringer, useTurbine, dbgOpts, metricsWriter, slotCtxSetter, mithrilState, blockFetchOpts, consensusOpts, compactCfg.RewindHorizonBatches, replayStartTime)
 	lastReplayResult = result
 	dashboard.finishReceptionHistory(&prewarm, true)

@@ -122,7 +122,9 @@ func assertSizingTimestamps(t *testing.T, value any) {
 		switch v.Kind() {
 		case reflect.Struct:
 			for i := range v.NumField() {
-				check(v.Field(i))
+				if v.Type().Field(i).Tag.Get("json") != "-" {
+					check(v.Field(i))
+				}
 			}
 		case reflect.Array, reflect.Slice:
 			for i := range v.Len() {
@@ -354,7 +356,7 @@ func TestFramesPreservePrecisionAndUnknownValues(t *testing.T) {
 		t.Fatal("missing measurements must not fabricate healthy zeroes")
 	}
 	if string(values["summary.cluster"]) != `"unknown"` {
-		t.Fatal("custom network must not be mislabeled as an FD cluster")
+		t.Fatal("expected unknown cluster for a custom network")
 	}
 	for name := range values {
 		if strings.Contains(name, "completed_slot") || strings.Contains(name, "vote_slot") || strings.Contains(name, "finalized") {

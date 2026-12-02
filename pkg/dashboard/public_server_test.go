@@ -222,8 +222,8 @@ func testPublicHTTPAndWebSocket(t *testing.T, resources bool) {
 		{"GET", "/api/v1/cluster-map", "stats.example", "", "", 404},
 		{"GET", "/api/v1/cluster-versions", "stats.example", "", "", 404},
 		{"GET", "/api/v1/cluster-performance-history", "stats.example", "", "", 404},
-		{"GET", "/api/v1/node-display", "stats.example", "", "", 404},
 		{"GET", "/api/v1/details/network", "stats.example", "", "", 404},
+		{"GET", "/api/v1/details/production", "stats.example", "", "", 404},
 		{"GET", "/api/v1/status", "stats.example", "", "", 200},
 		{"GET", "/api/v1/status?include=advanced_status", "stats.example", "", "", 200},
 		{"GET", "/api/v1/status", "stats.example", "https://stats.example", "", 200},
@@ -256,12 +256,11 @@ func testPublicHTTPAndWebSocket(t *testing.T, resources bool) {
 	featuresResponse := request("GET", "/api/v1/features", "stats.example", "", "")
 	var features struct {
 		Cluster        bool `json:"cluster"`
-		NodeDisplay    bool `json:"node_display"`
 		NetworkDetails bool `json:"network_details"`
 	}
 	err = json.NewDecoder(featuresResponse.Body).Decode(&features)
 	featuresResponse.Body.Close()
-	if err != nil || features.Cluster || features.NodeDisplay || features.NetworkDetails {
+	if err != nil || features.Cluster || features.NetworkDetails {
 		t.Fatalf("deferred features advertised: %+v, %v", features, err)
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -434,43 +433,4 @@ func TestPublicHTTPSProxy(t *testing.T) {
 	s.SampledAt = time.Now().UTC()
 	setFixture(t, body, s)
 	await("fresh", s.RunID)
-}
-
-func TestPublicSlowViewerWriteDeadline(t *testing.T) {
-	c := &collector{public: true}
-	initial, err := c.encode(nil, "unavailable", time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.latest.Store(initial)
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-	listener := &pipeListener{connections: make(chan net.Conn, 1), done: make(chan struct{})}
-	listener.connections <- serverConn
-	finished := make(chan struct{})
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(finished)
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		stream(context.Background(), conn, c)
-	}))
-	server.Listener.Close()
-	server.Listener = listener
-	server.Start()
-	defer server.Close()
-	dialer := websocket.Dialer{HandshakeTimeout: time.Second, NetDialContext: func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }}
-	conn, _, err := dialer.Dial("ws://localhost/websocket", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	select {
-	case <-finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow public viewer held writer beyond deadline")
-	}
 }

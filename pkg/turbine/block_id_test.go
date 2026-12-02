@@ -21,3 +21,16 @@ func TestDoubleMerkleBlockIDMatchesAssemblerFixture(t *testing.T) {
 func TestDoubleMerkleBlockIDEmptyRoots(t *testing.T) {
 	require.Equal(t, solana.Hash{}, DoubleMerkleBlockID(1, solana.Hash{1}, nil))
 }
+
+func TestDoubleMerkleBlockIDMatchesReferenceAcrossTreeSizes(t *testing.T) {
+	parent := solana.Hash{1}
+	for _, n := range []int{1, 2, 5, 48, 2048} {
+		roots := make([]solana.Hash, n)
+		for i := range roots {
+			roots[i][0], roots[i][1] = byte(i), byte(i>>8)
+		}
+		if got, want := DoubleMerkleBlockID(26, parent, roots), doubleMerkleBlockID(roots, 26, parent); got != want {
+			t.Fatalf("roots=%d block ID=%v want %v", n, got, want)
+		}
+	}
+}

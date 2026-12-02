@@ -238,3 +238,157 @@ func TestStorageDetailTypedMaximum(t *testing.T) {
 	}
 	t.Logf("storage private maximum: %d/%d bytes", len(body), MaxStorageDetailBytes)
 }
+
+func TestStorageAccountOperationsCanonicalProjection(t *testing.T) {
+	at := time.Now().UTC()
+	d := maximumStorageDetail(at)
+	d.Binding.NodeStartedAt = at.Add(-time.Hour)
+	d.Binding.DBOpenedAt = at.Add(-time.Minute)
+	d.AccountOperations = &AccountOperationsWindow{Scope: "runtime_db_requested_keys_and_committed_records", RecordingStartedAt: d.Binding.DBOpenedAt, StartedAt: at.Add(-time.Second), EndedAt: at, DurationNanoseconds: uint64(time.Second), RequestedKeys: math.MaxUint64 - 1, CommittedRecords: 0}
+	b, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = decodeStorageDetail(b); err != nil {
+		t.Fatal(err)
+	}
+	family, err := preparePublicStorageDetail(d, at, at.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got PublicStorageDetail
+	if json.Unmarshal([]byte(family.bodies[0]), &got) != nil || got.AccountOperations == nil || got.AccountOperations.RequestedKeys != math.MaxUint64-1 || got.AccountOperations.CommittedRecords != 0 {
+		t.Fatal("public projection lost exact/zero values")
+	}
+	for _, mutate := range []func(*AccountOperationsWindow){func(w *AccountOperationsWindow) { w.DurationNanoseconds = 0 }, func(w *AccountOperationsWindow) { w.DurationNanoseconds = uint64(31 * time.Second) }, func(w *AccountOperationsWindow) { w.RequestedKeys = math.MaxUint64 }, func(w *AccountOperationsWindow) { w.EndedAt = at.Add(time.Second) }, func(w *AccountOperationsWindow) { w.Scope = "all_replay_operations" }} {
+		bad := *d.AccountOperations
+		mutate(&bad)
+		if validAccountOperationsWindow(&bad, d.Binding.DBOpenedAt, at) {
+			t.Fatalf("invalid window admitted %+v", bad)
+		}
+	}
+	d.AccountOperations = nil
+	b, err = json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = decodeStorageDetail(b); err != nil {
+		t.Fatal("legacy absent optional field rejected", err)
+	}
+}
+
+func storageIOFixture(at time.Time) *StorageIODetail {
+	process := ProcessIOCounts{ReadCharacters: 1, WriteCharacters: 2, ReadSyscalls: 3, WriteSyscalls: 4, ReadBytes: 5, WriteBytes: 6, CancelledWriteBytes: 7}
+	block := BlockIOCounts{}
+	v := reflect.ValueOf(&block).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		v.Field(i).SetUint(uint64(i + 1))
+	}
+	b := BlockIODetail{Supported: true, StartedAt: at, CapturedAt: at,
+		Device: &BlockIODevice{Major: 8, Minor: 1, HasDiscard: true, HasFlush: true}, Counters: &block}
+	return &StorageIODetail{Scope: "linux_process_and_mounted_block_layer", StartedAt: at, CapturedAt: at,
+		Process: ProcessIODetail{Supported: true, StartedAt: at, CapturedAt: at, Counters: &process,
+			Window: &ProcessIOInterval{StartedAt: at.Add(-time.Second), EndedAt: at, DurationNanoseconds: uint64(time.Second), Counters: process}},
+		Root: b, Accounts: b, Ledger: b}
+}
+
+func TestStorageIOContract(t *testing.T) {
+	d := storageDetailFixture()
+	d.IO = storageIOFixture(d.CapturedAt)
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeStorageDetail(body)
+	if err != nil || !reflect.DeepEqual(got, d) {
+		t.Fatalf("I/O round trip: %v", err)
+	}
+	family, err := preparePublicStorageDetail(d, d.CapturedAt, d.CapturedAt.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var public PublicStorageDetail
+	if json.Unmarshal([]byte(family.bodies[0]), &public) != nil || !reflect.DeepEqual(public.IO, d.IO) {
+		t.Fatal("public I/O fields changed")
+	}
+	for name, mutate := range map[string]func(*StorageIODetail){
+		"scope":                 func(io *StorageIODetail) { io.Scope = "disk_health" },
+		"duration":              func(io *StorageIODetail) { io.Process.Window.DurationNanoseconds = 0 },
+		"window_without_counts": func(io *StorageIODetail) { io.Process.Counters = nil },
+		"unsupported_counts":    func(io *StorageIODetail) { io.Process.Supported = false },
+		"delta_above_total":     func(io *StorageIODetail) { io.Process.Window.Counters.ReadBytes = math.MaxUint64 },
+		"device_without_counts": func(io *StorageIODetail) { io.Root.Counters = nil },
+		"device_zero":           func(io *StorageIODetail) { io.Root.Device.Major = 0 },
+		"unsupported_discard":   func(io *StorageIODetail) { io.Root.Device.HasDiscard = false },
+		"unsupported_flush":     func(io *StorageIODetail) { io.Root.Device.HasFlush = false },
+		"old_capture":           func(io *StorageIODetail) { io.StartedAt = io.StartedAt.Add(-StorageDetailFreshFor) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := storageIOFixture(d.CapturedAt)
+			mutate(x)
+			if validStorageIO(x, d.CapturedAt) {
+				t.Fatal("invalid I/O accepted")
+			}
+		})
+	}
+	unsupported := &StorageIODetail{Scope: d.IO.Scope, StartedAt: d.CapturedAt, CapturedAt: d.CapturedAt}
+	if !validStorageIO(unsupported, d.CapturedAt) {
+		t.Fatal("unsupported sources confused with zeros")
+	}
+	unknown := storageIOFixture(d.CapturedAt)
+	unknown.Process.Counters, unknown.Process.Window = nil, nil
+	unknown.Root.Device, unknown.Root.Counters = nil, nil
+	if !validStorageIO(unknown, d.CapturedAt) {
+		t.Fatal("unreadable source refused instead of unknown")
+	}
+}
+
+func maximumStorageIO(at time.Time) *StorageIODetail {
+	d := storageIOFixture(at)
+	d.Process.Window.StartedAt = at.Add(-30 * time.Second)
+	d.Process.Window.DurationNanoseconds = uint64(30 * time.Second)
+	for _, counts := range []*ProcessIOCounts{d.Process.Counters, &d.Process.Window.Counters} {
+		v := reflect.ValueOf(counts).Elem()
+		for i := 0; i < v.NumField(); i++ {
+			v.Field(i).SetUint(math.MaxUint64)
+		}
+	}
+	for _, block := range []*BlockIODetail{&d.Root, &d.Accounts, &d.Ledger} {
+		v := reflect.ValueOf(block.Counters).Elem()
+		for i := 0; i < v.NumField(); i++ {
+			v.Field(i).SetUint(math.MaxUint64)
+		}
+		block.Device.Major, block.Device.Minor = math.MaxUint32, math.MaxUint32
+	}
+	return d
+}
+
+func TestStoragePhysicalUsageContract(t *testing.T) {
+	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	x := StoragePhysicalUsage{Scope: "primary_db_tree_and_secondary_account_trees", StartedAt: opened.Add(time.Second), CompletedAt: opened.Add(2 * time.Second), DurationNanoseconds: uint64(time.Second), Directories: 1}
+	if !validStoragePhysicalUsage(&x, opened, opened.Add(3*time.Second)) {
+		t.Fatal("valid historical observation rejected")
+	}
+	if validStoragePhysicalUsage(&x, opened, opened.Add(77*time.Second)) {
+		t.Fatal("expired observation accepted")
+	}
+	x.AllocatedBytes = 1
+	if validStoragePhysicalUsage(&x, opened, opened.Add(3*time.Second)) {
+		t.Fatal("non-block-aligned allocation accepted")
+	}
+	x.AllocatedBytes = 0
+	x.RegularFiles = 1_000_000
+	if validStoragePhysicalUsage(&x, opened, opened.Add(3*time.Second)) {
+		t.Fatal("over-cap count accepted")
+	}
+	x.RegularFiles = 0
+	x.Directories = 0
+	if validStoragePhysicalUsage(&x, opened, opened.Add(3*time.Second)) {
+		t.Fatal("zero directories accepted")
+	}
+	x.Directories = 1
+	x.Scope = "whole_store_live_bytes"
+	if validStoragePhysicalUsage(&x, opened, opened.Add(3*time.Second)) {
+		t.Fatal("false scope accepted")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/stretchr/testify/require"
 )
 
 type blockedCompactor struct{ started, release chan struct{} }
@@ -101,6 +102,7 @@ func TestCompactionObservationTracksReturnedCycle(t *testing.T) {
 
 func TestCompactionActivityLifecycle(t *testing.T) {
 	var monitor compactionMonitor
+	d := &nodeDashboard{compaction: &monitor}
 	if got := compactionMeasurement(&monitor); got.Active != nil || got.ActiveSampleStartedAt != nil || got.ActiveSampleCompletedAt != nil {
 		t.Fatal("unstarted worker reported activity")
 	}
@@ -111,7 +113,7 @@ func TestCompactionActivityLifecycle(t *testing.T) {
 	before := time.Now().UTC()
 	got := compactionMeasurement(&monitor)
 	after := time.Now().UTC()
-	if got.Active == nil || !*got.Active || got.LastCompleted != nil {
+	if got.Active == nil || !*got.Active || got.LastCompleted != nil || !d.snapshot().CompactionWaitUntil.IsZero() {
 		t.Fatal("running cycle was not reported active")
 	}
 	if got.Relocation == nil || got.Relocation.Bytes != 0 {
@@ -130,13 +132,21 @@ func TestCompactionActivityLifecycle(t *testing.T) {
 		t.Fatal("owner-state read was not bracketed by its own observation dates")
 	}
 	c.replies <- compactionReply{}
-	awaitCompactionObservation(t, &monitor, time.Time{})
+	cycle := awaitCompactionObservation(t, &monitor, time.Time{})
+	require.Eventually(t, func() bool {
+		wait := d.snapshot().CompactionWaitUntil
+		return !wait.Before(cycle.CompletedAt.Add(time.Hour)) && !wait.After(time.Now().Add(time.Hour))
+	}, 5*time.Second, time.Millisecond, "worker did not arm its next one-hour wait")
 	if got := compactionMeasurement(&monitor); got.Active == nil || *got.Active || got.LastCompleted == nil ||
 		got.ActiveSampleStartedAt == nil || got.ActiveSampleCompletedAt == nil {
 		t.Fatal("waiting worker did not report its completed cycle and idle state")
 	}
+	d.stopping()
+	if !d.snapshot().CompactionWaitUntil.IsZero() {
+		t.Fatal("stopping dashboard retained an armed wait")
+	}
 	stop()
-	if got := compactionMeasurement(&monitor); got.Active != nil || got.ActiveSampleStartedAt != nil || got.ActiveSampleCompletedAt != nil || got.Relocation != nil || got.LastCompleted == nil {
+	if got := compactionMeasurement(&monitor); got.Active != nil || got.ActiveSampleStartedAt != nil || got.ActiveSampleCompletedAt != nil || got.Relocation != nil || got.LastCompleted == nil || !monitor.waitDeadline().IsZero() {
 		t.Fatal("stopped worker reported current activity or lost its completed cycle")
 	}
 }
