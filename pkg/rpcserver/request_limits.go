@@ -77,12 +77,43 @@ func (server *RpcServer) limitRequest(w http.ResponseWriter, r *http.Request) bo
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if trimmed := bytes.TrimSpace(body); maxCalls > 0 && len(trimmed) > 0 && trimmed[0] == '[' {
-		// Count the batch's calls without decoding them.
-		var calls []json.RawMessage
-		if json.Unmarshal(trimmed, &calls) == nil && len(calls) > maxCalls {
-			writeRPCProbeError(w, nil, http.StatusBadRequest, -32600, fmt.Sprintf("batch of %d calls is over the limit of %d (rpc.max_batch_calls)", len(calls), maxCalls))
+		switch n, ok := countBatchCalls(trimmed, maxCalls); {
+		case !ok:
+			// The JSON-RPC server's decoder would act on a leading batch and
+			// ignore what follows, so a body that is not exactly one JSON
+			// value never reaches it.
+			writeRPCProbeError(w, nil, http.StatusBadRequest, -32700, "Parse error")
+			return true
+		case n > maxCalls:
+			writeRPCProbeError(w, nil, http.StatusBadRequest, -32600, fmt.Sprintf("batch of more than %d calls is over the limit (rpc.max_batch_calls)", maxCalls))
 			return true
 		}
 	}
 	return false
+}
+
+// countBatchCalls counts the calls of the JSON array in body, stopping after
+// maxCalls+1. ok is false when body is not one well-formed JSON array with
+// nothing after it.
+func countBatchCalls(body []byte, maxCalls int) (n int, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return 0, false
+	}
+	for dec.More() {
+		var call json.RawMessage
+		if dec.Decode(&call) != nil {
+			return n, false
+		}
+		if n++; n > maxCalls {
+			return n, true
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim(']') {
+		return n, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return n, false
+	}
+	return n, true
 }

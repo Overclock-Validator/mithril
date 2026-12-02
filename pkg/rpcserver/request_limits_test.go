@@ -53,7 +53,17 @@ func TestRequestLimits(t *testing.T) {
 	refused, status, reply, _ = try(" " + batch(4))
 	require.True(t, refused)
 	require.Equal(t, http.StatusBadRequest, status)
-	require.Contains(t, reply, "batch of 4 calls is over the limit of 3")
+	require.Contains(t, reply, "batch of more than 3 calls is over the limit")
+
+	// The JSON-RPC server's decoder acts on a leading batch and ignores what
+	// follows: a batch with trailing input must not slip past the count.
+	for _, body := range []string{batch(4) + "x", batch(4) + "]", batch(2) + " " + batch(2), batch(4)[:len(batch(4))-1], "[" + one + ",,]"} {
+		refused, status, _, _ = try(body)
+		require.True(t, refused, body)
+		require.Equal(t, http.StatusBadRequest, status, body)
+	}
+	refused, _, _, _ = try(batch(3) + "\n")
+	require.False(t, refused)
 
 	// No limits: nothing is read or refused.
 	server.SetRequestLimits(-1, -1)
