@@ -29,7 +29,7 @@ func TestCollectHostHealthDiskThresholds(t *testing.T) {
 		"/logs":      {Path: "/logs", Error: errors.New("unavailable")},
 	}
 	metrics := &MetricsSummary{ProcessRSSBytes: uint64Pointer(123)}
-	state := &ShutdownStateSummary{Stage: stringPointer("ready")}
+	state := &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")}
 	out := collectHostHealthWith(context.Background(), cfg.normalized(), metrics, state, func(path string) *progress.DiskInfo {
 		return usage[path]
 	}, time.Unix(1_700_000_000, 0))
@@ -53,7 +53,7 @@ func TestCollectHostHealthDiskThresholds(t *testing.T) {
 
 func TestCollectHostHealthSkipsUnconfiguredStorage(t *testing.T) {
 	metrics := &MetricsSummary{ProcessRSSBytes: uint64Pointer(123)}
-	state := &ShutdownStateSummary{Stage: stringPointer("ready")}
+	state := &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")}
 	out := collectHostHealthWith(context.Background(), Config{}.normalized(), metrics, state, func(string) *progress.DiskInfo {
 		t.Fatal("unconfigured storage was probed")
 		return nil
@@ -74,7 +74,7 @@ func TestCollectHostHealthChecksEveryAccountsDirectory(t *testing.T) {
 	var probes []string
 	out := collectHostHealthWith(context.Background(), cfg.normalized(),
 		&MetricsSummary{ProcessRSSBytes: uint64Pointer(1)},
-		&ShutdownStateSummary{Stage: stringPointer("ready")},
+		&ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")},
 		func(path string) *progress.DiskInfo {
 			probes = append(probes, path)
 			used := uint64(50)
@@ -185,14 +185,14 @@ func TestAssessHostBootstrapTruthfulStates(t *testing.T) {
 		assessment string
 		status     string
 	}{
-		{name: "ready without producer", state: &ShutdownStateSummary{Stage: stringPointer("ready")}, assessment: "ready", status: checkOK},
+		{name: "ready without producer", state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")}, assessment: "ready", status: checkOK},
 		{name: "active without state", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(true), SnapshotBootstrapStartedTimestampSeconds: uint64Pointer(1_700_000_000)}, assessment: "active", status: checkDegraded},
-		{name: "active conflicts with ready", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(true)}, state: &ShutdownStateSummary{Stage: stringPointer("ready")}, assessment: "conflicting", status: checkUnknown},
-		{name: "active preserves corrupted state", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(true)}, state: &ShutdownStateSummary{Stage: stringPointer("corrupted")}, assessment: "corrupted", status: checkCritical},
-		{name: "inactive conflicts with building", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(false)}, state: &ShutdownStateSummary{Stage: stringPointer("building")}, assessment: "conflicting", status: checkUnknown},
-		{name: "corrupted", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(false)}, state: &ShutdownStateSummary{Stage: stringPointer("corrupted")}, assessment: "corrupted", status: checkCritical},
+		{name: "active conflicts with ready", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(true)}, state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")}, assessment: "conflicting", status: checkUnknown},
+		{name: "active preserves corrupted state", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(true)}, state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("corrupted")}, assessment: "corrupted", status: checkCritical},
+		{name: "inactive conflicts with building", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(false)}, state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("building")}, assessment: "conflicting", status: checkUnknown},
+		{name: "corrupted", metrics: &MetricsSummary{SnapshotBootstrapActive: boolPointer(false)}, state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("corrupted")}, assessment: "corrupted", status: checkCritical},
 		{name: "bytes alone are not active", metrics: &MetricsSummary{SnapshotTarBytesRead: uint64Pointer(99)}, assessment: "activity_observed", status: checkUnknown},
-		{name: "stage alone is not live proof", state: &ShutdownStateSummary{Stage: stringPointer("building")}, assessment: "reported_in_progress", status: checkDegraded},
+		{name: "stage alone is not live proof", state: &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("building")}, assessment: "reported_in_progress", status: checkDegraded},
 		{name: "unknown", assessment: "unknown", status: checkUnknown},
 	}
 	for _, test := range tests {
@@ -208,11 +208,27 @@ func TestAssessHostBootstrapTruthfulStates(t *testing.T) {
 	}
 }
 
+func TestHostBootstrapIgnoresUnsupportedState(t *testing.T) {
+	version := uint32(999)
+	state := summarizeShutdownState(&ShutdownState{StateSchemaVersion: &version, Stage: stringPointer("ready")})
+	for _, tc := range []struct {
+		active             bool
+		status, assessment string
+	}{{false, diagnosticUnknown, "unknown"}, {true, diagnosticDegraded, "active"}} {
+		metrics := &MetricsSummary{ProcessRSSBytes: uint64Pointer(1), SnapshotBootstrapActive: &tc.active}
+		out := collectHostHealthWith(context.Background(), Config{}, metrics, state, nil, time.Now())
+		if out.Status != tc.status || out.EvidenceComplete || !out.Bootstrap.StateFound || out.Bootstrap.Stage != nil || out.Bootstrap.Assessment != tc.assessment {
+			t.Fatalf("bootstrap active=%t: got %q, complete=%t, bootstrap=%+v", tc.active, out.Status, out.EvidenceComplete, out.Bootstrap)
+		}
+	}
+}
+
 func TestAssessHostBootstrapCarriesStateProvenance(t *testing.T) {
 	epoch := uint64(42)
 	started := "2026-07-20T10:00:00Z"
 	completed := "2026-07-20T10:01:00Z"
 	out, status, _ := assessHostBootstrap(nil, &ShutdownStateSummary{
+		SchemaSupported:  true,
 		Stage:            stringPointer("ready"),
 		SnapshotEpoch:    &epoch,
 		BuildStartedAt:   &started,
@@ -231,7 +247,7 @@ func TestCollectHostHealthCgroupOOMIsCritical(t *testing.T) {
 	})
 	cfg := Config{NodeCgroupPath: dir, DiskWarnPercent: 85, DiskCriticalPercent: 95}
 	metrics := &MetricsSummary{ProcessRSSBytes: uint64Pointer(10)}
-	state := &ShutdownStateSummary{Stage: stringPointer("ready")}
+	state := &ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")}
 	out := collectHostHealthWith(context.Background(), cfg.normalized(), metrics, state, func(string) *progress.DiskInfo {
 		t.Fatal("unconfigured disk path was probed")
 		return nil
@@ -263,7 +279,7 @@ func TestCollectHostHealthCgroupPressureIsDegraded(t *testing.T) {
 			out := collectHostHealthWith(
 				context.Background(), cfg.normalized(),
 				&MetricsSummary{ProcessRSSBytes: uint64Pointer(10)},
-				&ShutdownStateSummary{Stage: stringPointer("ready")},
+				&ShutdownStateSummary{SchemaSupported: true, Stage: stringPointer("ready")},
 				func(string) *progress.DiskInfo {
 					t.Fatal("unconfigured disk path was probed")
 					return nil

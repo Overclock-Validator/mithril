@@ -82,6 +82,14 @@ func (d DivergenceArtifact) MarshalJSON() ([]byte, error) {
 // resolveConsensusDir finds the consensus artifact directory in the active or
 // legacy log layout.
 func resolveConsensusDir(logDir string) (dir, layout string, found bool, err error) {
+	// The consensus subdirectory is optional; its configured log root is not.
+	info, err := os.Stat(logDir)
+	if err != nil {
+		return "", "", false, err
+	}
+	if !info.IsDir() {
+		return "", "", false, fmt.Errorf("configured log path %q is not a directory", logDir)
+	}
 	return resolveActiveOrFlatDir(logDir, "consensus")
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -381,10 +380,6 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 
 	if cfg.LogDir == "" {
 		addCheck("divergence_artifacts", checkSkipped, "log directory is not configured")
-	} else if info, err := os.Stat(cfg.LogDir); err != nil {
-		addCheck("divergence_artifacts", checkUnknown, fmt.Sprintf("configured divergence source is unavailable: %v", err))
-	} else if !info.IsDir() {
-		addCheck("divergence_artifacts", checkUnknown, "configured log path is not a directory")
 	} else if artifacts, meta, err := readDivergenceArtifactsContext(ctx, cfg.LogDir); err != nil {
 		addCheck("divergence_artifacts", checkUnknown, fmt.Sprintf("failed to read divergence artifacts: %v", err))
 	} else {

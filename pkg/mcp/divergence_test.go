@@ -68,7 +68,11 @@ func TestParseDivergenceArtifact(t *testing.T) {
 }
 
 func TestReadDivergenceMissingDir(t *testing.T) {
-	got, _, err := readDivergenceArtifactsContext(context.Background(), t.TempDir())
+	root := t.TempDir()
+	if _, _, err := readDivergenceArtifactsContext(context.Background(), filepath.Join(root, "absent")); !os.IsNotExist(err) {
+		t.Fatalf("missing configured log directory: got %v, want not-exist error", err)
+	}
+	got, _, err := readDivergenceArtifactsContext(context.Background(), root)
 	if err != nil || len(got) != 0 {
 		t.Errorf("missing consensus dir should be empty, got %v/%v", got, err)
 	}

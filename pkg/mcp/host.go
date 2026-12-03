@@ -101,7 +101,7 @@ func collectHostHealthWith(ctx context.Context, cfg Config, metrics *MetricsSumm
 		AssessmentScope:   "point_in_time_host_snapshot",
 		ObservedAt:        now.UTC().Format(time.RFC3339Nano),
 		SafeForAutomation: false,
-		EvidenceComplete:  true,
+		EvidenceComplete:  state == nil || state.SchemaSupported,
 		Checks:            []DiagnosticCheck{},
 		Storage:           []hostStorageHealth{},
 	}
@@ -219,7 +219,7 @@ func assessStoragePath(ctx context.Context, name, path string, warnPercent, crit
 
 func assessHostBootstrap(metrics *MetricsSummary, state *ShutdownStateSummary, now time.Time) (hostBootstrapHealth, string, string) {
 	out := hostBootstrapHealth{StateFound: state != nil, Assessment: "unknown"}
-	if state != nil {
+	if state != nil && state.SchemaSupported {
 		out.Stage = state.Stage
 		out.BuildMode = state.BuildMode
 		out.SnapshotSlot = state.SnapshotSlot
@@ -282,6 +282,9 @@ func assessHostBootstrap(metrics *MetricsSummary, state *ShutdownStateSummary, n
 		out.Assessment = "reported_in_progress"
 		return out, checkDegraded, "persisted state reports an in-progress bootstrap stage; this does not prove current activity"
 	case "":
+		if state != nil && !state.SchemaSupported {
+			return out, checkUnknown, "cannot interpret persisted bootstrap state without a supported state schema"
+		}
 		if out.SnapshotTarBytesRead != nil {
 			out.Assessment = "activity_observed"
 			return out, checkUnknown, "snapshot byte activity exists without authoritative active or ready state"
