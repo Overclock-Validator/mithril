@@ -1057,19 +1057,16 @@ func (r *UDPReceiver) emitAssembled(ctx context.Context, blk *block.Block) bool 
 	return r.emitPendingAssembled(ctx, blk)
 }
 
-func (r *UDPReceiver) recordBlockEmitted(slot uint64) {
-	r.blocksEmitted.Add(1)
-	r.lastBlockUnix.Store(time.Now().Unix())
-	r.lastBlockSlot.Store(slot)
-}
-
 func (r *UDPReceiver) emitPendingAssembled(ctx context.Context, blk *block.Block) bool {
-	r.recordBlockEmitted(blk.Slot)
+	slot := blk.Slot
 	select {
 	case r.blocks <- blk:
+		r.blocksEmitted.Add(1)
+		r.lastBlockUnix.Store(time.Now().Unix())
+		r.lastBlockSlot.Store(slot)
 		return true
 	case <-ctx.Done():
-		r.finishPendingBlock(blk.Slot)
+		r.finishPendingBlock(slot)
 		return false
 	}
 }
