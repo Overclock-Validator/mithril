@@ -210,7 +210,7 @@ func TestAssessHostBootstrapTruthfulStates(t *testing.T) {
 
 func TestHostBootstrapIgnoresUnsupportedState(t *testing.T) {
 	version := uint32(999)
-	state := summarizeShutdownState(&ShutdownState{StateSchemaVersion: &version, Stage: stringPointer("ready")})
+	state := summarizeShutdownState(&ShutdownState{StateSchemaVersion: &version, Stage: stringPointer("ready")}, "")
 	for _, tc := range []struct {
 		active             bool
 		status, assessment string

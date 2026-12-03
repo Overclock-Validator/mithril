@@ -34,7 +34,7 @@ func TestStateSummaryReportsSourceAge(t *testing.T) {
 	if state == nil {
 		t.Fatal("expected state to be found")
 	}
-	summary := summarizeShutdownState(state)
+	summary := summarizeShutdownState(state, "")
 	if summary == nil {
 		t.Fatal("expected a summary")
 	}
@@ -99,7 +99,7 @@ func TestParseLegacySchemaV2StateFormat(t *testing.T) {
 	if r, ok := s.parsedShutdownReason(); !ok || r != shutdownNormal {
 		t.Errorf("real graceful reason = %v/%v", r, ok)
 	}
-	summary := summarizeShutdownState(&s)
+	summary := summarizeShutdownState(&s, "")
 	if summary.SnapshotEpoch == nil || *summary.SnapshotEpoch != 970 || summary.BuildStartedAt == nil || summary.BuildCompletedAt == nil {
 		t.Fatalf("bootstrap evidence missing from summary: %+v", summary)
 	}
@@ -117,7 +117,7 @@ func TestStateSummaryOmitsCoreZeroTimestamps(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	summary := summarizeShutdownState(&state)
+	summary := summarizeShutdownState(&state, "")
 	if summary.BuildStartedAt != nil || summary.CorruptionDetectedAt != nil || summary.LastShutdownAt != nil {
 		t.Fatalf("zero timestamps must be absent from MCP evidence: %+v", summary)
 	}
@@ -186,7 +186,7 @@ func TestParseStateDoesNotProcessOmittedExtraValues(t *testing.T) {
 	if got := string(state.Extra["future_field"]); !strings.Contains(got, "raw-secret") {
 		t.Fatalf("omitted value was transformed during parsing: %s", got)
 	}
-	summary, err := json.Marshal(summarizeShutdownState(&state))
+	summary, err := json.Marshal(summarizeShutdownState(&state, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestStateSummaryBoundsSchemaV3SafetyEvidence(t *testing.T) {
 		t.Fatal("large rooted resume context must remain omitted metadata")
 	}
 
-	summary := summarizeShutdownState(&state)
+	summary := summarizeShutdownState(&state, "")
 	if !summary.SchemaSupported || summary.LastRootedSlot == nil || *summary.LastRootedSlot != 100 {
 		t.Fatalf("rooted state summary = %+v", summary)
 	}
@@ -385,6 +385,62 @@ func TestStateToolReturnsBoundedSummaryForLargeProductionState(t *testing.T) {
 	}
 }
 
+func TestStateNetworkAttributionAcrossTools(t *testing.T) {
+	for _, tt := range []struct {
+		name, expected, recorded, attribution string
+		usable                                bool
+	}{
+		{"matching", testHash, testHash, "matched", true},
+		{"wrong network", testHash, strings.Repeat("1", 32), "mismatched", false},
+		{"legacy without genesis", testHash, "", "missing_genesis", false},
+		{"standalone file", "", testHash, "not_checked", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mithril_state.json")
+			state := map[string]any{"state_schema_version": corestate.CurrentStateSchemaVersion, "stage": "corrupted", "last_shutdown_reason": "Error", "replay_divergence_evidence": []map[string]any{{"slot": 7}}}
+			if tt.recorded != "" {
+				state["genesis_hash"] = tt.recorded
+			}
+			writeDiagnoseFixture(t, path, state)
+			session := startInMemorySession(t, Config{StatePath: path, ExpectedGenesisHash: tt.expected})
+			read := func(name string, out any) string {
+				t.Helper()
+				text, failed := callToolText(t, session, name, nil)
+				if failed || json.Unmarshal([]byte(text), out) != nil {
+					t.Fatalf("%s: %s", name, text)
+				}
+				return text
+			}
+			var raw shutdownStateOutput
+			text := read("mithril_read_shutdown_state", &raw)
+			if !raw.Found || !raw.IsErrorShutdown || !strings.Contains(text, `"network_attribution":"`+tt.attribution+`"`) {
+				t.Fatalf("state file evidence or attribution missing: %s", text)
+			}
+			var diagnosis diagnoseOutput
+			read("mithril_diagnose", &diagnosis)
+			if (diagnosis.ShutdownState != nil) != tt.usable {
+				t.Errorf("diagnosis attributed the wrong state file: %+v", diagnosis.ShutdownState)
+			}
+			var host hostHealthOutput
+			read("mithril_host_health", &host)
+			want := checkUnknown
+			if tt.usable {
+				want = checkCritical
+			}
+			for _, name := range []string{"state", "state_evidence", "shutdown"} {
+				if got := diagnoseCheck(t, diagnosis, name).Status; got != want {
+					t.Errorf("%s = %s; want %s", name, got, want)
+				}
+			}
+			for _, result := range []*hostHealthOutput{diagnosis.HostHealth, &host} {
+				if result == nil || !result.Bootstrap.StateFound || (result.Bootstrap.Stage != nil) != tt.usable || (!tt.usable && result.EvidenceComplete) {
+					t.Fatalf("incorrect bootstrap attribution: %+v", result)
+				}
+			}
+		})
+	}
+}
+
 func TestShutdownStateFlagsFutureTimestamps(t *testing.T) {
 	schema := uint32(1)
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
@@ -406,7 +462,7 @@ func TestShutdownStateFlagsFutureTimestamps(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &ShutdownState{StateSchemaVersion: &schema, SourceModTime: now.Add(tc.offset)}
-			got := summarizeShutdownStateAt(state, now)
+			got := summarizeShutdownStateAt(state, now, "")
 			if got.SourceClockAnomaly != tc.wantAnomaly {
 				t.Errorf("SourceClockAnomaly = %v, want %v for a file stamped %v from now",
 					got.SourceClockAnomaly, tc.wantAnomaly, tc.offset)
@@ -422,7 +478,7 @@ func TestShutdownStateFlagsFutureTimestamps(t *testing.T) {
 	}
 
 	// A file with no timestamp at all is neither aged nor anomalous.
-	got := summarizeShutdownStateAt(&ShutdownState{StateSchemaVersion: &schema}, now)
+	got := summarizeShutdownStateAt(&ShutdownState{StateSchemaVersion: &schema}, now, "")
 	if got.SourceAsOf != nil || got.SourceAgeSeconds != 0 || got.SourceClockAnomaly {
 		t.Errorf("absent mtime: as_of=%v age=%d anomaly=%v, want all zero",
 			got.SourceAsOf, got.SourceAgeSeconds, got.SourceClockAnomaly)
@@ -434,7 +490,7 @@ func TestShutdownStateJSONPairsAnomalyWithZeroAge(t *testing.T) {
 	anomalous := summarizeShutdownState(&ShutdownState{
 		StateSchemaVersion: &schema,
 		SourceModTime:      time.Now().Add(48 * time.Hour),
-	})
+	}, "")
 	data, err := json.Marshal(anomalous)
 	if err != nil {
 		t.Fatal(err)
@@ -458,7 +514,7 @@ func TestShutdownStateJSONPairsAnomalyWithZeroAge(t *testing.T) {
 	healthy := summarizeShutdownState(&ShutdownState{
 		StateSchemaVersion: &schema,
 		SourceModTime:      time.Now().Add(-30 * time.Second),
-	})
+	}, "")
 	healthyData, err := json.Marshal(healthy)
 	if err != nil {
 		t.Fatal(err)

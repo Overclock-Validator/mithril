@@ -397,7 +397,7 @@ type infoOutput struct {
 
 type infoThresholdsOutput struct {
 	ReplayP99WarnMS     float64 `json:"replay_p99_warn_ms"`
-	SlotsBehindWarn     uint64  `json:"slots_behind_warn"`
+	SlotsBehindWarn     uint64  `json:"slots_behind_warn" jsonschema:"reported for compatibility; not used to assess slot observations"`
 	DiskWarnPercent     float64 `json:"disk_warn_percent"`
 	DiskCriticalPercent float64 `json:"disk_critical_percent"`
 }

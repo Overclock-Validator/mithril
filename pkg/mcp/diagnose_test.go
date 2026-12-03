@@ -92,6 +92,7 @@ func newDiagnoseFixture(t *testing.T, state map[string]any, replayMs uint64, met
 	var replayLines []string
 	for i := 0; i < minReplayHealthSamples; i++ {
 		replay := mkEntry(t, uint64(100-minReplayHealthSamples+1+i), completeBlockTimings(replayMs*1_000_000))
+		replay.Extra["CompletedUnixNano"] = json.RawMessage(fmt.Sprint(time.Now().UnixNano()))
 		replayData, err := json.Marshal(replay)
 		if err != nil {
 			t.Fatal(err)
@@ -173,8 +174,8 @@ func TestDiagnoseTurbineEvidence(t *testing.T) {
 			if test.want == checkOK && (!strings.Contains(evidence, "point-in-time") || !strings.Contains(evidence, "does not prove")) {
 				t.Fatalf("healthy evidence lacks scope caveat: %q", evidence)
 			}
-			if test.want == checkOK && (!strings.Contains(evidence, "latest parsed data-shred slot") || strings.Contains(evidence, "ago at data slot")) {
-				t.Fatalf("healthy evidence conflates packet and shred observations: %q", evidence)
+			if test.want == checkOK && (!strings.Contains(evidence, "latest parsed data-shred slot") || !strings.Contains(evidence, "independently sampled last emitted slot") || strings.Contains(evidence, "ago at data slot")) {
+				t.Fatalf("healthy evidence conflates independently observed timestamps and slots: %q", evidence)
 			}
 		})
 	}
@@ -545,6 +546,85 @@ slot_replay_duration_ms_count 100
 	}
 }
 
+func TestRunDiagnosisKeepsOldReplayAsHistory(t *testing.T) {
+	cfg := newDiagnoseFixture(t, map[string]any{"stage": "ready"}, 100, "")
+	for _, offset := range []time.Duration{-time.Hour, time.Hour} {
+		stamp := time.Now().Add(offset)
+		if err := os.Chtimes(cfg.ReplayPath, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		out := runDiagnosisForTest(t.Context(), cfg, diagnoseInput{})
+		if got := diagnoseCheck(t, out, "replay").Status; got != checkUnknown || out.EvidenceComplete {
+			t.Errorf("source timestamp offset %s: status=%s evidence_complete=%t", offset, got, out.EvidenceComplete)
+		}
+		if out.ReplayStats == nil || out.ReplayStats.P99Ms != 100 {
+			t.Fatalf("historical statistics were lost: %+v", out.ReplayStats)
+		}
+	}
+}
+
+func TestRunDiagnosisRequiresRecentNativeReplayRows(t *testing.T) {
+	cfg := newDiagnoseFixture(t, map[string]any{"stage": "ready"}, 0, "")
+	now := time.Now()
+	stamp := func(age time.Duration) json.RawMessage { return json.RawMessage(fmt.Sprint(now.Add(-age).UnixNano())) }
+	old, recent := stamp(time.Hour), stamp(5*time.Second)
+	for _, tc := range []struct {
+		name       string
+		olderStamp json.RawMessage
+		recentRows int
+		lastStamp  json.RawMessage
+		wantCount  int
+		want       string
+	}{
+		{"restored old file with new mtime", old, 0, nil, 0, checkUnknown},
+		{"one new row after 99 old", old, 1, nil, 1, checkUnknown},
+		{"20 recent real zeros after 80 slow rows", old, 20, nil, 20, checkOK},
+		{"legacy untimed rows", nil, 0, nil, 0, checkUnknown},
+		{"future newest row", old, 21, stamp(-time.Hour), 0, checkUnknown},
+		{"invalid newest row", old, 21, json.RawMessage(`"unknown"`), 0, checkUnknown},
+		{"backwards newest completion", old, 21, stamp(10 * time.Second), 1, checkUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body strings.Builder
+			enc := json.NewEncoder(&body)
+			for i := 0; i < 100; i++ {
+				at, nanos := tc.olderStamp, uint64(time.Second)
+				if i >= 100-tc.recentRows {
+					at, nanos = recent, 0
+				}
+				if i == 99 && tc.lastStamp != nil {
+					at = tc.lastStamp
+				}
+				row := mkEntry(t, uint64(i), completeBlockTimings(nanos))
+				if at != nil {
+					row.Extra["CompletedUnixNano"] = at
+				}
+				if err := enc.Encode(row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeReplayFixture(t, cfg.LogDir, body.String())
+			out := runDiagnosisForTest(t.Context(), cfg, diagnoseInput{})
+			if check := diagnoseCheck(t, out, "replay"); check.Status != tc.want {
+				t.Fatalf("replay check = %+v, want %s", check, tc.want)
+			}
+			if out.ReplayStats == nil || out.ReplayStats.Count != 100 || out.ReplayStats.P99Ms != 1000 {
+				t.Fatalf("full-window history = %+v", out.ReplayStats)
+			}
+			if got := out.RecentReplayStats; got == nil || got.Count != tc.wantCount || got.FieldFound != (tc.wantCount > 0) || got.P99Ms != 0 {
+				t.Fatalf("recent timings = %+v, want %d complete zero-duration samples", got, tc.wantCount)
+			}
+			if tc.olderStamp == nil {
+				text, isError := callToolText(t, startInMemorySession(t, cfg), "mithril_read_replay_timings", map[string]any{"timing_field": timingBlockTotal})
+				var raw replayOutput
+				if isError || json.Unmarshal([]byte(text), &raw) != nil || raw.Stats != *out.ReplayStats {
+					t.Fatalf("raw legacy history unavailable: %s", text)
+				}
+			}
+		})
+	}
+}
+
 func TestRunDiagnosisFailsClosedOnIncompleteNewestReplayRecord(t *testing.T) {
 	cfg := newDiagnoseFixture(t, map[string]any{
 		"stage":                "ready",
@@ -575,7 +655,7 @@ func TestDiagnoseReplayEvidenceFailsClosedWhenSourceChanges(t *testing.T) {
 		FieldFound: true,
 		Count:      minReplayHealthSamples,
 		P99Ms:      1,
-	}, ReplayMeta{SourceChangedDuringScan: true}, DefaultReplayP99WarnMs)
+	}, ReplayMeta{SourceChangedDuringScan: true}, DefaultReplayP99WarnMs, time.Now())
 	if status != checkUnknown || !strings.Contains(evidence, "changed while it was read") {
 		t.Fatalf("changed replay evidence = status:%q evidence:%q", status, evidence)
 	}

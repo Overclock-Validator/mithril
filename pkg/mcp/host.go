@@ -179,7 +179,15 @@ func collectHostHealthWith(ctx context.Context, cfg Config, metrics *MetricsSumm
 		addCheck("cgroup_memory", checkOK, "configured cgroup-v2 memory and cumulative OOM counters are readable")
 	}
 
+	stateFound := state != nil
+	if stateFound {
+		if issue := state.networkIssue(); issue != "" {
+			addCheck("state_network", checkUnknown, issue)
+			state = nil // The independent metrics remain usable.
+		}
+	}
 	bootstrap, status, evidence := assessHostBootstrap(metrics, state, now)
+	bootstrap.StateFound = stateFound
 	out.Bootstrap = bootstrap
 	addCheck("bootstrap", status, evidence)
 	return out
@@ -465,7 +473,7 @@ func registerHostTools(server *mcpsdk.Server, cfg Config) {
 		var stateSummary *ShutdownStateSummary
 		if cfg.StatePath != "" {
 			if state, err := readShutdownStateContext(ctx, cfg.StatePath); err == nil {
-				stateSummary = summarizeShutdownState(state)
+				stateSummary = summarizeShutdownState(state, cfg.ExpectedGenesisHash)
 			}
 		}
 		if err := ctx.Err(); err != nil {

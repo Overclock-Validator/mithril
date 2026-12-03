@@ -32,6 +32,7 @@ const (
 	checkSkipped  = "skipped"
 
 	diagnoseReplayCaveat = "phase sum is not wall-clock latency; complete fields do not prove each phase ran, and asynchronous timing can be assigned to another slot"
+	replayFreshness      = time.Minute      // Both native completions and the file must be recent.
 	turbineFreshness     = 60 * time.Second // Six normal ten-second publisher intervals.
 	maxUnixTimestamp     = uint64(1<<63 - 1)
 )
@@ -60,7 +61,8 @@ type diagnoseOutput struct {
 	RPCSnapshot         *SlotInfo                   `json:"rpc_snapshot"`
 	ShutdownState       *ShutdownStateSummary       `json:"shutdown_state"`
 	RecentErrors        []LogLine                   `json:"recent_errors"`
-	ReplayStats         *ReplayStats                `json:"replay_stats"`
+	ReplayStats         *ReplayStats                `json:"replay_stats"`        // Full retained window, including history.
+	RecentReplayStats   *ReplayStats                `json:"recent_replay_stats"` // Native-timestamped tail used for the replay verdict.
 	ReplayMeta          *ReplayMeta                 `json:"replay_meta"`
 	SlotObservations    *SlotComparison             `json:"slot_observations"`
 	DivergenceArtifacts []DivergenceArtifactSummary `json:"divergence_artifacts"`
@@ -99,30 +101,35 @@ func findingSeverity(checkStatus string) string {
 	}
 }
 
-func diagnoseReplayEvidence(stats ReplayStats, meta ReplayMeta, warnMs float64) (string, string) {
+func diagnoseReplayEvidence(recent ReplayStats, meta ReplayMeta, warnMs float64, now time.Time) (string, string) {
+	modified, err := time.Parse(time.RFC3339Nano, meta.ModifiedAt)
 	switch {
 	case meta.SourceChangedDuringScan:
 		return checkUnknown, "replay timing source changed while it was read; phase-sum trend cannot be assessed safely"
 	case meta.IncompleteTail:
 		return checkUnknown, "newest replay JSONL record is incomplete; phase-sum trend cannot be assessed safely"
-	case !stats.FieldFound || stats.Count == 0:
-		return checkUnknown, "block_total replay timing data is absent"
-	case stats.ShapeIncompleteCount > 0:
-		return checkUnknown, fmt.Sprintf("%d replay samples lack the complete block_total field shape", stats.ShapeIncompleteCount)
-	case stats.Count < minReplayHealthSamples:
-		return checkUnknown, fmt.Sprintf("only %d block_total samples with complete field shape are available; need at least %d", stats.Count, minReplayHealthSamples)
+	case err != nil || modified.After(now):
+		return checkUnknown, "replay timing file has no valid past modification time"
+	case now.Sub(modified) > replayFreshness:
+		return checkUnknown, fmt.Sprintf("replay timing file was last updated %s ago; statistics are historical", now.Sub(modified).Round(time.Second))
+	case recent.ShapeIncompleteCount > 0:
+		return checkUnknown, fmt.Sprintf("%d recent replay samples lack the complete block_total field shape", recent.ShapeIncompleteCount)
+	case !recent.FieldFound || recent.Count == 0:
+		return checkUnknown, "no recent native completion times are usable at the replay file tail; retained statistics cannot establish current health"
+	case recent.Count < minReplayHealthSamples:
+		return checkUnknown, fmt.Sprintf("only %d recent block_total samples with complete field shape are available; need at least %d", recent.Count, minReplayHealthSamples)
 	case warnMs <= 0 || math.IsNaN(warnMs) || math.IsInf(warnMs, 0):
 		return checkUnknown, fmt.Sprintf("replay p99 threshold is invalid: %v", warnMs)
-	case stats.P99Ms > warnMs:
-		evidence := fmt.Sprintf("replay p99 %.1fms across %d complete records exceeds %.1fms; %s", stats.P99Ms, stats.Count, warnMs, diagnoseReplayCaveat)
+	case recent.P99Ms > warnMs:
+		evidence := fmt.Sprintf("replay p99 %.1fms across %d recent complete records exceeds %.1fms; %s", recent.P99Ms, recent.Count, warnMs, diagnoseReplayCaveat)
 		if meta.ParseErrors > 0 {
 			evidence += fmt.Sprintf("; %d lines were unparseable", meta.ParseErrors)
 		}
 		return checkDegraded, evidence
 	case meta.ParseErrors > 0:
-		return checkDegraded, fmt.Sprintf("replay p99 %.1fms; %d lines were unparseable; %s", stats.P99Ms, meta.ParseErrors, diagnoseReplayCaveat)
+		return checkDegraded, fmt.Sprintf("recent replay p99 %.1fms; %d lines were unparseable; %s", recent.P99Ms, meta.ParseErrors, diagnoseReplayCaveat)
 	default:
-		return checkOK, fmt.Sprintf("replay p99 %.1fms across %d complete records; %s", stats.P99Ms, stats.Count, diagnoseReplayCaveat)
+		return checkOK, fmt.Sprintf("replay p99 %.1fms across %d recent complete records; %s", recent.P99Ms, recent.Count, diagnoseReplayCaveat)
 	}
 }
 
@@ -175,7 +182,7 @@ func diagnoseTurbineEvidence(summary *MetricsSummary, now time.Time) (string, st
 	}
 
 	return checkOK, fmt.Sprintf(
-		"native Turbine point-in-time activity observed at this scrape: last packet %s ago; latest parsed data-shred slot %d (before leader/signature checks); last assembled block %s ago at slot %d; this does not prove sustained continuity or consensus correctness",
+		"native Turbine point-in-time activity observed at this scrape: last packet %s ago; latest parsed data-shred slot %d (before leader/signature checks); last block emission %s ago; independently sampled last emitted slot %d; this does not prove sustained continuity or consensus correctness",
 		packetAge.Round(time.Second), *summary.TurbineLastDataSlot, blockAge.Round(time.Second), *summary.TurbineLastBlockSlot,
 	)
 }
@@ -290,6 +297,7 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 
 	// State stage and the previous shutdown reason are separate checks: a ready
 	// database can still carry an abnormal shutdown that requires review.
+	var stateForHost *ShutdownStateSummary
 	if cfg.StatePath == "" {
 		addCheck("state", checkSkipped, "state path is not configured")
 		addCheck("state_evidence", checkSkipped, "persisted safety evidence is unavailable because state is not configured")
@@ -302,8 +310,12 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 		addCheck("state", checkUnknown, "configured state file does not exist")
 		addCheck("state_evidence", checkUnknown, "persisted safety evidence cannot be evaluated because state is missing")
 		addCheck("shutdown", checkUnknown, "shutdown history cannot be evaluated because state is missing")
+	} else if stateForHost = summarizeShutdownState(state, cfg.ExpectedGenesisHash); stateForHost.networkIssue() != "" {
+		for _, name := range []string{"state", "state_evidence", "shutdown"} {
+			addCheck(name, checkUnknown, stateForHost.networkIssue())
+		}
 	} else {
-		out.ShutdownState = summarizeShutdownState(state)
+		out.ShutdownState = stateForHost
 		if state.StateSchemaVersion == nil || *state.StateSchemaVersion != corestate.CurrentStateSchemaVersion {
 			got := "missing"
 			if state.StateSchemaVersion != nil {
@@ -413,16 +425,19 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 		addCheck("replay", checkSkipped, "replay timing path is not configured")
 	} else {
 		n := 100
-		_, stats, meta, err := readReplayTimingsContext(ctx, cfg.ReplayPath, nil, nil, &n, timingBlockTotal)
+		entries, stats, meta, err := readReplayTimingsContext(ctx, cfg.ReplayPath, nil, nil, &n, timingBlockTotal)
 		if err != nil {
 			addCheck("replay", checkUnknown, fmt.Sprintf("configured replay timing source is unavailable: %v", err))
 		} else {
+			now := time.Now()
+			recent := recentReplayStats(entries, stats, now)
 			out.ReplayStats = &stats
+			out.RecentReplayStats = &recent
 			out.ReplayMeta = &meta
 			if meta.ParseErrors > 0 || meta.IncompleteTail || meta.SourceChangedDuringScan {
 				out.EvidenceComplete = false
 			}
-			status, evidence := diagnoseReplayEvidence(stats, meta, cfg.ReplayP99WarnMs)
+			status, evidence := diagnoseReplayEvidence(recent, meta, cfg.ReplayP99WarnMs, now)
 			addCheck("replay", status, evidence)
 		}
 	}
@@ -437,7 +452,7 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 		addCheck("cross_check", checkUnknown, slotComparisonLimit)
 	}
 
-	host := collectHost(ctx, cfg, out.MetricsSnapshot, out.ShutdownState)
+	host := collectHost(ctx, cfg, out.MetricsSnapshot, stateForHost)
 	out.HostHealth = &host
 	if !host.EvidenceComplete {
 		out.EvidenceComplete = false

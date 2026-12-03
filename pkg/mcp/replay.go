@@ -19,10 +19,10 @@ import (
 
 const (
 	maxReplayEntries        = 10_000
-	maxReplayScanBytes      = 8 * 1024 * 1024 // bounded suffix; core JSONL is unrotated
-	maxReplayLineBytes      = 64 * 1024       // core's fixed BlockReplay record is only a few KiB
-	maxReplayDisplayEntries = 6               // summary-first; also bounds the duplicated MCP wire result
-	maxTimingFieldNameBytes = 128             // bounds repeated map hashing across the retained window
+	maxReplayScanBytes      = 8 * 1024 * 1024
+	maxReplayLineBytes      = 64 * 1024 // core's fixed BlockReplay record is only a few KiB
+	maxReplayDisplayEntries = 6         // summary-first; also bounds the duplicated MCP wire result
+	maxTimingFieldNameBytes = 128       // bounds repeated map hashing across the retained window
 	maxReplayExtraNameBytes = 128
 	minReplayHealthSamples  = 20
 	timingBlockTotal        = "block_total"
@@ -118,22 +118,14 @@ func (e *ReplayEntry) get(name string) (TimingField, bool) {
 	if !ok {
 		return TimingField{}, false
 	}
-	// A timing requires both Count and SumNanoseconds.
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	var fields map[string]json.RawMessage
+	var count, nanos *uint64
+	if json.Unmarshal(raw, &fields) != nil ||
+		json.Unmarshal(fields["Count"], &count) != nil || count == nil ||
+		json.Unmarshal(fields["SumNanoseconds"], &nanos) != nil || nanos == nil {
 		return TimingField{}, false
 	}
-	if _, hasCount := probe["Count"]; !hasCount {
-		return TimingField{}, false
-	}
-	if _, hasSum := probe["SumNanoseconds"]; !hasSum {
-		return TimingField{}, false
-	}
-	var t TimingField
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return TimingField{}, false
-	}
-	return t, true
+	return TimingField{Count: *count, SumNanoseconds: *nanos}, true
 }
 
 // blockTotalMs sums records with the complete expected block-timing field shape.
@@ -272,10 +264,8 @@ func readReplayTimingsFileContext(ctx context.Context, f *os.File, resolved, lay
 		maxEntries = 0
 	}
 
-	// replay_timings.jsonl is unrotated and can grow for the entire run. Read a
-	// bounded suffix instead of aging out permanently or rescanning hundreds of
-	// MiB on every diagnostic. If the suffix starts mid-line, discard that one
-	// boundary fragment before parsing complete JSONL records.
+	// Read only the active file's bounded suffix, even when rotation is disabled.
+	// Discard a partial first line before parsing the remaining records.
 	scanBytes := info.Size()
 	if scanBytes > maxReplayScanBytes {
 		scanBytes = maxReplayScanBytes
@@ -401,6 +391,21 @@ func readReplayTimingsFileContext(ctx context.Context, f *os.File, resolved, lay
 		}
 	}
 	return window, stats, meta, nil
+}
+
+// recentReplayStats only scores the contiguous tail with recent native completion
+// times. A restored file can have a fresh mtime, and an append can mix runs.
+func recentReplayStats(entries []ReplayEntry, all ReplayStats, now time.Time) ReplayStats {
+	cutoff, latest := now.Add(-replayFreshness).UnixNano(), now.UnixNano()
+	for i := len(entries) - 1; i >= 0; i-- {
+		var completed int64
+		raw := entries[i].Extra["CompletedUnixNano"]
+		if len(raw) == 0 || json.Unmarshal(raw, &completed) != nil || completed <= 0 || completed < cutoff || completed > latest {
+			return computeReplayStats(entries[i+1:], all.TimingField)
+		}
+		latest = completed
+	}
+	return all
 }
 
 func computeReplayStats(entries []ReplayEntry, timingField string) ReplayStats {

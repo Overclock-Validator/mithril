@@ -175,7 +175,7 @@ download_path = '/node/snapshots'
 [ledger]
 path = '/older/shredstore'
 [rpc]
-bind_address = '192.0.2.10'
+bind_address = '127.0.0.1'
 port = 7788
 [tuning.pprof]
 port = 6677
@@ -223,6 +223,42 @@ func TestResolvedConfigMatchesNodeBlockSourceRules(t *testing.T) {
 			}
 			if cfg.BlockSource != tt.source || cfg.ExpectedGenesisHash != wantGenesis {
 				t.Fatalf("source/genesis = %q/%q, want %q/%q", cfg.BlockSource, cfg.ExpectedGenesisHash, tt.source, wantGenesis)
+			}
+		})
+	}
+}
+
+func TestResolvedConfigUsesConfiguredListenerAddresses(t *testing.T) {
+	for _, tt := range []struct {
+		name, rpcHost, metricsBind, wantRPC, wantMetrics, wantErr string
+	}{
+		{"separate loopbacks", "127.0.0.2", "127.0.0.3:9191", "http://127.0.0.2:7788", "http://127.0.0.3:9191/metrics", ""},
+		{"IPv4 wildcards", "0.0.0.0", ":9191", "http://127.0.0.1:7788", "http://127.0.0.1:9191/metrics", ""},
+		{"IPv6 wildcards", "::", "[::]:9191", "http://[::1]:7788", "http://[::1]:9191/metrics", ""},
+		{"IPv6 loopbacks", "::1", "[::1]:9191", "http://[::1]:7788", "http://[::1]:9191/metrics", ""},
+		{"ambiguous localhost listener", "::1", "localhost:9191", "", "", "MITHRIL_METRICS_URL"},
+		{"ephemeral metrics port", "127.0.0.1", ":0", "http://127.0.0.1:7788", "", ""},
+		{"non-loopback RPC", "192.0.2.10", ":9191", "", "", "MITHRIL_RPC_URL"},
+		{"unresolved metrics host", "127.0.0.1", "node.invalid:9191", "", "", "MITHRIL_METRICS_URL"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearMCPNodeSettingEnv(t)
+			setConfigFileForTest(t, writeConfigFile(t, "[rpc]\nbind_address='"+tt.rpcHost+"'\nport=7788\n[metrics]\nbind_addr='"+tt.metricsBind+"'"))
+			cfg, err := resolvedConfig()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want override hint %s", err, tt.wantErr)
+				}
+				t.Setenv("MITHRIL_RPC_URL", "https://explicit.invalid")
+				t.Setenv("MITHRIL_METRICS_URL", "")
+				cfg, err = resolvedConfig()
+				if err != nil || cfg.RPCURL != "https://explicit.invalid" || cfg.MetricsURL != "" {
+					t.Fatalf("explicit overrides: RPC=%q metrics=%q err=%v", cfg.RPCURL, cfg.MetricsURL, err)
+				}
+				return
+			}
+			if err != nil || cfg.RPCURL != tt.wantRPC || cfg.MetricsURL != tt.wantMetrics {
+				t.Fatalf("RPC=%q metrics=%q err=%v; want %q, %q", cfg.RPCURL, cfg.MetricsURL, err, tt.wantRPC, tt.wantMetrics)
 			}
 		})
 	}

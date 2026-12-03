@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/Overclock-Validator/mithril/pkg/config"
 	"github.com/Overclock-Validator/mithril/pkg/mcp"
@@ -96,7 +99,19 @@ func resolvedConfigWithOverrides(overrides resolvedConfigOverrides) (mcp.Config,
 			logsExplicitlyDisabled = configured.Logs == ""
 		}
 		if !rpcEnvSet {
-			cfg.RPCURL = loopbackHTTPURL(configured.RPCPort)
+			if net.ParseIP(configured.RPCBind) == nil {
+				return mcp.Config{}, errors.New("rpc.bind_address must be a literal IP; set MITHRIL_RPC_URL to a trusted URL or empty to disable it")
+			}
+			cfg.RPCURL, err = localListenerURL(net.JoinHostPort(configured.RPCBind, strconv.Itoa(configured.RPCPort)), "")
+			if err != nil {
+				return mcp.Config{}, fmt.Errorf("rpc.bind_address: %w; set MITHRIL_RPC_URL to a trusted URL or empty to disable it", err)
+			}
+		}
+		if !metricsEnvSet {
+			cfg.MetricsURL, err = localListenerURL(configured.MetricsBind, "/metrics")
+			if err != nil {
+				return mcp.Config{}, fmt.Errorf("metrics.bind_addr: %w; set MITHRIL_METRICS_URL to a trusted URL or empty to disable it", err)
+			}
 		}
 		if !pprofEnvSet {
 			cfg.PprofURL = loopbackHTTPURL(int(configured.PprofPort))
@@ -172,6 +187,8 @@ type configuredNodeSettings struct {
 	Logs         string
 	BlockSource  string
 	GenesisHash  string
+	RPCBind      string
+	MetricsBind  string
 	RPCPort      int
 	PprofPort    int64
 }
@@ -240,6 +257,8 @@ func nodeSettingsFromConfig(path string) (configuredNodeSettings, error) {
 		Logs:         "/mnt/mithril-logs",
 		BlockSource:  blockSource,
 		GenesisHash:  cluster.GenesisHash,
+		RPCBind:      v.GetString("rpc.bind_address"),
+		MetricsBind:  strings.TrimSpace(v.GetString("metrics.bind_addr")),
 		RPCPort:      rpcPort,
 		PprofPort:    pprofPort,
 	}
@@ -304,6 +323,34 @@ func loopbackHTTPURL(port int) string {
 		return ""
 	}
 	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
+
+// A node's listen address is not authority to dial a remote host. Preserve
+// specific loopbacks, and use the matching loopback family for wildcard binds.
+func localListenerURL(bind, path string) (string, error) {
+	host, port, err := net.SplitHostPort(bind)
+	if err != nil {
+		return "", errors.New("expected a host:port listener")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || n > 65535 {
+		return "", errors.New("invalid listener port")
+	}
+	if n == 0 {
+		return "", nil // Disabled RPC or an ephemeral metrics port with no known destination.
+	}
+	ip := net.ParseIP(host)
+	switch {
+	case host == "", ip != nil && ip.IsUnspecified() && ip.To4() != nil:
+		host = "127.0.0.1"
+	case ip != nil && ip.IsUnspecified():
+		host = "::1"
+	case ip != nil && ip.IsLoopback():
+		host = ip.String()
+	default:
+		return "", errors.New("cannot derive a specific loopback endpoint from this bind")
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(n)) + path, nil
 }
 
 func defaultStoragePathsReadOnly() config.StoragePaths {

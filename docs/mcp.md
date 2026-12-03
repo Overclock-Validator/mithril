@@ -123,11 +123,24 @@ Ask the client to call `mithril_mcp_info`, then `mithril_diagnose`. Both calls
 should return structured node information. The remaining monitor tools cover
 slots, metrics, logs, replay state, rewards, bank hashes, and shutdown state.
 
+With `--config`, MCP uses the node's local RPC and metrics listeners. If the
+listener isn't an unambiguous local address, set `MITHRIL_RPC_URL` or
+`MITHRIL_METRICS_URL` explicitly. An empty override disables that source.
+
 When MCP loads a node config, it checks each RPC endpoint's genesis hash
 against the configured network before sending the tool's request. A mismatch
 or a failed check stops that request. Without a node config, MCP does not
 assume a network. A matching hash identifies the cluster, not the operator or
 the bank that will answer the next request.
+
+When a network is configured, health checks exclude state files with a missing
+or different genesis hash. You can still inspect the file with
+`mithril_read_shutdown_state`. Replay statistics also remain readable as
+history. For a current replay verdict, diagnosis needs a file updated within
+the past minute and at least 20 complete samples from the end of the file with
+ordered completion times in that minute. It examines at most 100 entries. The full
+window remains available as `replay_stats`; `recent_replay_stats` shows what
+was used for the verdict.
 
 With a reference RPC configured, `mithril_cross_check_slot` reports two
 independent observations: Mithril's unfinalized replay position (which may
@@ -153,9 +166,13 @@ not required. To pin the same workflow in a repository, add this to
 - `diagnostic` adds account reads, transaction simulation, and profiling. Use
   `./mithril mcp config --profile diagnostic` only when those tools are needed.
 
+Metrics require a node build that identifies its Mithril metrics endpoint.
+Upgrading only the monitor won't enable metrics on an older node.
+Starting a live node leaves existing MCP processes running. If startup reports
+a possible competing validator, inspect it and stop it with its service manager
+before retrying.
 CPU and heap profiling require the node's optional debug listener with Mithril's
-MCP profile routes. Older nodes without these routes return an error; MCP
-does not fall back to generic Go profiling. Keep the listener private.
+MCP profile routes. Keep it private; MCP does not use generic Go profiling.
 
 The profile limits which tools a client can call. It does not change Linux
 file permissions. Run MCP as a separate unprivileged user; for SSH, use that

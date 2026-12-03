@@ -265,6 +265,7 @@ const maxSourceClockSkew = 5 * time.Second
 type ShutdownStateSummary struct {
 	StateSchemaVersion       *uint32  `json:"state_schema_version,omitempty"`
 	SchemaSupported          bool     `json:"schema_supported"`
+	NetworkAttribution       string   `json:"network_attribution"`
 	LastSlot                 *uint64  `json:"last_slot,omitempty"`
 	LastEpoch                *uint64  `json:"last_epoch,omitempty"`
 	LastBankhash             *string  `json:"last_bankhash,omitempty"`
@@ -360,13 +361,34 @@ func summarizeReplayDivergenceEvidence(evidence []corestate.ReplayDivergenceReco
 	return summary
 }
 
-func summarizeShutdownState(state *ShutdownState) *ShutdownStateSummary {
-	return summarizeShutdownStateAt(state, time.Now())
+func (s *ShutdownStateSummary) networkIssue() string {
+	switch s.NetworkAttribution {
+	case "mismatched":
+		return "state file belongs to a different genesis than the selected node network"
+	case "missing_genesis":
+		return "state file has no genesis hash to identify it with the selected node network"
+	}
+	return ""
 }
 
-func summarizeShutdownStateAt(state *ShutdownState, now time.Time) *ShutdownStateSummary {
+func summarizeShutdownState(state *ShutdownState, expectedGenesis string) *ShutdownStateSummary {
+	return summarizeShutdownStateAt(state, time.Now(), expectedGenesis)
+}
+
+func summarizeShutdownStateAt(state *ShutdownState, now time.Time, expectedGenesis string) *ShutdownStateSummary {
 	if state == nil {
 		return nil
+	}
+	attribution := "not_checked"
+	if expectedGenesis != "" {
+		switch {
+		case state.GenesisHash == nil || *state.GenesisHash == "":
+			attribution = "missing_genesis"
+		case *state.GenesisHash != expectedGenesis:
+			attribution = "mismatched"
+		default:
+			attribution = "matched"
+		}
 	}
 	keys, omittedBytes, truncated := boundedExtraMetadata(state.Extra, maxStateExtraFieldNames, maxStateExtraNameBytes)
 	schemaSupported := state.StateSchemaVersion != nil && *state.StateSchemaVersion == corestate.CurrentStateSchemaVersion
@@ -397,6 +419,7 @@ func summarizeShutdownStateAt(state *ShutdownState, now time.Time) *ShutdownStat
 	return &ShutdownStateSummary{
 		StateSchemaVersion:       state.StateSchemaVersion,
 		SchemaSupported:          schemaSupported,
+		NetworkAttribution:       attribution,
 		SourceAsOf:               sourceAsOf,
 		SourceAgeSeconds:         sourceAgeSeconds,
 		SourceClockAnomaly:       sourceClockAnomaly,
@@ -446,7 +469,7 @@ func registerStateTools(server *mcpsdk.Server, cfg Config) {
 		Name:         "mithril_read_shutdown_state",
 		Annotations:  annReadOnlyLocal,
 		OutputSchema: nil,
-		Description:  "Read a bounded operational state summary: schema, replay and rooted positions, snapshot, persisted safety evidence, writer, shutdown, and omitted-field metadata.",
+		Description:  "Read the selected state file's dated evidence, including its network attribution. Mismatched or missing genesis means the file cannot establish the selected node's health.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, _ shutdownStateInput) (*mcpsdk.CallToolResult, shutdownStateOutput, error) {
 		statePath, err := requireConfiguredPath(cfg.StatePath, "MITHRIL_STATE_PATH is not configured")
 		if err != nil {
@@ -462,7 +485,7 @@ func registerStateTools(server *mcpsdk.Server, cfg Config) {
 		reason, _ := state.parsedShutdownReason()
 		return nil, shutdownStateOutput{
 			Found:                true,
-			State:                summarizeShutdownState(state),
+			State:                summarizeShutdownState(state, cfg.ExpectedGenesisHash),
 			ParsedShutdownReason: reason,
 			IsErrorShutdown:      state.isErrorShutdown(),
 		}, nil

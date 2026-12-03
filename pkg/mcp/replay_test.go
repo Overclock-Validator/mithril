@@ -85,6 +85,8 @@ func TestReplayEntryGetRequiresCompleteTimingObject(t *testing.T) {
 	}{
 		{"scalar", `{"Slot":42,"Version":2,"TxLoop":{"Count":1,"SumNanoseconds":1000000}}`, "Version", "TxLoop"},
 		{"missing sum", `{"Slot":1,"Partial":{"Count":1},"Full":{"Count":1,"SumNanoseconds":5}}`, "Partial", "Full"},
+		{"null count", `{"Slot":1,"Partial":{"Count":null,"SumNanoseconds":0},"Full":{"Count":0,"SumNanoseconds":0}}`, "Partial", "Full"},
+		{"null sum", `{"Slot":1,"Partial":{"Count":1,"SumNanoseconds":null},"Full":{"Count":1,"SumNanoseconds":0}}`, "Partial", "Full"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var entry ReplayEntry
@@ -173,7 +175,8 @@ func TestComputeReplayStatsP99KeepsSingleTailSample(t *testing.T) {
 	if stats.P99Ms != 1000 {
 		t.Fatalf("p99 = %v, want 1000", stats.P99Ms)
 	}
-	if status, _ := diagnoseReplayEvidence(stats, ReplayMeta{}, 400); status != checkDegraded {
+	now := time.Now()
+	if status, _ := diagnoseReplayEvidence(stats, ReplayMeta{ModifiedAt: now.Format(time.RFC3339Nano)}, 400, now); status != checkDegraded {
 		t.Fatalf("replay status = %q, want %q", status, checkDegraded)
 	}
 }
