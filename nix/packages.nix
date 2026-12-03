@@ -70,7 +70,7 @@ in {
         subPackages = [
           "cmd/mithril"
         ];
-        vendorHash = "sha256-kFUSHH6lHOnCGFMx80eGfrsRIGrRng8u21CG0w8vn1U=";
+        vendorHash = "sha256-wjhBDuDtyuhDUNPEy50o0imIwcMms34V+2CbAtX7tHE=";
         nativeBuildInputs = [pkgs.pkg-config];
         buildInputs = [pkgs.zstd];
         env = {
