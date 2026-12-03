@@ -489,7 +489,7 @@ func TestRunDiagnosisReferenceRPCUnavailableIsUnknown(t *testing.T) {
 	}
 }
 
-func TestRunDiagnosisFormatsExtremeAheadDistanceWithoutOverflow(t *testing.T) {
+func TestRunDiagnosisPreservesIndependentSlotObservations(t *testing.T) {
 	epochServer := func(slot uint64) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":%d,"blockHeight":0,"epoch":0,"slotIndex":0,"slotsInEpoch":1,"transactionCount":0}}`, slot)
@@ -506,11 +506,12 @@ func TestRunDiagnosisFormatsExtremeAheadDistanceWithoutOverflow(t *testing.T) {
 		SlotsBehindWarn: 150,
 	}, diagnoseInput{})
 	check := diagnoseCheck(t, out, "cross_check")
-	if check.Status != checkDegraded || !strings.Contains(check.Evidence, "18446744073709551615 slots ahead") {
-		t.Fatalf("extreme ahead evidence = status:%q evidence:%q", check.Status, check.Evidence)
+	if check.Status != checkUnknown || out.EvidenceComplete {
+		t.Fatalf("independent readings became a verdict: %+v, complete=%t", check, out.EvidenceComplete)
 	}
-	if strings.Contains(check.Evidence, "node is -") {
-		t.Fatalf("extreme ahead evidence overflowed: %q", check.Evidence)
+	got := out.SlotObservations
+	if got == nil || got.MithrilSlot != math.MaxUint64 || got.ReferenceSlot != 0 || got.ReferenceRequestedCommitment != "confirmed" {
+		t.Fatalf("missing independent readings: %+v", got)
 	}
 }
 

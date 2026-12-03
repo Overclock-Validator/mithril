@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"time"
@@ -31,7 +30,7 @@ func validateCommitment(c string) error {
 	}
 }
 
-// ReferenceEpochInfo is the subset of getEpochInfo needed for slots-behind.
+// ReferenceEpochInfo is the subset read from the reference RPC.
 type ReferenceEpochInfo struct {
 	AbsoluteSlot uint64 `json:"absoluteSlot"`
 	BlockHeight  uint64 `json:"blockHeight"`
@@ -104,58 +103,17 @@ func transientReferenceRPCError(err error) bool {
 	return errors.As(err, &networkErr)
 }
 
-// SlotComparison is the result of a slots-behind comparison.
+// SlotComparison reports independent positions, not a same-commitment distance.
 type SlotComparison struct {
-	MithrilSlot   uint64 `json:"mithril_slot"`
-	ReferenceSlot uint64 `json:"reference_slot"`
-	// SlotsBehind = reference - Mithril. Positive means behind; negative means
-	// Mithril reports a higher slot, usually from commitment skew.
-	SlotsBehind         int64  `json:"slots_behind"`
-	ReferenceCommitment string `json:"reference_commitment"`
-	MithrilView         string `json:"mithril_view"`
-	Threshold           uint64 `json:"threshold"`
-	Status              string `json:"status"` // in_sync | behind | ahead
+	MithrilSlot                  uint64 `json:"mithril_slot"`
+	MithrilView                  string `json:"mithril_view"`
+	ReferenceSlot                uint64 `json:"reference_slot"`
+	ReferenceRequestedCommitment string `json:"reference_requested_commitment"`
+	Status                       string `json:"status"`
 }
 
-// compareSlots preserves uint64 ordering and clamps only the signed display
-// field when the exact difference cannot fit in int64.
-func compareSlots(mithrilSlot, referenceSlot, threshold uint64, commitment string) SlotComparison {
-	var slotsBehind int64
-	if referenceSlot >= mithrilSlot {
-		if d := referenceSlot - mithrilSlot; d > math.MaxInt64 {
-			slotsBehind = math.MaxInt64
-		} else {
-			slotsBehind = int64(d)
-		}
-	} else {
-		if d := mithrilSlot - referenceSlot; d > math.MaxInt64 {
-			slotsBehind = math.MinInt64
-		} else {
-			slotsBehind = -int64(d)
-		}
-	}
+const slotComparisonLimit = "Mithril's replay position does not establish a completed bank at the requested commitment; slot lag is unknown."
 
-	status := "in_sync"
-	switch {
-	case referenceSlot > mithrilSlot && referenceSlot-mithrilSlot > threshold:
-		status = "behind"
-	case mithrilSlot > referenceSlot:
-		status = "ahead"
-	}
-
-	return SlotComparison{
-		MithrilSlot:         mithrilSlot,
-		ReferenceSlot:       referenceSlot,
-		SlotsBehind:         slotsBehind,
-		ReferenceCommitment: commitment,
-		MithrilView:         "local_unfinalized_head",
-		Threshold:           threshold,
-		Status:              status,
-	}
-}
-
-// slotsBehindCheck fetches Mithril's slot and the reference RPC's slot and
-// compares them. Shared by the cross_check tool and diagnose.
 func slotsBehindCheck(ctx context.Context, cfg Config, referenceURL, commitment string) (SlotComparison, error) {
 	mithrilClient, err := newMithrilRPCClient(cfg.RPCURL)
 	if err != nil {
@@ -179,7 +137,13 @@ func slotsBehindCheck(ctx context.Context, cfg Config, referenceURL, commitment 
 	if err != nil {
 		return SlotComparison{}, fmt.Errorf("reading Mithril slot failed: %w", err)
 	}
-	return compareSlots(mithrilInfo.AbsoluteSlot, refInfo.AbsoluteSlot, cfg.SlotsBehindWarn, commitment), nil
+	return SlotComparison{
+		MithrilSlot:                  mithrilInfo.AbsoluteSlot,
+		MithrilView:                  "local_unfinalized_replay_position",
+		ReferenceSlot:                refInfo.AbsoluteSlot,
+		ReferenceRequestedCommitment: commitment,
+		Status:                       "not_comparable",
+	}, nil
 }
 
 type crossCheckInput struct {
@@ -190,7 +154,7 @@ func registerCrossCheckTool(server *mcpsdk.Server, cfg Config) {
 	addTool(server, cfg, &mcpsdk.Tool{
 		Name:        "mithril_cross_check_slot",
 		Annotations: annReadOnlyNetwork,
-		Description: "Compare Mithril's local replay slot with a trusted reference RPC. Returns both views, slot difference, threshold, and status; commitment skew can be normal.",
+		Description: "Read Mithril's local replay position and a trusted reference RPC slot independently. " + slotComparisonLimit,
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in crossCheckInput) (*mcpsdk.CallToolResult, SlotComparison, error) {
 		referenceURL := cfg.ReferenceRPCURL
 		if referenceURL == "" {

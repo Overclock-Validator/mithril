@@ -399,10 +399,10 @@ func stdioE2EToolCases() map[string]stdioE2EToolCase {
 		"mithril_read_replay_timings":  {arguments: map[string]any{"last_n": minReplayHealthSamples, "timing_field": "block_total"}, expectedText: []string{`"timing_field":"block_total"`, `"field_found":true`, `"count":20`, `"source_layout":"flat"`, "[REDACTED]"}},
 		"mithril_pprof_heap":           {arguments: map[string]any{}, expectedText: []string{`"profile_bytes_b64":"aGVhcC1wcm9maWxl"`, `"size_bytes":12`}},
 		"mithril_pprof_profile":        {arguments: map[string]any{"seconds": 1}, expectedText: []string{`"profile_bytes_b64":"Y3B1LXByb2ZpbGU="`, `"size_bytes":11`}},
-		"mithril_cross_check_slot":     {arguments: map[string]any{"commitment": "confirmed"}, expectedText: []string{`"mithril_slot":500`, `"reference_slot":500`, `"slots_behind":0`, `"status":"in_sync"`}},
+		"mithril_cross_check_slot":     {arguments: map[string]any{"commitment": "confirmed"}, expectedText: []string{`"mithril_slot":500`, `"reference_slot":500`, `"mithril_view":"local_unfinalized_replay_position"`, `"reference_requested_commitment":"confirmed"`, `"status":"not_comparable"`}},
 		"mithril_read_divergence":      {arguments: map[string]any{}, expectedText: []string{`"diverged":true`, `"count":1`, `"scan_complete":true`, `"checked_slot":500`, `"omitted_extra_fields":["operator_note"]`}},
 		"mithril_read_rewards":         {arguments: map[string]any{"slot": stdioE2ESlot}, expectedText: []string{`"found":true`, `"artifact_state":"complete"`, `"verification_state":"reference_matched"`, `"summary_only":true`}},
-		"mithril_diagnose":             {arguments: map[string]any{}, expectedText: []string{`"status":"critical"`, `"evidence_complete":true`, `"name":"turbine_receiver","status":"ok"`, `"name":"state_evidence","status":"critical"`, `"name":"divergence_artifacts","status":"critical"`, "[REDACTED]"}},
+		"mithril_diagnose":             {arguments: map[string]any{}, expectedText: []string{`"status":"critical"`, `"evidence_complete":false`, `"name":"cross_check","status":"unknown"`, `"name":"turbine_receiver","status":"ok"`, `"name":"state_evidence","status":"critical"`, `"name":"divergence_artifacts","status":"critical"`, "[REDACTED]"}},
 		"mithril_host_health":          {arguments: map[string]any{}, expectedText: []string{`"assessment_scope":"point_in_time_host_snapshot"`, `"node_rss_bytes":104857600`, `"assessment":"ready"`}},
 	}
 }

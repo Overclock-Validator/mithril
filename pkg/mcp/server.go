@@ -65,7 +65,7 @@ type toolPolicy struct {
 // toolPolicies controls exposure, admission, telemetry labels, and annotations.
 // Unclassified tools cannot register.
 var toolPolicies = map[string]toolPolicy{
-	"mithril_cross_check_slot":     {exposureObservation, annReadOnlyNetwork, "Compare Cluster Slot"},
+	"mithril_cross_check_slot":     {exposureObservation, annReadOnlyNetwork, "Observe Cluster Slots"},
 	"mithril_diagnose":             {exposureObservation, annReadOnlyNetwork, "Diagnose Node Health"},
 	"mithril_get_account_info":     {exposureDiagnostic, annRuntimeDiagnostic, "Account Information"},
 	"mithril_get_bank_hash":        {exposureObservation, annReadOnlyNetwork, "Bank Hash"},

@@ -118,8 +118,8 @@ func TestSlotInfoUsesLiveHeadWhenRPCDefaultsToFinalized(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if comparison.Status != "in_sync" || comparison.SlotsBehind != 0 {
-			t.Fatalf("live node comparison = %+v, want in_sync with zero lag", comparison)
+		if comparison.MithrilSlot != liveSlot || comparison.ReferenceSlot != liveSlot || comparison.Status != "not_comparable" {
+			t.Fatalf("live node comparison = %+v, expected two independent live positions", comparison)
 		}
 	})
 }

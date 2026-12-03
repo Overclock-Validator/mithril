@@ -63,7 +63,7 @@ type diagnoseOutput struct {
 	RecentErrors        []LogLine                   `json:"recent_errors"`
 	ReplayStats         *ReplayStats                `json:"replay_stats"`
 	ReplayMeta          *ReplayMeta                 `json:"replay_meta"`
-	SlotsBehind         *SlotComparison             `json:"slots_behind"`
+	SlotObservations    *SlotComparison             `json:"slot_observations"`
 	DivergenceArtifacts []DivergenceArtifactSummary `json:"divergence_artifacts"`
 	HostHealth          *hostHealthOutput           `json:"host_health"`
 }
@@ -438,21 +438,8 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 		out.EvidenceComplete = false
 		addCheck("cross_check", checkUnknown, fmt.Sprintf("configured reference RPC cross-check is unavailable: %v", err))
 	} else {
-		out.SlotsBehind = &comparison
-		slotsAhead := uint64(0)
-		if comparison.MithrilSlot > comparison.ReferenceSlot {
-			slotsAhead = comparison.MithrilSlot - comparison.ReferenceSlot
-		}
-		switch {
-		case comparison.Status == "behind":
-			addCheck("cross_check", checkDegraded, fmt.Sprintf("node is %d slots behind reference (threshold %d)", comparison.SlotsBehind, comparison.Threshold))
-		case comparison.Status == "ahead" && slotsAhead >= 10:
-			addCheck("cross_check", checkDegraded, fmt.Sprintf("node is %d slots ahead of reference; reference may be stale or commitments differ", slotsAhead))
-		case comparison.Status == "in_sync", comparison.Status == "ahead":
-			addCheck("cross_check", checkOK, fmt.Sprintf("slot cross-check status is %s (%d slots behind)", comparison.Status, comparison.SlotsBehind))
-		default:
-			addCheck("cross_check", checkUnknown, fmt.Sprintf("slot cross-check returned unrecognized status %q", comparison.Status))
-		}
+		out.SlotObservations = &comparison
+		addCheck("cross_check", checkUnknown, slotComparisonLimit)
 	}
 
 	host := collectHost(ctx, cfg, out.MetricsSnapshot, out.ShutdownState)

@@ -123,6 +123,14 @@ Ask the client to call `mithril_mcp_info`, then `mithril_diagnose`. Both calls
 should return structured node information. The remaining monitor tools cover
 slots, metrics, logs, replay state, rewards, bank hashes, and shutdown state.
 
+With a reference RPC configured, `mithril_cross_check_slot` reports two
+independent observations: Mithril's unfinalized replay position (which may
+still be executing) and the reference slot with its **requested** commitment.
+This monitor cannot verify a completed Mithril bank at that commitment. Even
+equal positions are `not_comparable`, and diagnosis marks the cross-check
+`unknown`. No lag or threshold verdict is produced; the configured
+`slots_behind_warn` value in `mithril_mcp_info` is not applied.
+
 ## Agent instructions
 
 Mithril sends usage guidance during MCP initialization, so a project rule is
