@@ -35,16 +35,16 @@
     then "go_1_${builtins.elemAt goVersion 1}"
     else "go_${builtins.elemAt goVersion 0}_${builtins.elemAt goVersion 1}";
   goFor = pkgs:
-    assert versionString == "1.27.3";
+    assert versionString == "1.27.4";
     (
       if builtins.hasAttr goAttr pkgs
       then pkgs.${goAttr}
       else pkgs.go_1_26
     ).overrideAttrs (old: {
-      version = "1.27.3";
+      version = versionString;
       src = pkgs.fetchurl {
-        url = "https://go.dev/dl/go1.27.3.src.tar.gz";
-        hash = "sha256-bndJA1zzYPBrJXXRYup535/ajvZxiJ5cN1+OUHd/Jrs=";
+        url = "https://go.dev/dl/go${versionString}.src.tar.gz";
+        hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
       };
       # The pinned nixpkgs has a compatible bootstrap but an older vendor patch.
       patches = builtins.map
