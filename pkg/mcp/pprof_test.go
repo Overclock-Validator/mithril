@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -29,10 +30,11 @@ func TestBuildPprofURL(t *testing.T) {
 func TestFetchPprofSizeCap(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(mithrilEndpointHeader, mithrilPprofEndpoint)
+		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write([]byte(strings.Repeat("x", maxProfileBytes+1)))
 	}))
 	defer server.Close()
-	if _, err := fetchPprof(context.Background(), server.URL, "/debug/pprof/heap", "", 5*time.Second); err == nil {
+	if _, err := fetchPprof(context.Background(), server.URL, "/mithril/pprof/heap", "", 5*time.Second); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatal("profile above cap must fail")
 	}
 }
@@ -40,6 +42,7 @@ func TestFetchPprofSizeCap(t *testing.T) {
 func TestMaxPprofResultFitsDefaultWireBudget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(mithrilEndpointHeader, mithrilPprofEndpoint)
+		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write([]byte(strings.Repeat("x", maxProfileBytes)))
 	}))
 	defer server.Close()
@@ -54,7 +57,7 @@ func TestMaxPprofResultFitsDefaultWireBudget(t *testing.T) {
 }
 
 func TestFetchPprofRejectsUnmarkedEndpoint(t *testing.T) {
-	for _, identity := range []string{"", mithrilMetricsEndpoint} {
+	for _, identity := range []string{"", "pprof-v1", mithrilMetricsEndpoint} {
 		t.Run(identity, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if identity != "" {
@@ -64,10 +67,31 @@ func TestFetchPprofRejectsUnmarkedEndpoint(t *testing.T) {
 			}))
 			defer server.Close()
 
-			if _, err := fetchPprof(context.Background(), server.URL, "/debug/pprof/heap", "", 5*time.Second); err == nil || !strings.Contains(err.Error(), "expected Mithril service") {
+			if _, err := fetchPprof(context.Background(), server.URL, "/mithril/pprof/heap", "", 5*time.Second); err == nil || !strings.Contains(err.Error(), "expected Mithril service") {
 				t.Fatalf("fetchPprof identity %q error = %v", identity, err)
 			}
 		})
+	}
+}
+
+func TestDiagnosticProfilesNeverCallGenericRoutes(t *testing.T) {
+	var generic atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		generic.Add(1)
+	})
+	// An older or misconfigured listener might return 404 or redirect to Go's profiler.
+	mux.Handle("/mithril/pprof/profile", http.RedirectHandler("/debug/pprof/profile", http.StatusTemporaryRedirect))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	s := startInMemorySession(t, Config{Profile: ProfileDiagnostic, PprofURL: server.URL})
+	for _, name := range []string{"mithril_pprof_heap", "mithril_pprof_profile"} {
+		if _, isErr := callToolText(t, s, name, nil); !isErr {
+			t.Fatalf("%s succeeded against a non-Mithril endpoint", name)
+		}
+	}
+	if got := generic.Load(); got != 0 {
+		t.Fatalf("generic profiler received %d requests, want 0", got)
 	}
 }
 

@@ -115,11 +115,11 @@ type SlotComparison struct {
 const slotComparisonLimit = "Mithril's replay position does not establish a completed bank at the requested commitment; slot lag is unknown."
 
 func slotsBehindCheck(ctx context.Context, cfg Config, referenceURL, commitment string) (SlotComparison, error) {
-	mithrilClient, err := newMithrilRPCClient(cfg.RPCURL)
+	mithrilClient, err := newMithrilRPCClient(cfg.RPCURL, cfg.ExpectedGenesisHash)
 	if err != nil {
 		return SlotComparison{}, fmt.Errorf("mithril RPC client init failed: %w", err)
 	}
-	refClient, err := newMithrilRPCClient(referenceURL)
+	refClient, err := newMithrilRPCClient(referenceURL, cfg.ExpectedGenesisHash)
 	if err != nil {
 		return SlotComparison{}, err
 	}

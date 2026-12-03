@@ -42,7 +42,7 @@ func TestGetReferenceEpochInfoRetriesBoundedRead(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := newMithrilRPCClient(server.URL)
+	client, err := newMithrilRPCClient(server.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestGetReferenceEpochInfoDoesNotRetryPermanentFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := newMithrilRPCClient(server.URL)
+	client, err := newMithrilRPCClient(server.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestGetReferenceEpochInfoStopsWhenContextEnds(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := newMithrilRPCClient(server.URL)
+	client, err := newMithrilRPCClient(server.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}

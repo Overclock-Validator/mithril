@@ -25,6 +25,34 @@ func newPprofHandler() http.Handler {
 	mux.HandleFunc("/debug/pprof/profile", httppprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", httppprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", httppprof.Trace)
+	registerProfile := func(path string, handler http.Handler) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			// A GET pattern in ServeMux would also admit HEAD and start a profile.
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+				http.Error(w, "profile requests take no body", http.StatusBadRequest)
+				return
+			}
+			if path == mcpwire.CPUProfilePath {
+				seconds, err := strconv.Atoi(r.URL.Query().Get("seconds"))
+				if err != nil || seconds < 1 || seconds > mcpwire.MaxCPUProfileSeconds || r.URL.RawQuery != "seconds="+strconv.Itoa(seconds) {
+					http.Error(w, "invalid CPU profile duration", http.StatusBadRequest)
+					return
+				}
+			} else if r.URL.RawQuery != "" {
+				http.Error(w, "heap profile takes no parameters", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set(mithrilEndpointHeader, mcpwire.MCPProfileEndpoint)
+			handler.ServeHTTP(w, r)
+		})
+	}
+	registerProfile(mcpwire.HeapProfilePath, httppprof.Handler("heap"))
+	registerProfile(mcpwire.CPUProfilePath, http.HandlerFunc(httppprof.Profile))
 	mux.HandleFunc("/setblockprofilerate", func(w http.ResponseWriter, r *http.Request) {
 		rateStr := r.URL.Query().Get("rate")
 		rate, err := strconv.Atoi(rateStr)

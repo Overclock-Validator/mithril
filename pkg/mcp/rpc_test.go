@@ -25,7 +25,7 @@ func newRPCClientWithResponse(t *testing.T, response string) *mithrilRPCClient {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := newMithrilRPCClient(srv.URL)
+	client, err := newMithrilRPCClient(srv.URL, "")
 	if err != nil {
 		t.Fatalf("new Mithril RPC client: %v", err)
 	}
@@ -60,10 +60,10 @@ func TestValidateAccountDataEncodingsAndLength(t *testing.T) {
 }
 
 func TestNewRPCClientRejectsSSRF(t *testing.T) {
-	if _, err := newMithrilRPCClient("http://169.254.169.254/"); err == nil {
+	if _, err := newMithrilRPCClient("http://169.254.169.254/", ""); err == nil {
 		t.Error("expected metadata IP to be rejected")
 	}
-	if _, err := newMithrilRPCClient("http://127.0.0.1:8899"); err != nil {
+	if _, err := newMithrilRPCClient("http://127.0.0.1:8899", ""); err != nil {
 		t.Errorf("localhost should be allowed: %v", err)
 	}
 }
@@ -100,7 +100,7 @@ func TestSlotInfoUsesLiveHeadWhenRPCDefaultsToFinalized(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":%d,"blockHeight":%d,"epoch":1,"slotIndex":%d,"slotsInEpoch":256,"transactionCount":99}}`, slot, slot, slot-256)
 	}))
 	t.Cleanup(srv.Close)
-	client, err := newMithrilRPCClient(srv.URL)
+	client, err := newMithrilRPCClient(srv.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestValidateSimulationResult(t *testing.T) {
 }
 
 func TestSimulateTransactionRejectsOversizedInputBeforeFetch(t *testing.T) {
-	client, err := newMithrilRPCClient("http://127.0.0.1:1/")
+	client, err := newMithrilRPCClient("http://127.0.0.1:1/", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestGetAccountInfoPreservesUint64AndSlices(t *testing.T) {
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"apiVersion":"mithril","slot":7},"value":{"data":["AQID","base64"],"executable":false,"lamports":9007199254740993,"owner":"11111111111111111111111111111111","rentEpoch":18446744073709551615,"space":10000}}}`)
 	}))
 	defer srv.Close()
-	c, err := newMithrilRPCClient(srv.URL)
+	c, err := newMithrilRPCClient(srv.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestGetAccountInfoSanitizesAndBoundsAPIVersion(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c, err := newMithrilRPCClient(srv.URL)
+	c, err := newMithrilRPCClient(srv.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}

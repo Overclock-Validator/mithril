@@ -82,6 +82,7 @@ type Config struct {
 
 	MetricsURL          string   // Mithril Prometheus metrics endpoint.
 	RPCURL              string   // Mithril JSON-RPC endpoint.
+	ExpectedGenesisHash string   // From an explicitly selected node configuration; empty for standalone MCP.
 	LogDir              string   // Mithril log directory (optional).
 	AccountsDir         string   // AccountsDB directory (optional).
 	AccountsDirs        []string // AccountsDB directories, primary first (optional).

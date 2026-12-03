@@ -279,7 +279,7 @@ func runDiagnosisWithHostCollector(ctx context.Context, cfg Config, in diagnoseI
 	// Probe Mithril RPC directly even when no external reference RPC is configured.
 	if cfg.RPCURL == "" {
 		addCheck("rpc", checkUnknown, "Mithril RPC endpoint is not configured")
-	} else if client, err := newMithrilRPCClient(cfg.RPCURL); err != nil {
+	} else if client, err := newMithrilRPCClient(cfg.RPCURL, cfg.ExpectedGenesisHash); err != nil {
 		addCheck("rpc", checkUnknown, fmt.Sprintf("Mithril RPC client initialization failed: %v", err))
 	} else if info, err := client.getSlotInfo(ctx); err != nil {
 		addCheck("rpc", checkUnknown, fmt.Sprintf("Mithril RPC getEpochInfo failed: %v", err))

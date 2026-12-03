@@ -63,6 +63,60 @@ func TestGetAccountInfoInputValidation(t *testing.T) {
 	}
 }
 
+func TestSelectedNetworkPrecedesRPCToolArguments(t *testing.T) {
+	var match atomic.Bool
+	match.Store(true)
+	var probes, reads atomic.Int32
+	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string
+			Params []json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "getGenesisHash":
+			probes.Add(1)
+			if len(req.Params) != 0 {
+				t.Error("genesis probe carried tool arguments")
+			}
+			hash := strings.Repeat("1", 32)
+			if match.Load() {
+				hash = testHash
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": hash})
+		case "getBlockHeight":
+			reads.Add(1)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":42}`)
+		default:
+			t.Errorf("unexpected substantive request %s", req.Method)
+		}
+	}))
+	defer rpc.Close()
+	session := startInMemorySession(t, Config{RPCURL: rpc.URL, ReferenceRPCURL: rpc.URL, ExpectedGenesisHash: testHash})
+	if text, failed := callToolText(t, session, "mithril_get_block_height", nil); failed || !strings.Contains(text, "42") {
+		t.Fatalf("matching network: %s", text)
+	}
+	match.Store(false)
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"mithril_get_account_info", map[string]any{"pubkey": strings.Repeat("1", 32)}},
+		{"mithril_simulate_transaction", map[string]any{"transaction": "AQ=="}},
+		{"mithril_cross_check_slot", nil},
+	} {
+		if text, failed := callToolText(t, session, tc.name, tc.args); !failed || !strings.Contains(text, "genesis") {
+			t.Fatalf("%s with changed network: %s", tc.name, text)
+		}
+	}
+	if probes.Load() != 4 || reads.Load() != 1 {
+		t.Fatalf("genesis probes / substantive reads = %d/%d, want 4/1", probes.Load(), reads.Load())
+	}
+}
+
 func TestRPCBoundaryValidation(t *testing.T) {
 	session := startInMemorySession(t, Config{RPCURL: "http://127.0.0.1:1/", MetricsURL: "http://127.0.0.1:1/"})
 	if text, isErr := callToolText(t, session, "mithril_get_bank_hash", map[string]any{"slot": uint64(maxJSONExactInteger + 1)}); !isErr || !strings.Contains(text, "exact-integer limit") {

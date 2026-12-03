@@ -123,6 +123,12 @@ Ask the client to call `mithril_mcp_info`, then `mithril_diagnose`. Both calls
 should return structured node information. The remaining monitor tools cover
 slots, metrics, logs, replay state, rewards, bank hashes, and shutdown state.
 
+When MCP loads a node config, it checks each RPC endpoint's genesis hash
+against the configured network before sending the tool's request. A mismatch
+or a failed check stops that request. Without a node config, MCP does not
+assume a network. A matching hash identifies the cluster, not the operator or
+the bank that will answer the next request.
+
 With a reference RPC configured, `mithril_cross_check_slot` reports two
 independent observations: Mithril's unfinalized replay position (which may
 still be executing) and the reference slot with its **requested** commitment.
@@ -147,4 +153,19 @@ not required. To pin the same workflow in a repository, add this to
 - `diagnostic` adds account reads, transaction simulation, and profiling. Use
   `./mithril mcp config --profile diagnostic` only when those tools are needed.
 
-Access is controlled by the local user account or the SSH connection.
+CPU and heap profiling require the node's optional debug listener with Mithril's
+MCP profile routes. Older nodes without these routes return an error; MCP
+does not fall back to generic Go profiling. Keep the listener private.
+
+The profile limits which tools a client can call. It does not change Linux
+file permissions. Run MCP as a separate unprivileged user; for SSH, use that
+user on the node. Do not use the validator's account or give MCP sudo access.
+
+Give this user read access only to the observations you want to share:
+`mithril_state.json`, the selected logs and `replay_timings.jsonl`, and any
+reward or divergence files you need. Allow directory traversal and, where MCP
+lists artifacts, directory listing. Keep these files non-writable by MCP,
+including after rotation or replacement. Do not grant access to identity or
+vote keys, private node configuration, or the contents of the account store.
+If you pass `--config`, use a separate readable TOML with the network and paths
+MCP needs, not a copy containing operator credentials.

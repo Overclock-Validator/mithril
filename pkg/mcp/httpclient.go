@@ -18,7 +18,7 @@ import (
 const (
 	mithrilEndpointHeader  = mcpwire.EndpointHeader
 	mithrilMetricsEndpoint = mcpwire.MetricsEndpoint
-	mithrilPprofEndpoint   = mcpwire.PprofEndpoint
+	mithrilPprofEndpoint   = mcpwire.MCPProfileEndpoint
 	outboundHTTPTimeout    = 10 * time.Second
 )
 
@@ -43,7 +43,7 @@ func readCappedBody(resp *http.Response, max int64) ([]byte, error) {
 }
 
 func requireMithrilEndpoint(resp *http.Response, expected string) error {
-	if resp.Header.Get(mithrilEndpointHeader) != expected {
+	if values := resp.Header.Values(mithrilEndpointHeader); len(values) != 1 || values[0] != expected {
 		return errors.New("configured endpoint is not the expected Mithril service")
 	}
 	return nil

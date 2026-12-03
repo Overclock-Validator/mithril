@@ -80,6 +80,7 @@ func resolvedConfigWithOverrides(overrides resolvedConfigOverrides) (mcp.Config,
 		if err != nil {
 			return mcp.Config{}, err
 		}
+		cfg.ExpectedGenesisHash = configured.GenesisHash
 		if !accountsEnvSet && len(configured.AccountsDirs) != 0 {
 			sp.Accounts = configured.Accounts
 			cfg.AccountsDirs = configured.AccountsDirs
@@ -170,43 +171,18 @@ type configuredNodeSettings struct {
 	Shredstore   string
 	Logs         string
 	BlockSource  string
+	GenesisHash  string
 	RPCPort      int
 	PprofPort    int64
 }
 
 func configuredNodeBlockSource(v *viper.Viper) (string, error) {
-	cluster := v.GetString("network.cluster")
-	if cluster == "" {
-		cluster = "alpenglow"
-	}
-
-	var defaultSource string
-	switch cluster {
-	case "alpenglow":
-		defaultSource = "turbine"
-	case "mainnet-beta", "testnet", "devnet":
-		defaultSource = "rpc"
-	default:
-		return "", fmt.Errorf("invalid network.cluster %q - must be 'alpenglow', 'mainnet-beta', 'testnet', or 'devnet'", cluster)
-	}
-
-	switch protocol := v.GetString("consensus.protocol"); protocol {
-	case "":
-	case "alpenglow":
-		defaultSource = "turbine"
-	case "classic":
-		defaultSource = "rpc"
-	default:
-		return "", fmt.Errorf("invalid consensus.protocol %q: expected alpenglow or classic", protocol)
-	}
-
 	source := v.GetString("block.source")
-	sourceExplicit := source != ""
-	if !sourceExplicit {
-		source = defaultSource
-	}
-	if v.GetBool("lightbringer.enabled") && !sourceExplicit {
-		source = "lightbringer"
+	if source == "" {
+		if v.GetBool("lightbringer.enabled") {
+			return "lightbringer", nil
+		}
+		return "turbine", nil
 	}
 
 	switch source {
@@ -224,6 +200,10 @@ func nodeSettingsFromConfig(path string) (configuredNodeSettings, error) {
 	v.SetConfigType("toml")
 	if err := v.ReadInConfig(); err != nil {
 		return configuredNodeSettings{}, fmt.Errorf("read MCP node config %q: %w", path, err)
+	}
+	cluster, err := config.ResolveCluster(v.GetString("network.cluster"), v.GetString("network.genesis_hash"))
+	if err != nil {
+		return configuredNodeSettings{}, fmt.Errorf("invalid MCP node network: %w", err)
 	}
 	accountsDirs := v.GetStringSlice("storage.accounts")
 	if len(accountsDirs) == 0 {
@@ -259,6 +239,7 @@ func nodeSettingsFromConfig(path string) (configuredNodeSettings, error) {
 		Shredstore:   shredstore,
 		Logs:         "/mnt/mithril-logs",
 		BlockSource:  blockSource,
+		GenesisHash:  cluster.GenesisHash,
 		RPCPort:      rpcPort,
 		PprofPort:    pprofPort,
 	}

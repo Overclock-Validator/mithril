@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/internal/mcpwire"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -15,7 +17,6 @@ const (
 	// 320 KiB remains below the default 1 MiB final-result budget after base64
 	// expansion and MCP's required structured-content compatibility fallback.
 	maxProfileBytes   = 320 * 1024
-	maxProfileDurSec  = 30
 	defaultProfileSec = 10
 )
 
@@ -55,6 +56,7 @@ func buildPprofURL(endpoint, path, query string) (string, error) {
 	}
 	u.Path = path
 	u.RawQuery = query
+	u.RawPath, u.Fragment, u.ForceQuery = "", "", false
 	return u.String(), nil
 }
 
@@ -64,11 +66,7 @@ func fetchPprof(ctx context.Context, endpoint, path, query string, timeout time.
 	if err != nil {
 		return PprofResult{}, err
 	}
-	u, err := validateURL(rawURL)
-	if err != nil {
-		return PprofResult{}, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return PprofResult{}, sanitizeHTTPError(err)
 	}
@@ -78,15 +76,21 @@ func fetchPprof(ctx context.Context, endpoint, path, query string, timeout time.
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return PprofResult{}, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 	if err := requireMithrilEndpoint(resp, mithrilPprofEndpoint); err != nil {
 		return PprofResult{}, err
 	}
+	if kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err != nil || kind != "application/octet-stream" {
+		return PprofResult{}, errors.New("unexpected profile content type")
+	}
 	body, err := readCappedBody(resp, maxProfileBytes)
 	if err != nil {
 		return PprofResult{}, err
+	}
+	if len(body) == 0 {
+		return PprofResult{}, errors.New("empty profile")
 	}
 	return PprofResult{
 		ProfileBytesB64: base64.StdEncoding.EncodeToString(body),
@@ -115,7 +119,7 @@ func registerPprofTools(server *mcpsdk.Server, cfg Config) {
 		if err != nil {
 			return nil, PprofResult{}, err
 		}
-		res, err := fetchPprof(ctx, endpoint, "/debug/pprof/heap", "", 30*time.Second)
+		res, err := fetchPprof(ctx, endpoint, mcpwire.HeapProfilePath, "", 30*time.Second)
 		if err != nil {
 			return nil, PprofResult{}, err
 		}
@@ -139,10 +143,10 @@ func registerPprofTools(server *mcpsdk.Server, cfg Config) {
 		if seconds <= 0 {
 			seconds = defaultProfileSec
 		}
-		if seconds > maxProfileDurSec {
-			seconds = maxProfileDurSec
+		if seconds > mcpwire.MaxCPUProfileSeconds {
+			seconds = mcpwire.MaxCPUProfileSeconds
 		}
-		res, err := fetchPprof(ctx, endpoint, "/debug/pprof/profile", fmt.Sprintf("seconds=%d", seconds), time.Duration(seconds+10)*time.Second)
+		res, err := fetchPprof(ctx, endpoint, mcpwire.CPUProfilePath, fmt.Sprintf("seconds=%d", seconds), time.Duration(seconds+10)*time.Second)
 		if err != nil {
 			return nil, PprofResult{}, err
 		}

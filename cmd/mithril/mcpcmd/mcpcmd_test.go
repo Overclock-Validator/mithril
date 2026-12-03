@@ -155,8 +155,8 @@ func TestResolvedConfigWithoutNodeConfigLeavesBlockSourceUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.BlockSource != "" {
-		t.Fatalf("standalone block source = %q, want unknown", cfg.BlockSource)
+	if cfg.BlockSource != "" || cfg.ExpectedGenesisHash != "" {
+		t.Fatalf("standalone source/genesis = %q/%q, want both unset", cfg.BlockSource, cfg.ExpectedGenesisHash)
 	}
 }
 
@@ -195,68 +195,34 @@ enabled = true
 }
 
 func TestResolvedConfigMatchesNodeBlockSourceRules(t *testing.T) {
-	tests := []struct {
-		name string
-		toml string
-		want string
+	const customGenesis = "11111111111111111111111111111111"
+	for _, tt := range []struct {
+		name, nodeConfig, source, cluster string
 	}{
-		{name: "Alpenglow protocol on testnet", toml: "[network]\ncluster = 'testnet'\n[consensus]\nprotocol = 'alpenglow'\n", want: "turbine"},
-		{name: "classic protocol on Alpenglow", toml: "[network]\ncluster = 'alpenglow'\n[consensus]\nprotocol = 'classic'\n", want: "rpc"},
-		{name: "explicit source overrides protocol", toml: "[consensus]\nprotocol = 'classic'\n[block]\nsource = 'turbine'\n", want: "turbine"},
-		{name: "lightbringer overrides protocol", toml: "[consensus]\nprotocol = 'classic'\n[lightbringer]\nenabled = true\n", want: "lightbringer"},
-		{
-			name: "omitted cluster and source",
-			toml: "[storage]\naccounts = '/node/accounts'\n",
-			want: "turbine",
-		},
-		{
-			name: "alpenglow default",
-			toml: "[network]\ncluster = 'alpenglow'\n",
-			want: "turbine",
-		},
-		{
-			name: "mainnet beta default",
-			toml: "[network]\ncluster = 'mainnet-beta'\n",
-			want: "rpc",
-		},
-		{
-			name: "testnet default",
-			toml: "[network]\ncluster = 'testnet'\n",
-			want: "rpc",
-		},
-		{
-			name: "devnet default",
-			toml: "[network]\ncluster = 'devnet'\n",
-			want: "rpc",
-		},
-		{
-			name: "lightbringer replaces protocol default",
-			toml: "[lightbringer]\nenabled = true\n",
-			want: "lightbringer",
-		},
-		{
-			name: "explicit rpc survives lightbringer",
-			toml: "[network]\ncluster = 'alpenglow'\n[block]\nsource = 'rpc'\n[lightbringer]\nenabled = true\n",
-			want: "rpc",
-		},
-		{
-			name: "explicit turbine on classic cluster",
-			toml: "[network]\ncluster = 'mainnet-beta'\n[block]\nsource = 'turbine'\n",
-			want: "turbine",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+		{"default", "", "turbine", "mainnet"},
+		{"mainnet alias", "[network]\ncluster='mainnet-beta'", "turbine", "mainnet"},
+		{"devnet", "[network]\ncluster='devnet'", "turbine", "devnet"},
+		{"custom", "[network]\ncluster='local'\ngenesis_hash='" + customGenesis + "'", "turbine", ""},
+		{"lightbringer default", "[lightbringer]\nenabled=true", "lightbringer", "mainnet"},
+		{"explicit source wins", "[lightbringer]\nenabled=true\n[block]\nsource='rpc'", "rpc", "mainnet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			clearMCPNodeSettingEnv(t)
-			setConfigFileForTest(t, writeConfigFile(t, test.toml))
-
+			setConfigFileForTest(t, writeConfigFile(t, tt.nodeConfig))
 			cfg, err := resolvedConfig()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.BlockSource != test.want {
-				t.Fatalf("block source = %q, want %q", cfg.BlockSource, test.want)
+			wantGenesis := customGenesis
+			if tt.cluster != "" {
+				cluster, err := config.ResolveCluster(tt.cluster, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantGenesis = cluster.GenesisHash
+			}
+			if cfg.BlockSource != tt.source || cfg.ExpectedGenesisHash != wantGenesis {
+				t.Fatalf("source/genesis = %q/%q, want %q/%q", cfg.BlockSource, cfg.ExpectedGenesisHash, tt.source, wantGenesis)
 			}
 		})
 	}
@@ -268,11 +234,11 @@ func TestResolvedConfigRejectsInvalidNodeClusterOrBlockSource(t *testing.T) {
 		toml    string
 		wantErr string
 	}{
-		{name: "protocol", toml: "[consensus]\nprotocol = 'unknown'\n", wantErr: "invalid consensus.protocol"},
+		{name: "wrong built-in genesis", toml: "[network]\ncluster = 'mainnet'\ngenesis_hash = '11111111111111111111111111111111'\n", wantErr: "invalid MCP node network"},
 		{
 			name:    "cluster",
 			toml:    "[network]\ncluster = 'localnet'\n",
-			wantErr: "invalid network.cluster",
+			wantErr: "invalid MCP node network",
 		},
 		{
 			name:    "block source",

@@ -34,14 +34,14 @@ const (
 
 // mithrilRPCClient is a minimal Solana JSON-RPC client for the local node.
 type mithrilRPCClient struct {
-	endpoint string
+	endpoint, expectedGenesis string
 }
 
-func newMithrilRPCClient(endpoint string) (*mithrilRPCClient, error) {
+func newMithrilRPCClient(endpoint, expectedGenesis string) (*mithrilRPCClient, error) {
 	if _, err := validateURL(endpoint); err != nil {
 		return nil, err
 	}
-	return &mithrilRPCClient{endpoint: endpoint}, nil
+	return &mithrilRPCClient{endpoint: endpoint, expectedGenesis: expectedGenesis}, nil
 }
 
 type jsonRPCError struct {
@@ -64,9 +64,23 @@ type jsonRPCResponse struct {
 	Error   json.RawMessage `json:"error"`
 }
 
-// call issues a JSON-RPC request and returns the raw result. The endpoint is
-// validated again and its safe DNS answer is pinned to the connection.
+// call checks the selected network before sending tool arguments. A prior
+// success is not a guarantee about a later request to the same URL.
 func (c *mithrilRPCClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if c.expectedGenesis != "" {
+		raw, err := c.request(ctx, "getGenesisHash", []any{})
+		if err != nil {
+			return nil, fmt.Errorf("verify RPC network: %w", err)
+		}
+		var genesis string
+		if json.Unmarshal(raw, &genesis) != nil || genesis != c.expectedGenesis {
+			return nil, errors.New("RPC genesis does not match the selected node network")
+		}
+	}
+	return c.request(ctx, method, params)
+}
+
+func (c *mithrilRPCClient) request(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	u, err := validateURL(c.endpoint)
 	if err != nil {
 		return nil, err
@@ -531,7 +545,7 @@ type accountInfoOutput struct {
 func registerRPCTools(server *mcpsdk.Server, cfg Config) {
 	rpcURL := cfg.RPCURL
 	safeRPCURL := sanitizeURLForDisplay(rpcURL)
-	client, clientErr := newMithrilRPCClient(rpcURL)
+	client, clientErr := newMithrilRPCClient(rpcURL, cfg.ExpectedGenesisHash)
 	simulationGate := make(chan struct{}, 1)
 
 	addTool(server, cfg, &mcpsdk.Tool{

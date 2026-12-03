@@ -243,13 +243,14 @@ custom_metric{source="https://metrics.invalid/%s?api-key=label-value"} 1
 
 	pprofServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(mithrilEndpointHeader, mithrilPprofEndpoint)
+		w.Header().Set("Content-Type", "application/octet-stream")
 		switch r.URL.Path {
-		case "/debug/pprof/heap":
+		case "/mithril/pprof/heap":
 			if r.URL.RawQuery != "" {
 				t.Errorf("heap query = %q, want empty", r.URL.RawQuery)
 			}
 			_, _ = io.WriteString(w, "heap-profile")
-		case "/debug/pprof/profile":
+		case "/mithril/pprof/profile":
 			if r.URL.Query().Get("seconds") != "1" {
 				t.Errorf("profile seconds = %q", r.URL.Query().Get("seconds"))
 			}
