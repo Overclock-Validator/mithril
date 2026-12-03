@@ -2,13 +2,11 @@ package rpcclient
 
 import (
 	"errors"
-	"fmt"
+	"os"
 	"strings"
 	"testing"
 
-	"github.com/gagliardetto/solana-go"
-	"github.com/samber/lo"
-	"github.com/stretchr/testify/assert"
+	"github.com/gagliardetto/solana-go/rpc"
 )
 
 func TestSanitizeEndpointForDisplay(t *testing.T) {
@@ -49,98 +47,51 @@ func TestSanitizeErrorForDisplay(t *testing.T) {
 	}
 }
 
-func TestBlockFetch_Confirmed(t *testing.T) {
-	fetcher := NewRpcClient("https://api.mainnet-beta.solana.com/")
+func liveBlockClient(t *testing.T) *RpcClient {
+	t.Helper()
+	url := os.Getenv("MITHRIL_TEST_MAINNET_RPC_URL")
+	if url == "" {
+		t.Skip("set MITHRIL_TEST_MAINNET_RPC_URL to a mainnet archive RPC to run live block tests")
+	}
+	return NewRpcClient(url)
+}
 
-	result, err := fetcher.GetBlockConfirmed(1234)
-	assert.NoError(t, err)
-
-	if len(result.Transactions) == 0 {
-		fmt.Printf("no transactions")
-	} else {
-		fmt.Printf("block contained %d transactions.\n", len(result.Transactions))
-
-		for _, tx := range result.Transactions {
-			txParsed, err := tx.GetTransaction()
-			assert.NoError(t, err)
-			//fmt.Printf("%+v\n", txParsed)
-			err = txParsed.VerifySignatures()
-			assert.NoError(t, err)
+func checkLiveBlock(t *testing.T, block *rpc.GetBlockResult, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("fetch block: %s", SanitizeErrorForDisplay(err))
+	}
+	if block == nil {
+		t.Fatal("RPC returned no block")
+	}
+	for i, tx := range block.Transactions {
+		parsed, err := tx.GetTransaction()
+		if err != nil {
+			t.Fatalf("decode transaction %d: %v", i, err)
+		}
+		if err := parsed.VerifySignatures(); err != nil {
+			t.Fatalf("verify transaction %d: %v", i, err)
 		}
 	}
+	t.Logf("verified %d transactions", len(block.Transactions))
+}
+
+func TestBlockFetch_Confirmed(t *testing.T) {
+	block, err := liveBlockClient(t).GetBlockConfirmed(1234)
+	checkLiveBlock(t, block, err)
 }
 
 func TestBlockFetch_Finalized(t *testing.T) {
-	fetcher := NewRpcClient("https://api.mainnet-beta.solana.com/")
-
-	result, err := fetcher.GetBlockFinalized(1234)
-	assert.NoError(t, err)
-
-	if len(result.Transactions) == 0 {
-		fmt.Printf("no transactions")
-	} else {
-		fmt.Printf("block contained %d transactions.\n", len(result.Transactions))
-
-		for _, tx := range result.Transactions {
-			txParsed, err := tx.GetTransaction()
-			assert.NoError(t, err)
-			//fmt.Printf("%+v\n", txParsed)
-			err = txParsed.VerifySignatures()
-			assert.NoError(t, err)
-		}
-	}
+	block, err := liveBlockClient(t).GetBlockFinalized(1234)
+	checkLiveBlock(t, block, err)
 }
 
 func TestBlockFetch_LatestConfirmed(t *testing.T) {
-	fetcher := NewRpcClient("https://api.mainnet-beta.solana.com/")
-
-	result, err := fetcher.GetLatestBlockConfirmed()
-	assert.NoError(t, err)
-
-	fmt.Printf("slot: %d\n", *result.BlockHeight)
-
-	if len(result.Transactions) == 0 {
-		fmt.Printf("no transactions")
-	} else {
-		fmt.Printf("block contained %d transactions.\n", len(result.Transactions))
-
-		for _, tx := range result.Transactions {
-			txParsed, err := tx.GetTransaction()
-			assert.NoError(t, err)
-			//fmt.Printf("%+v\n", txParsed)
-			err = txParsed.VerifySignatures()
-			assert.NoError(t, err)
-		}
-	}
+	block, err := liveBlockClient(t).GetLatestBlockConfirmed()
+	checkLiveBlock(t, block, err)
 }
 
 func TestBlockFetch_LatestFinalized(t *testing.T) {
-	fetcher := NewRpcClient("https://api.mainnet-beta.solana.com/")
-
-	result, err := fetcher.GetLatestBlockFinalized()
-	assert.NoError(t, err)
-
-	fmt.Printf("slot: %d\n", *result.BlockHeight)
-
-	if len(result.Transactions) == 0 {
-		fmt.Printf("no transactions")
-	} else {
-		fmt.Printf("block contained %d transactions.\n", len(result.Transactions))
-
-		var numAccounts uint64
-		allAccounts := make([]solana.PublicKey, 0)
-
-		for _, tx := range result.Transactions {
-			txParsed, err := tx.GetTransaction()
-			assert.NoError(t, err)
-			//fmt.Printf("%+v\n", txParsed)
-			err = txParsed.VerifySignatures()
-			assert.NoError(t, err)
-			numAccounts += uint64(len(txParsed.Message.AccountKeys))
-			allAccounts = append(allAccounts, txParsed.Message.AccountKeys...)
-		}
-		fmt.Printf("%d accounts in block\n", numAccounts)
-		uniqAccts := lo.Uniq(allAccounts)
-		fmt.Printf("unique accounts in block: %d\n", len(uniqAccts))
-	}
+	block, err := liveBlockClient(t).GetLatestBlockFinalized()
+	checkLiveBlock(t, block, err)
 }
