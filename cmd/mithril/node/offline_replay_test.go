@@ -1,11 +1,50 @@
 package node
 
-import "testing"
+import (
+	"os"
+	"syscall"
+	"testing"
 
-// A backtest or an offline replay is a benchmark that shares its host with
-// other nodes, so neither may stop them; a normal run still clears stale
-// processes. Only the decision is tested: the kill itself is never executed.
-func TestShouldKillExistingMithril(t *testing.T) {
+	"github.com/spf13/cobra"
+)
+
+func TestNodeStartupLeavesOtherCommandsAlone(t *testing.T) {
+	root := &cobra.Command{Use: "mithril"}
+	root.PersistentFlags().String("config", "", "")
+	run := &cobra.Command{Use: "run"}
+	root.AddCommand(run, &cobra.Command{Use: "mcp"}, &cobra.Command{Use: "backtest"})
+
+	for _, tc := range []struct {
+		name        string
+		argv        []string
+		stopStartup bool
+	}{
+		{"monitor", []string{"mithril", "mcp"}, false},
+		{"run is a monitor argument", []string{"mithril", "mcp", "run"}, false},
+		{"run is a flag value", []string{"mithril", "--config", "run", "mcp"}, false},
+		{"backtest", []string{"mithril", "backtest"}, false},
+		{"node", []string{"mithril", "--config", "node config.toml", "run"}, true},
+		{"unknown role", []string{"mithril", "unknown"}, true},
+		{"unknown executable", []string{"run", "mcp"}, true},
+		{"no arguments", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkOtherMithrilCommand(run, tc.argv, nil); (err != nil) != tc.stopStartup {
+				t.Fatalf("checkOtherMithrilCommand(%q) = %v, want startup blocked: %v", tc.argv, err, tc.stopStartup)
+			}
+		})
+	}
+	for _, gone := range []error{os.ErrNotExist, syscall.ESRCH} {
+		if err := checkOtherMithrilCommand(run, nil, gone); err != nil {
+			t.Fatalf("exited candidate blocked startup: %v", err)
+		}
+	}
+	if err := checkOtherMithrilCommand(run, nil, os.ErrPermission); err == nil {
+		t.Fatal("unreadable candidate was treated as exited")
+	}
+}
+
+func TestShouldCheckOtherMithril(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		backtest, offline bool
@@ -16,8 +55,8 @@ func TestShouldKillExistingMithril(t *testing.T) {
 		{"backtest", true, false, false},
 		{"backtest (always offline)", true, true, false},
 	} {
-		if got := shouldKillExistingMithril(tc.backtest, tc.offline); got != tc.want {
-			t.Errorf("%s: shouldKillExistingMithril(backtest=%v, offline=%v) = %v, want %v", tc.name, tc.backtest, tc.offline, got, tc.want)
+		if got := shouldCheckOtherMithril(tc.backtest, tc.offline); got != tc.want {
+			t.Errorf("%s: shouldCheckOtherMithril(backtest=%v, offline=%v) = %v, want %v", tc.name, tc.backtest, tc.offline, got, tc.want)
 		}
 	}
 }

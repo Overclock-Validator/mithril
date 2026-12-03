@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -13,7 +12,6 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -1411,6 +1409,11 @@ func buildSnapshotConfig(rpcEndpoints []string) snapshotdl.SnapshotConfig {
 }
 
 func runLive(c *cobra.Command, args []string) error {
+	if shouldCheckOtherMithril(backtestMode, offlineReplay) {
+		if err := checkOtherMithrilProcesses(c); err != nil {
+			return err
+		}
+	}
 	if pprofPort != -1 {
 		if err := startPprofHandlers(int(pprofPort)); err != nil {
 			klog.Errorf("pprof server unavailable: %v", err)
@@ -1490,15 +1493,6 @@ func runLive(c *cobra.Command, args []string) error {
 	mlog.Log.Infof("Go runtime soft memory limit: %d MiB (tuning.memory_limit_mb overrides GOMEMLIMIT when set)", debug.SetMemoryLimit(-1)>>20)
 	stopMemoryDiagnostics := startMemoryDiagnostics(ctx, mlog.GetLogDir(), heapProfileThreshold)
 	defer stopMemoryDiagnostics()
-
-	// Kill any existing mithril processes to prevent zombie accumulation.
-	// A backtest or an offline replay may share the host with other nodes and
-	// must not stop them.
-	if shouldKillExistingMithril(backtestMode, offlineReplay) {
-		if killed := killExistingMithrilProcesses(); killed > 0 {
-			fmt.Printf("  ⚠ Killed %d existing mithril process(es)\n\n", killed)
-		}
-	}
 
 	// Discover once, before constructing any turbine, consensus, or production
 	// component. Gossip clients can discover a missing version internally, but
@@ -4008,69 +4002,53 @@ func downloadAndBuildFromSnapshot(ctx context.Context, rpcEndpoints []string, sn
 	return accountsDb, manifest, nil
 }
 
-// shouldKillExistingMithril reports whether startup stops the other Mithril
-// processes on the host. A normal run does, so a stale instance cannot hold
-// its ports and disk or double its traffic to the cluster. A backtest and an
-// offline replay (--offline) use no network and are benchmarks that are
-// expected to run beside other nodes, a live validator included, so they
-// leave every other process alone.
-func shouldKillExistingMithril(backtest, offline bool) bool {
+// Backtests and offline replays intentionally share a host with a live node.
+func shouldCheckOtherMithril(backtest, offline bool) bool {
 	return !backtest && !offline
 }
 
-// killExistingMithrilProcesses finds and kills any other running mithril processes.
-// This prevents zombie processes from accumulating and holding disk space.
-// Returns the number of processes killed.
-func killExistingMithrilProcesses() int {
-	myPID := os.Getpid()
-	myPPID := os.Getppid()
-
-	// Use pgrep to find mithril processes by executable name (not full command line)
-	// This avoids matching sudo or shell processes that have "mithril" in args
-	cmd := exec.Command("pgrep", "-x", "mithril")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	err := cmd.Run()
+// A name identifies a candidate, not its role or ownership. Never signal it.
+func checkOtherMithrilProcesses(run *cobra.Command) error {
+	pids, err := mithrilProcessIDs()
 	if err != nil {
-		// No processes found or pgrep not available
-		return 0
+		return fmt.Errorf("cannot check for another Mithril node; check process visibility before retrying: %w", err)
 	}
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	killed := 0
-
-	for _, line := range lines {
-		if line == "" {
+	for _, pid := range pids {
+		if pid == os.Getpid() {
 			continue
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(line))
-		if err != nil {
-			continue
-		}
-
-		// Don't kill ourselves or our parent (sudo)
-		if pid == myPID || pid == myPPID {
-			continue
-		}
-
-		// Try to kill the process
-		proc, err := os.FindProcess(pid)
-		if err != nil {
-			continue
-		}
-
-		// Send SIGKILL
-		if err := proc.Signal(syscall.SIGKILL); err == nil {
-			killed++
-		} else {
-			// A survivor competes for ports AND doubles our repair/gossip
-			// traffic against the cluster (peer-side rate limiting then
-			// throttles BOTH instances) — never skip one silently.
-			fmt.Printf("  ⚠ could not kill existing mithril process %d: %v — kill it manually before continuing\n", pid, err)
+		argv, readErr := mithrilProcessArgs(pid)
+		if err := checkOtherMithrilCommand(run, argv, readErr); err != nil {
+			return fmt.Errorf("Mithril PID %d: %w", pid, err)
 		}
 	}
+	return nil
+}
 
-	return killed
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+func checkOtherMithrilCommand(run *cobra.Command, argv []string, readErr error) error {
+	if processGone(readErr) {
+		return nil // Exited since enumeration; no signal or subsequent PID use.
+	}
+	if readErr != nil {
+		return fmt.Errorf("cannot read the command; inspect it before retrying: %w", readErr)
+	}
+	// Use the same command tree as startup; a flag value or an argument to
+	// `mcp` named `run` is not a node. Do not echo arguments: they may be secret.
+	if len(argv) >= 2 && filepath.Base(argv[0]) == "mithril" {
+		root := run.Root()
+		cmd, _, err := root.Find(argv[1:])
+		if err == nil && cmd != root {
+			if cmd == run {
+				return errors.New("another node run is present; verify its ownership and stop it explicitly before retrying")
+			}
+			return nil
+		}
+	}
+	return errors.New("cannot identify the command; inspect it before retrying")
 }
 
 // decodeRecentBlockhashes converts state.BlockhashEntry list to sealevel.SysvarRecentBlockhashes
