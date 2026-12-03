@@ -347,6 +347,7 @@ func (bs *BlockSource) runTurbineStream() {
 		receiver := turbine.NewUDPReceiver(bs.turbineBindAddr)
 		receiver.SetLeaderForSlot(bs.leaderForSlot)
 		receiver.SetShredVersion(bs.turbineShredVersion)
+		receiver.SetShredFeatures(bs.shredFeaturesAt)
 		receiver.SetFirstShredSink(bs.alpenglowFirstShredSink)
 		if bs.shredSpoolDir != "" {
 			if spool, serr := turbine.OpenShredSpool(bs.shredSpoolDir, shredSpoolMaxBytes); serr != nil {

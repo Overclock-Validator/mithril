@@ -50,7 +50,11 @@ func (a *SlotAssembler) authenticateRecoveredFEC(f *fecState, shards [][]byte, r
 	}
 	dataCount := int(f.layout.dataShreds)
 	data := scratch.shredsByIndex(dataCount)
+	features := a.shredFeaturesForSlot(f.slot)
 	for _, s := range recovered {
+		if err := features.validate(s); err != nil {
+			return err
+		}
 		// Chained root and retransmitter signature are outside the erasure region.
 		// Copy the template suffix now, then replace its proof after authenticating.
 		copy(s.Payload[shredSignatureSize+f.layout.shardSize:], code.Payload[codingHeaderSize+f.layout.shardSize:])

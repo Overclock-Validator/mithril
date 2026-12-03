@@ -110,6 +110,9 @@ var LoaderV3MinimumExtendProgramSize = newGate("LoaderV3MinimumExtendProgramSize
 var LoaderV3ProgramDataSizeFloor = newGate("LoaderV3ProgramDataSizeFloor", "8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1")
 var EnableSha512Syscall = newGate("EnableSha512Syscall", "s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh")
 
+var EnforceFixedFECSet = newGate("EnforceFixedFECSet", "fixfecLZYMfkGzwq6NJA11Yw6KYztzXiK9QcL3K78in")
+var EnforceCorrectProofSize = newGate("EnforceCorrectProofSize", "turbzzBJLGMJJikLvgCCJu9e1hTmfxwarrbLndYAsK5")
+
 var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnablePartitionedEpochReward, EnablePartitionedEpochRewardsSuperfeature,
 	LastRestartSlotSysvar, Libsecp256k1FailOnBadCount, Libsecp256k1FailOnBadCount2, EnableBpfLoaderSetAuthorityCheckedIx,
 	LoosenCpiSizeRestriction, IncreaseTxAccountLockLimit, VoteStateAddVoteLatency, AllowCommissionDecreaseAtAnyTime,
@@ -133,4 +136,4 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	RelaxProgramdataAccountCheckMigration, ReplaceSplTokenWithPToken, CreateAccountAllowPrefund,
 	RemoveSimpleVoteFromCostModel, DisableZkElgamalProofProgram, ReenableZkElgamalProofProgram, AltBn128LittleEndian, EnableAltBn128G2Syscalls,
 	EnableBls12_381Syscall, UpgradeBpfStakeProgramToV5, DelayCommissionUpdates, ValidateChainedBlockId, DiscardUnexpectedDataCompleteShreds, LoaderV3MinimumExtendProgramSize,
-	LoaderV3ProgramDataSizeFloor, EnableSha512Syscall}
+	LoaderV3ProgramDataSizeFloor, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize}

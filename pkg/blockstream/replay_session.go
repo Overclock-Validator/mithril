@@ -27,6 +27,8 @@ func (s *ReplaySession) Acquire(opts *BlockSourceOpts) (*BlockSource, bool, erro
 		if err := s.source.resetReplayAnchor(opts.StartSlot, opts.InitialAlpenglowBlockID, opts.HasInitialAlpenglowBlockID); err != nil {
 			return nil, false, err
 		}
+		shredFeatures := opts.TurbineShredFeatures
+		s.source.turbineShredFeatures.Store(&shredFeatures)
 		return s.source, true, nil
 	}
 	if s.source != nil {

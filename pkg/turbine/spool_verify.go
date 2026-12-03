@@ -9,8 +9,8 @@ import "fmt"
 // verification per FEC set (results are cached per Merkle root).
 var VerifySpooledShreds bool
 
-// OnSpooledShredRejected, when set, hears about every spooled shred that fails
-// the check. The shred is not assembled, so its slot cannot complete.
+// OnSpooledShredRejected, when set, receives each rejection by a shred feature
+// rule or the optional leader-signature check.
 var OnSpooledShredRejected func(slot uint64, err error)
 
 // verifySpooledShred checks one hydrated shred against its slot leader.
