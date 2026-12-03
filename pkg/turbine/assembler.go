@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/block"
@@ -45,6 +46,7 @@ const (
 
 type SlotAssembler struct {
 	mu                  sync.Mutex
+	shredFeatures       atomic.Pointer[func(slot uint64) ShredFeatures]
 	slots               map[uint64]*slotState
 	completedSlots      map[uint64]struct{}
 	knownBlockIDs       map[uint64]solana.Hash

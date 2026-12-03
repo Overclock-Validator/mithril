@@ -68,8 +68,10 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 				panic(err)
 			}
 
-			acct.Data = newFeatureAcctBytes
-			modifiedAccts = append(modifiedAccts, acct)
+			// The AccountsDB may retain this account in its parent-state cache.
+			activatedAcct := *acct
+			activatedAcct.Data = newFeatureAcctBytes
+			modifiedAccts = append(modifiedAccts, &activatedAcct)
 			f.EnableFeature(featureGate, slot)
 
 			mlog.Log.Infof("Activated new feature %s at slot %d", featureGate.Name, slot)

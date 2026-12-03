@@ -44,6 +44,7 @@ type BlockSourceOpts struct {
 	TurbineGossipBindAddr   string
 	TurbineAdvertisedIP     string
 	TurbineShredVersion     uint16
+	TurbineShredFeatures    func(slot uint64) turbine.ShredFeatures
 	TurbineAlpenglowAddr    string
 	// Enables Alpenglow/Votor block-id hints for the Turbine assembler. Classic
 	// Solana clusters leave this off even when blocks are sourced from Turbine.
@@ -437,6 +438,7 @@ type BlockSource struct {
 	turbineGossipBindAddr        string
 	turbineAdvertisedIP          string
 	turbineShredVersion          uint16
+	turbineShredFeatures         atomic.Pointer[func(slot uint64) turbine.ShredFeatures]
 	turbineAlpenglowAddr         string
 	turbineAlpenglowBlockIDHints bool
 	turbineIdentity              *identity.Holder
@@ -896,7 +898,16 @@ func NewBlockSource(opts *BlockSourceOpts) *BlockSource {
 		bs.repairCatchupPending.Store(true)
 	}
 
+	shredFeatures := opts.TurbineShredFeatures
+	bs.turbineShredFeatures.Store(&shredFeatures)
 	return bs
+}
+
+func (bs *BlockSource) shredFeaturesAt(slot uint64) turbine.ShredFeatures {
+	if lookup := bs.turbineShredFeatures.Load(); lookup != nil && *lookup != nil {
+		return (*lookup)(slot)
+	}
+	return turbine.ShredFeatures{}
 }
 
 func (bs *BlockSource) SetKnownAlpenglowBlockID(slot uint64, blockID solana.Hash) {

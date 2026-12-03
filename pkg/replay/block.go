@@ -1985,6 +1985,13 @@ func ReplayBlocks(
 			statusCheckpoint = rootedCtx.TransactionStatusCheckpoint
 		}
 	}
+	var shredFeatures rootedShredFeatures
+	if useTurbine {
+		if err := shredFeatures.refresh(acctsDb, epochSchedule, expectedStatusRoot); err != nil {
+			result.Error = err
+			return result
+		}
+	}
 	transactionStatuses, err := loadTransactionStatusCacheForReplay(
 		acctsDbPath,
 		expectedStatusRoot,
@@ -2301,6 +2308,11 @@ func ReplayBlocks(
 		mithrilState.LastRootedSlot = promotedThrough
 		mithrilState.LastRootedBankhash = rootedCtx.Bankhash
 		mithrilState.LastRootedContext = rootedCtx
+		if useTurbine {
+			if err := shredFeatures.refresh(acctsDb, epochSchedule, promotedThrough); err != nil {
+				mlog.Log.Warnf("Turbine shred rules still use the previous root: %v", err)
+			}
+		}
 		if rewardPublisher != nil {
 			if err := rewardPublisher.SetRootedEpochRewardsSlot(promotedThrough); err != nil {
 				mlog.Log.Errorf("failed to advance rooted epoch rewards through slot %d: %v", promotedThrough, err)
@@ -2556,6 +2568,7 @@ func ReplayBlocks(
 			TurbineGossipBindAddr:   turbineGossipBindAddr,
 			TurbineAdvertisedIP:     turbineAdvertisedIP,
 			TurbineShredVersion:     turbineShredVersion,
+			TurbineShredFeatures:    shredFeatures.atSlot,
 			// Votor QUIC socket to advertise in CRDS and the gossip identity —
 			// without these the observer socket is never advertised
 			// (gossip logs alpenglow=disabled) and a configured validator
@@ -2666,6 +2679,15 @@ func ReplayBlocks(
 			mlog.Log.Infof("turbine prewarm handover: %d blocks collected during boot (%d dropped over capacity)", len(prewarmBlocks), prewarmDropped)
 		}
 	}
+	// Boot-time prewarm can run before AccountsDB is available. Rehydrate
+	// gated slots from its shared spool through the rooted shred checks.
+	opts.PrewarmBlocks = slices.DeleteFunc(opts.PrewarmBlocks, func(block *b.Block) bool {
+		if block == nil {
+			return false
+		}
+		policy := shredFeatures.atSlot(block.Slot)
+		return policy.EnforceFixedFECSet || policy.EnforceCorrectProofSize
+	})
 
 	var blockStream *blockstream.BlockSource
 	var reception *blockstream.ReplaySession

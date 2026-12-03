@@ -157,6 +157,17 @@ func (r *UDPReceiver) SetShredVersion(version uint16) {
 	r.shredVersion = version
 }
 
+// SetShredFeatures selects the wire validation rules for each shred's slot.
+// The callback may be replaced while the receiver is running. It must support
+// concurrent calls from the network and spool readers.
+func (r *UDPReceiver) SetShredFeatures(features func(slot uint64) ShredFeatures) {
+	if features == nil {
+		r.assembler.shredFeatures.Store(nil)
+		return
+	}
+	r.assembler.shredFeatures.Store(&features)
+}
+
 // SetRetransmit configures the receiver as a Turbine relay. It must be called
 // before Run and requires a leader lookup so the receiver can authenticate the
 // leader before the retransmitter validates the upstream hop.
@@ -832,6 +843,9 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 		return true
 	}
 	shred, err := ParseShred(packet)
+	if err == nil {
+		err = r.assembler.shredFeaturesForSlot(shred.Slot).validate(shred)
+	}
 	if err != nil {
 		if errors.Is(err, ErrCodingShredIgnored) {
 			r.codingShreds.Add(1)
@@ -1154,6 +1168,13 @@ func (r *UDPReceiver) hydrateSlot(slot uint64) (*slotCompletionWork, bool) {
 func (r *UDPReceiver) hydratePacket(slot uint64, pkt []byte) *slotCompletionWork {
 	shred, err := ParseShred(pkt)
 	if err != nil {
+		return nil
+	}
+	if err := r.assembler.shredFeaturesForSlot(shred.Slot).validate(shred); err != nil {
+		r.parseErrors.Add(1)
+		if hook := OnSpooledShredRejected; hook != nil {
+			hook(slot, err)
+		}
 		return nil
 	}
 	if VerifySpooledShreds {
