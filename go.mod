@@ -35,15 +35,15 @@ require (
 	github.com/klauspost/reedsolomon v1.14.0
 	github.com/maypok86/otter/v2 v2.4.0
 	github.com/minio/sha256-simd v1.0.1
-	github.com/modelcontextprotocol/go-sdk v1.6.1
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/mr-tron/base58 v1.2.0
 	github.com/nixberg/chacha-rng-go v0.1.0
 	github.com/panjf2000/ants/v2 v2.10.0
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/pierrec/lz4/v4 v4.1.22
 	github.com/prometheus/client_golang v1.20.4
-	github.com/prometheus/common v0.67.4
 	github.com/prometheus/client_model v0.6.2 // Indirect dependency
+	github.com/prometheus/common v0.67.4
 	github.com/quic-go/quic-go v0.59.1
 	github.com/rpcpool/yellowstone-grpc/examples/golang v0.0.0-20250409203454-bb3a44a2f723
 	github.com/samber/lo v1.49.1
@@ -59,10 +59,10 @@ require (
 	golang.org/x/crypto v0.47.0
 	golang.org/x/exp v0.0.0-20260112195511-716be5621a96
 	golang.org/x/net v0.49.0
-	golang.org/x/sync v0.19.0
+	golang.org/x/sync v0.20.0
 	golang.org/x/sys v0.41.0
 	golang.org/x/term v0.39.0
-	golang.org/x/time v0.11.0
+	golang.org/x/time v0.15.0
 	google.golang.org/grpc v1.80.0
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1

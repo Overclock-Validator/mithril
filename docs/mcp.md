@@ -133,7 +133,7 @@ equal positions are `not_comparable`, and diagnosis marks the cross-check
 
 ## Agent instructions
 
-Mithril sends usage guidance during MCP initialization, so a project rule is
+Mithril returns usage guidance through MCP discovery or legacy initialization, so a project rule is
 not required. To pin the same workflow in a repository, add this to
 `AGENTS.md`, `CLAUDE.md`, or your client's project instructions:
 

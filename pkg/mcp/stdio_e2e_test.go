@@ -158,7 +158,7 @@ custom_metric{source="https://metrics.invalid/%s?api-key=label-value"} 1
 		case "getEpochInfo":
 			result = map[string]any{
 				"absoluteSlot": stdioE2ESlot, "blockHeight": uint64(800), "epoch": uint64(7),
-				"slotIndex": uint64(20), "slotsInEpoch": uint64(100), "transactionCount": uint64(12_345),
+				"slotIndex": uint64(20), "slotsInEpoch": uint64(100), "transactionCount": uint64(9_007_199_254_740_993),
 			}
 		case "getBankHash":
 			if len(request.Params) != 1 || string(request.Params[0]) != "500" {
@@ -387,7 +387,7 @@ func stdioE2EToolCases() map[string]stdioE2EToolCase {
 		"mithril_mcp_info":             {arguments: map[string]any{}, expectedText: []string{`"server_version":"` + serverVersion + `"`, `"profile":"diagnostic"`, `"max_concurrent":64`, `"rate_burst":128`, `"max_input_frame_bytes":65536`, `"input_frames_per_second":1000`, `"input_frame_burst":128`, `"reference_rpc_configured":true`}},
 		"mithril_scrape_metrics":       {arguments: map[string]any{"include_raw": true}, expectedText: []string{`"slot":500`, `"epoch":7`, `"raw":`, "[REDACTED]"}},
 		"mithril_metric":               {arguments: map[string]any{"metric": "slot"}, expectedText: []string{`"metric":"slot"`, `"value":500`}},
-		"mithril_get_slot_info":        {arguments: map[string]any{}, expectedText: []string{`"absolute_slot":500`, `"block_height":800`, `"epoch":7`}},
+		"mithril_get_slot_info":        {arguments: map[string]any{}, expectedText: []string{`"absolute_slot":500`, `"block_height":800`, `"epoch":7`, `"transaction_count":9007199254740993`}},
 		"mithril_get_bank_hash":        {arguments: map[string]any{"slot": stdioE2ESlot}, expectedText: []string{`"slot":500`, `"bank_hash":"` + testHash + `"`}},
 		"mithril_get_latest_blockhash": {arguments: map[string]any{}, expectedText: []string{`"slot":500`, `"last_valid_block_height":900`, `"status":"ready"`, `"consistency":"node_reported_non_atomic"`, `"finality":"local_unfinalized"`}},
 		"mithril_get_block_height":     {arguments: map[string]any{}, expectedText: []string{`"block_height":800`, `"finality":"local_unfinalized"`}},
@@ -408,6 +408,12 @@ func stdioE2EToolCases() map[string]stdioE2EToolCase {
 }
 
 func TestMCPStdioSubprocessE2E(t *testing.T) {
+	for _, version := range []string{"2025-11-25", "2026-07-28"} {
+		t.Run(version, func(t *testing.T) { testStdioRoundTrip(t, version) })
+	}
+}
+
+func testStdioRoundTrip(t *testing.T, version string) {
 	fixture := newStdioE2EFixture(t)
 	executable, err := os.Executable()
 	if err != nil {
@@ -422,7 +428,7 @@ func TestMCPStdioSubprocessE2E(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "mithril-stdio-e2e", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcpsdk.CommandTransport{Command: cmd, TerminateDuration: 5 * time.Second}, nil)
+	session, err := client.Connect(ctx, &mcpsdk.CommandTransport{Command: cmd, TerminateDuration: 5 * time.Second}, &mcpsdk.ClientSessionOptions{ProtocolVersion: version})
 	if err != nil {
 		t.Fatalf("connect to stdio subprocess: %v; stderr=%s", err, telemetry.String())
 	}
@@ -437,8 +443,8 @@ func TestMCPStdioSubprocessE2E(t *testing.T) {
 	if initialized == nil || initialized.ServerInfo == nil || initialized.ServerInfo.Name != "mithril" {
 		t.Fatalf("unexpected initialize result: %+v", initialized)
 	}
-	if initialized.ProtocolVersion != "2025-11-25" || initialized.Capabilities == nil || initialized.Capabilities.Tools == nil {
-		t.Fatalf("initialize did not advertise tool capability: %+v", initialized)
+	if initialized.ProtocolVersion != version || initialized.Capabilities == nil || initialized.Capabilities.Tools == nil {
+		t.Fatalf("unexpected negotiated protocol or tool capability: %+v", initialized)
 	}
 	if !strings.Contains(initialized.Instructions, `"diagnostic"`) {
 		t.Errorf("initialize instructions do not identify diagnostic profile: %q", initialized.Instructions)
@@ -447,6 +453,10 @@ func TestMCPStdioSubprocessE2E(t *testing.T) {
 	listed, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("list tools over stdio: %v", err)
+	}
+	// Discovery-era replies identify their server; legacy sessions do not.
+	if _, hasInfo := listed.Meta[mcpsdk.MetaKeyServerInfo]; hasInfo != (version == "2026-07-28") {
+		t.Errorf("server metadata present=%t under %s", hasInfo, version)
 	}
 	if listed.NextCursor != "" {
 		t.Errorf("unexpected tools pagination cursor %q", listed.NextCursor)
@@ -485,9 +495,16 @@ func TestMCPStdioSubprocessE2E(t *testing.T) {
 			if strings.TrimSpace(text) == "" || result.StructuredContent == nil {
 				t.Fatalf("tool did not return both text and structured content: %+v", result)
 			}
+			structured, err := json.Marshal(result.StructuredContent)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, fragment := range toolCase.expectedText {
 				if !strings.Contains(text, fragment) {
-					t.Errorf("result missing %q: %s", fragment, text)
+					t.Errorf("text result missing %q: %s", fragment, text)
+				}
+				if !bytes.Contains(structured, []byte(fragment)) {
+					t.Errorf("structured result missing %q: %s", fragment, structured)
 				}
 			}
 			encoded, marshalErr := json.Marshal(result)
