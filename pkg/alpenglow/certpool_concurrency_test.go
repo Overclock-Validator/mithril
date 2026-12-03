@@ -98,6 +98,49 @@ func TestCertPoolOffLockPruningDiscardsInFlightResults(t *testing.T) {
 	}
 }
 
+func TestCertPoolRetainsInFlightRewardVotesAcrossRoot(t *testing.T) {
+	pool, _, keys, emitted := newTestPool(t)
+	pool.cfg.RewardVoteRetainSlots = 8
+	seen := make(chan VerifiedVote, 8)
+	pool.SetVerifiedVoteSink(func(v VerifiedVote) { seen <- v })
+	vote := NewSkipVote(500)
+	first := VoteMessage{Vote: vote, Rank: 0, Signature: signTestVote(t, vote, keys[0])}
+	second := VoteMessage{Vote: vote, Rank: 1, Signature: signTestVote(t, vote, keys[1])}
+	// These ranks have 70% of stake together, enough for a live skip certificate.
+	release, owner := parkCertPoolVerification(t, pool, first)
+	waitCertPoolCall(t, certPoolAsync(func() { pool.AddVote(second) }))
+	waitCertPoolCall(t, certPoolAsync(func() { pool.ObserveFloor(vote.Slot) }))
+	if got := pool.Snapshot(); got.Floor != vote.Slot || got.PendingTotal != 2 || len(seen) != 0 {
+		t.Fatalf("root lost in-flight candidates or published an unverified vote: %+v, published=%d", got, len(seen))
+	}
+
+	release()
+	waitCertPoolCall(t, owner)
+	waitCertPoolCall(t, certPoolAsync(func() { pool.FlushRewardVotes(vote.Slot) }))
+	if len(seen) != 2 {
+		t.Fatalf("rooted reward votes published = %d, want 2", len(seen))
+	}
+	want := map[VoteMessageKey]bool{first.Key(): true, second.Key(): true}
+	for range 2 {
+		verified := <-seen
+		key := verified.Message.Key()
+		if !want[key] {
+			t.Fatalf("unexpected or duplicate verified vote: %+v", key)
+		}
+		delete(want, key)
+		if _, ok := verified.VerifiedSignature(); !ok {
+			t.Fatal("rooted reward vote lost its authenticated signature")
+		}
+	}
+	stakes, ok := pool.VerifiedVotorStakes(vote.Slot)
+	if !ok || stakes.Skip != 0 || len(*emitted) != 0 {
+		t.Fatalf("rooted votes affected consensus: stakes=%+v known=%t certificates=%d", stakes, ok, len(*emitted))
+	}
+	if got := pool.Snapshot(); got.PendingTotal != 0 || got.CertsEmitted != 0 {
+		t.Fatalf("rooted vote verification left pending work or emitted a certificate: %+v", got)
+	}
+}
+
 func TestCertPoolOffLockBindingChangeDiscardsResults(t *testing.T) {
 	for _, kind := range []string{"validator-set", "epoch-lookup"} {
 		t.Run(kind, func(t *testing.T) {

@@ -98,6 +98,11 @@ func (t VoteType) Valid() bool {
 	}
 }
 
+// IsRewardVote reports whether a vote can contribute to a reward certificate.
+func (t VoteType) IsRewardVote() bool {
+	return t == VoteTypeNotarize || t == VoteTypeSkip
+}
+
 type Vote struct {
 	Type      VoteType    `json:"type"`
 	Slot      uint64      `json:"slot"`
