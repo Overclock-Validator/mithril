@@ -23,8 +23,10 @@ make build
 codex mcp list
 ```
 
-The setup command records the binary's absolute path, so Codex can launch it
-from any directory.
+Setup leaves a matching entry and its custom settings alone. If a different
+`mithril` entry exists, edit it in Codex. Setup records the binary's absolute
+path. After a Nix upgrade, update the entry if that path changes, or point
+your client at the stable path in your Nix profile.
 
 ### Claude Code
 
@@ -58,6 +60,8 @@ Run `./mithril mcp config`, then put its output under `mcpServers.mithril` in
 ```bash
 ./mithril mcp setup vscode
 ```
+
+Review the command and arguments in VS Code before choosing **Install**.
 
 For a workspace-specific setup, run `./mithril mcp config`, then put its output
 under `servers.mithril` in `.vscode/mcp.json`:
@@ -138,9 +142,14 @@ or different genesis hash. You can still inspect the file with
 `mithril_read_shutdown_state`. Replay statistics also remain readable as
 history. For a current replay verdict, diagnosis needs a file updated within
 the past minute and at least 20 complete samples from the end of the file with
-ordered completion times in that minute. It examines at most 100 entries. The full
-window remains available as `replay_stats`; `recent_replay_stats` shows what
-was used for the verdict.
+ordered completion times in that minute. It scans up to 8 MiB from the end
+and keeps up to 100 matching records. The full window remains available as
+`replay_stats`; `recent_replay_stats` shows what was used for the verdict.
+
+`mithril_read_divergence` scans legacy bank-hash mismatch files. An empty
+scan does not establish that the active database is healthy.
+`mithril_read_rewards` compares calculated voting rewards with the recorded
+RPC list. A match does not verify payouts.
 
 With a reference RPC configured, `mithril_cross_check_slot` reports two
 independent observations: Mithril's unfinalized replay position (which may
