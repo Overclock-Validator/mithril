@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -621,7 +623,14 @@ func TestSetupCommandAddsPortableCodexServer(t *testing.T) {
 
 	var gotExecutable string
 	var got []string
-	runMCPClient = func(_ *cobra.Command, executable string, args []string) error {
+	list := "[]"
+	adds := 0
+	runMCPClient = func(cmd *cobra.Command, executable string, args []string) error {
+		if executable == "codex" && reflect.DeepEqual(args, []string{"mcp", "list", "--json"}) {
+			_, err := io.WriteString(cmd.OutOrStdout(), list)
+			return err
+		}
+		adds++
 		gotExecutable = executable
 		got = append([]string(nil), args...)
 		return nil
@@ -633,6 +642,21 @@ func TestSetupCommandAddsPortableCodexServer(t *testing.T) {
 	want := []string{"mcp", "add", "mithril", "--", "/opt/mithril", "mcp"}
 	if gotExecutable != "codex" || strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("codex arguments = %#v, want %#v", got, want)
+	}
+	for _, tc := range []struct {
+		list    string
+		wantErr bool
+	}{
+		{`[{"name":"mithril","enabled":false,"transport":{"type":"stdio","command":"/opt/mithril","args":["mcp"],"env":{"EXTRA":"keep"}},"startup_timeout_sec":73}]`, false},
+		{`[{"name":"mithril","transport":{"type":"stdio","command":"/other","args":[]}}]`, true},
+		{`[{}]`, true},
+		{`null`, true},
+		{"invalid", true},
+	} {
+		list = tc.list
+		if err := cmd.RunE(&cmd, []string{"codex"}); (err != nil) != tc.wantErr || adds != 1 {
+			t.Errorf("existing or unreadable registration: err = %v, add calls = %d", err, adds)
+		}
 	}
 	if err := cmd.RunE(&cmd, []string{"cursor"}); err == nil || !strings.Contains(err.Error(), "supported clients: codex, claude, or vscode") {
 		t.Fatalf("unsupported client error = %v", err)
@@ -677,14 +701,15 @@ func TestSetupCommandAddsPortableClaudeServer(t *testing.T) {
 	}
 }
 
-func TestSetupCommandAddsPortableVSCodeServer(t *testing.T) {
+func TestSetupCommandOpensVSCodeInstallReview(t *testing.T) {
 	originalExecutable := currentExecutable
 	originalRun := runMCPClient
 	t.Cleanup(func() {
 		currentExecutable = originalExecutable
 		runMCPClient = originalRun
 	})
-	currentExecutable = func() (string, error) { return "/opt/mithril", nil }
+	const bin = "/opt/Mithril + node/mithril"
+	currentExecutable = func() (string, error) { return bin, nil }
 	setConfigFileForTest(t, "")
 	setRemoteConfigFlagsForTest(t, "", "", "")
 
@@ -699,18 +724,22 @@ func TestSetupCommandAddsPortableVSCodeServer(t *testing.T) {
 	if err := cmd.RunE(&cmd, []string{"vscode"}); err != nil {
 		t.Fatal(err)
 	}
-	if gotExecutable != "code" || len(got) != 2 || got[0] != "--add-mcp" {
+	if gotExecutable != "code" || len(got) != 2 || got[0] != "--open-url" || !strings.HasPrefix(got[1], "vscode:mcp/install?") {
 		t.Fatalf("VS Code arguments = %#v", got)
+	}
+	payload, err := url.PathUnescape(strings.TrimPrefix(got[1], "vscode:mcp/install?"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	var entry struct {
 		Name    string   `json:"name"`
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
 	}
-	if err := json.Unmarshal([]byte(got[1]), &entry); err != nil {
+	if err := json.Unmarshal([]byte(payload), &entry); err != nil {
 		t.Fatalf("decode VS Code config: %v", err)
 	}
-	if entry.Name != "mithril" || entry.Command != "/opt/mithril" || strings.Join(entry.Args, " ") != "mcp" {
+	if entry.Name != "mithril" || entry.Command != bin || strings.Join(entry.Args, " ") != "mcp" {
 		t.Fatalf("VS Code config = %#v", entry)
 	}
 }
@@ -938,6 +967,9 @@ func TestDurableExecutablePathRejectsGoRun(t *testing.T) {
 	got, err := durableExecutablePath("/opt/mithril")
 	if err != nil || got != "/opt/mithril" {
 		t.Fatalf("durableExecutablePath = %q, %v", got, err)
+	}
+	if _, err := durableExecutablePath("/opt/go-builder/bin/mithril"); err != nil {
+		t.Fatalf("durable install directory was mistaken for a temporary Go binary: %v", err)
 	}
 }
 

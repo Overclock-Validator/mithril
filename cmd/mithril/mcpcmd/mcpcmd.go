@@ -2,13 +2,18 @@
 package mcpcmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -145,6 +150,39 @@ var runMCPClient = func(cmd *cobra.Command, executable string, args []string) er
 	return nil
 }
 
+// codexHasEntry checks the client's effective registrations before invoking its
+// add command, which replaces all settings for an existing name.
+func codexHasEntry(cmd *cobra.Command, want stdioConfigEntry) (bool, error) {
+	var out bytes.Buffer
+	probe := &cobra.Command{}
+	probe.SetContext(cmd.Context())
+	probe.SetOut(&out)
+	probe.SetErr(io.Discard)
+	if err := runMCPClient(probe, "codex", []string{"mcp", "list", "--json"}); err != nil {
+		return false, fmt.Errorf("cannot check existing Codex MCP servers: %w", err)
+	}
+	var servers []struct {
+		Name      string           `json:"name"`
+		Transport stdioConfigEntry `json:"transport"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &servers); err != nil || servers == nil {
+		return false, errors.New("unrecognized Codex MCP server list; no settings changed")
+	}
+	for _, server := range servers {
+		if server.Name == "" {
+			return false, errors.New("unnamed entry in Codex MCP server list; no settings changed")
+		}
+		if server.Name == "mithril" {
+			tr := server.Transport
+			if tr.Type == want.Type && tr.Command == want.Command && slices.Equal(tr.Args, want.Args) {
+				return true, nil
+			}
+			return false, errors.New("a different mithril entry already exists in Codex; edit it in Codex to keep its settings")
+		}
+	}
+	return false, nil
+}
+
 var setupCmd = cobra.Command{
 	Use:           "setup CLIENT",
 	Short:         "Add Mithril MCP to Codex, Claude Code, or VS Code",
@@ -160,6 +198,9 @@ var setupCmd = cobra.Command{
 			return err
 		}
 		if args[0] == "codex" {
+			if exists, err := codexHasEntry(cmd, entry); err != nil || exists {
+				return err
+			}
 			clientArgs := []string{"mcp", "add", "mithril", "--", entry.Command}
 			return runMCPClient(cmd, "codex", append(clientArgs, entry.Args...))
 		}
@@ -178,7 +219,8 @@ var setupCmd = cobra.Command{
 		if err != nil {
 			return fmt.Errorf("encode VS Code MCP config: %w", err)
 		}
-		return runMCPClient(cmd, "code", []string{"--add-mcp", string(configJSON)})
+		installURL := "vscode:mcp/install?" + strings.ReplaceAll(url.QueryEscape(string(configJSON)), "+", "%20")
+		return runMCPClient(cmd, "code", []string{"--open-url", installURL})
 	},
 }
 
@@ -191,12 +233,14 @@ var (
 
 var currentExecutable = os.Executable
 
+var goBuildDir = regexp.MustCompile(`(?:^|/)go-build[0-9]*/`)
+
 func durableExecutablePath(raw string) (string, error) {
 	executable, err := filepath.Abs(raw)
 	if err != nil {
 		return "", fmt.Errorf("resolve Mithril executable path: %w", err)
 	}
-	if strings.Contains(filepath.ToSlash(executable), "/go-build") || pathWithinConfiguredGoCache(executable) {
+	if goBuildDir.MatchString(filepath.ToSlash(executable)) || pathWithinConfiguredGoCache(executable) {
 		return "", errors.New("cannot configure an ephemeral 'go run' binary; build or install Mithril first")
 	}
 	return executable, nil
