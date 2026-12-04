@@ -1442,10 +1442,6 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 	return normalizeProgramRunErr(runErr)
 }
 
-func executeProgramFromBytes(execCtx *ExecutionCtx, programAddr solana.PublicKey, programData []byte) error {
-	return executeProgramFromSource(execCtx, programAddr, programData, false)
-}
-
 func executeProgramFromSource(execCtx *ExecutionCtx, programAddr solana.PublicKey, programData []byte, immutable bool) error {
 	start := time.Now()
 	syscallRegistry := executionSyscalls(execCtx)

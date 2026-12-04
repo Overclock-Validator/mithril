@@ -22,9 +22,11 @@ var nonMigratingBuiltins = map[solana.PublicKey]bool{
 	a.BpfLoaderUpgradeableAddr: true,
 	a.BpfLoader2Addr:           true,
 	a.BpfLoaderDeprecatedAddr:  true,
-	a.LoaderV4Addr:             true,
-	a.Secp256kPrecompileAddr:   true,
-	a.Ed25519PrecompileAddr:    true,
+	// Loader v4 is gone, but its place in the default compute limits is not:
+	// removing it would break consensus with Agave, which keeps it too.
+	a.LoaderV4Addr:           true,
+	a.Secp256kPrecompileAddr: true,
+	a.Ed25519PrecompileAddr:  true,
 }
 
 func IsNonMigratingBuiltinProgram(pubkey solana.PublicKey) bool {

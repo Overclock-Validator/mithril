@@ -39,7 +39,7 @@ var NewReservedAcctsSet = map[solana.PublicKey]struct{}{
 	a.AddressLookupTableAddr:    {},
 	a.ComputeBudgetProgramAddr:  {},
 	a.Ed25519PrecompileAddr:     {},
-	a.LoaderV4Addr:              {},
+	a.LoaderV4Addr:              {}, // reserved although loader v4 was abandoned, as in Agave
 	a.Secp256kPrecompileAddr:    {},
 	a.ZkElgamalProofProgramAddr: {},
 	a.ZkTokenProofProgramAddr:   {},

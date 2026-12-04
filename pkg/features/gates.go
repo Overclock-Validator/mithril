@@ -52,7 +52,6 @@ var MaskOutRentEpochInVmSerialization = newGate("MaskOutRentEpochInVmSerializati
 var RemoveAccountsExecutableFlagChecks = newGate("RemoveAccountsExecutableFlagchecks", "FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM")
 var AccountsLtHash = newGate("AccountsLtHash", "LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq")
 var RemoveAccountsDeltaHash = newGate("RemoveAccountsDeltaHash", "LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz")
-var EnableLoaderV4 = newGate("EnableLoaderV4", "2aQJYqER2aKyb3cZw22v4SL2xMX7vwXBRWfvS4pTrtED")
 var EnableSbpfV1DeploymentAndExecution = newGate("EnableSbpfV1DeploymentAndExecution", "JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG")
 var EnableSbpfV2DeploymentAndExecution = newGate("EnableSbpfV2DeploymentAndExecution", "F6UVKh1ujTEFK3en2SyAL3cdVnqko1FVEXWhmdLRu6WP")
 var EnableSbpfV3DeploymentAndExecution = newGate("EnableSbpfV3DeploymentAndExecution", "5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC")
@@ -126,7 +125,7 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	AddNewReservedAccountKeys, EnableSecp256r1Precompile, FixAltBn128MultiplicationInputLength, EnableTowerSyncIx, SkipRentRewrites,
 	FullInflationVote, FullInflationEnable, FullInflationDevnetAndTestnet, PicoInflation, DisableAccountLoaderSpecialCase, EnableGetEpochStakeSyscall,
 	ReserveMinimalCUsForBuiltinInstructions, RelaxIntraBatchAccountLocks, MaskOutRentEpochInVmSerialization, RemoveAccountsExecutableFlagChecks,
-	AccountsLtHash, RemoveAccountsDeltaHash, EnableLoaderV4, EnableSbpfV1DeploymentAndExecution, EnableSbpfV2DeploymentAndExecution,
+	AccountsLtHash, RemoveAccountsDeltaHash, EnableSbpfV1DeploymentAndExecution, EnableSbpfV2DeploymentAndExecution,
 	EnableSbpfV3DeploymentAndExecution, DisableSbpfV0Execution, ReenableSbpfV0Execution, FormalizeLoadedTransactionDataSize,
 	EnableTxV1, DefineLtdsFeeOnlySemantics, RelaxPostExecMinBalanceCheck, RelaxFeePayerConstraint, RaiseBlockLimitsTo100m, Alpenglow, AlpenglowDevContext,
 	ValidatorAdmissionTicket, ReduceSlotTimeTo350ms, ReduceSlotTimeTo300ms, ReduceSlotTimeTo250ms, ReduceSlotTimeTo200ms, IncreaseCpiAccountInfoLimit,

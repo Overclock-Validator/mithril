@@ -316,6 +316,8 @@ func (accum *loadedAcctSizeAccumulatorSimd186) programDataLen(key solana.PublicK
 	return uint64(len(acct.Data)), true
 }
 
+// isLoaderAcct includes the abandoned loader v4, as Agave's PROGRAM_OWNERS
+// does: calling a program it owns fails the instruction, not the load.
 func isLoaderAcct(owner solana.PublicKey) bool {
 	return owner == addresses.BpfLoaderUpgradeableAddr ||
 		owner == addresses.BpfLoader2Addr ||

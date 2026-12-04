@@ -57,16 +57,17 @@ func TestWarmCacheCannotBypassDeploymentSlot(t *testing.T) {
 	require.ErrorIs(t, err, InstrErrInvalidAccountData)
 }
 
-func TestWarmCacheCannotBypassLoaderV4Retraction(t *testing.T) {
+// A program owned by the abandoned loader v4 never runs, cached or not.
+func TestLoaderV4ProgramIsUnsupported(t *testing.T) {
 	key := benchPubkey(82)
-	state := LoaderV4State{Slot: 99, Status: LoaderV4StatusRetracted}
-	program := accounts.Account{Key: key, Owner: a.LoaderV4Addr, Executable: true, Lamports: 10000000, Data: state.Marshal()}
+	program := accounts.Account{Key: key, Owner: a.LoaderV4Addr, Executable: true, Lamports: 10000000, Data: make([]byte, 256)}
 	tx := NewTransactionAccounts([]accounts.Account{program})
 	ctx := newBenchExecCtx(tx, 100)
 	initializeLegacyBankFixture(t, ctx)
 	ctx.SlotCtx.Slot = 100
 	require.NoError(t, ctx.Accounts.SetAccount((*[32]byte)(&key), &program))
 	ctx.SlotCtx.AccountsDb.AddProgramToCache(key, &accountsdb.ProgramCacheEntry{DeploymentSlot: 99})
-	err := ctx.ProcessInstruction(nil, nil, []uint64{0})
-	require.ErrorIs(t, err, InstrErrUnsupportedProgramId)
+	before := ctx.ComputeMeter.Remaining()
+	require.ErrorIs(t, ctx.ProcessInstruction(nil, nil, []uint64{0}), InstrErrUnsupportedProgramId)
+	require.Equal(t, before, ctx.ComputeMeter.Remaining())
 }
