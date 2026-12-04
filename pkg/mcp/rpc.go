@@ -147,24 +147,24 @@ func (c *mithrilRPCClient) request(ctx context.Context, method string, params an
 
 // epochInfoRPC matches the node's getEpochInfo response.
 type epochInfoRPC struct {
-	BlockHeight      *uint64 `json:"blockHeight"`
-	Epoch            *uint64 `json:"epoch"`
-	SlotIndex        *uint64 `json:"slotIndex"`
-	SlotsInEpoch     *uint64 `json:"slotsInEpoch"`
-	AbsoluteSlot     *uint64 `json:"absoluteSlot"`
-	TransactionCount *uint64 `json:"transactionCount"`
+	BlockHeight      *uint64         `json:"blockHeight"`
+	Epoch            *uint64         `json:"epoch"`
+	SlotIndex        *uint64         `json:"slotIndex"`
+	SlotsInEpoch     *uint64         `json:"slotsInEpoch"`
+	AbsoluteSlot     *uint64         `json:"absoluteSlot"`
+	TransactionCount json.RawMessage `json:"transactionCount"`
 }
 
 // SlotInfo is the tool-facing slot and epoch summary.
 type SlotInfo struct {
-	BlockHeight      uint64 `json:"block_height"`
-	Epoch            uint64 `json:"epoch"`
-	SlotIndex        uint64 `json:"slot_index"`
-	SlotsInEpoch     uint64 `json:"slots_in_epoch"`
-	AbsoluteSlot     uint64 `json:"absolute_slot"`
-	TransactionCount uint64 `json:"transaction_count"`
-	Consistency      string `json:"consistency"`
-	Finality         string `json:"finality"`
+	BlockHeight      uint64  `json:"block_height"`
+	Epoch            uint64  `json:"epoch"`
+	SlotIndex        uint64  `json:"slot_index"`
+	SlotsInEpoch     uint64  `json:"slots_in_epoch"`
+	AbsoluteSlot     uint64  `json:"absolute_slot"`
+	TransactionCount *uint64 `json:"transaction_count,omitempty"`
+	Consistency      string  `json:"consistency"`
+	Finality         string  `json:"finality"`
 }
 
 func (c *mithrilRPCClient) getSlotInfo(ctx context.Context) (SlotInfo, error) {
@@ -179,13 +179,17 @@ func (c *mithrilRPCClient) getSlotInfo(ctx context.Context) (SlotInfo, error) {
 	if e.BlockHeight == nil || e.Epoch == nil || e.SlotIndex == nil || e.SlotsInEpoch == nil || e.AbsoluteSlot == nil || e.TransactionCount == nil {
 		return SlotInfo{}, errors.New("getEpochInfo response is missing required fields")
 	}
+	var count *uint64
+	if err := json.Unmarshal(e.TransactionCount, &count); err != nil {
+		return SlotInfo{}, errors.New("getEpochInfo response has an invalid transaction count")
+	}
 	return SlotInfo{
 		BlockHeight:      *e.BlockHeight,
 		Epoch:            *e.Epoch,
 		SlotIndex:        *e.SlotIndex,
 		SlotsInEpoch:     *e.SlotsInEpoch,
 		AbsoluteSlot:     *e.AbsoluteSlot,
-		TransactionCount: *e.TransactionCount,
+		TransactionCount: count,
 		Consistency:      "node_reported_non_atomic",
 		Finality:         "local_unfinalized",
 	}, nil
@@ -350,8 +354,8 @@ func validateSimulationResult(raw json.RawMessage) error {
 		return errors.New("simulateTransaction result has invalid context")
 	}
 	slotRaw, ok := contextObject["slot"]
-	var slot uint64
-	if !ok || json.Unmarshal(slotRaw, &slot) != nil {
+	var slot *uint64
+	if !ok || json.Unmarshal(slotRaw, &slot) != nil || slot == nil {
 		return errors.New("simulateTransaction result has invalid or missing context.slot")
 	}
 	var valueObject map[string]json.RawMessage
@@ -408,7 +412,7 @@ type accountContextRPC struct {
 
 type accountValueRPC struct {
 	Data       json.RawMessage `json:"data"`
-	Executable bool            `json:"executable"`
+	Executable *bool           `json:"executable"`
 	Lamports   *uint64         `json:"lamports"`
 	Owner      string          `json:"owner"`
 	RentEpoch  *uint64         `json:"rentEpoch"`
@@ -429,7 +433,9 @@ func (c *mithrilRPCClient) getAccountInfo(ctx context.Context, pubkey, encoding 
 	if err != nil {
 		return accountInfoRPC{}, err
 	}
-	var result accountInfoRPC
+	// Only an explicit null means no account. An omitted value must fail the
+	// same required-field checks as an empty account object.
+	result := accountInfoRPC{Value: new(accountValueRPC)}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return accountInfoRPC{}, errors.New("failed to parse getAccountInfo response")
 	}
@@ -440,8 +446,8 @@ func (c *mithrilRPCClient) getAccountInfo(ctx context.Context, pubkey, encoding 
 		return accountInfoRPC{}, errors.New("getAccountInfo response context is missing slot")
 	}
 	result.Context.APIVersion, _ = truncateUTF8Bytes(redactUntrustedText(result.Context.APIVersion), maxRPCAPIVersionBytes)
-	if result.Value != nil && (result.Value.Lamports == nil || result.Value.RentEpoch == nil || result.Value.Space == nil) {
-		return accountInfoRPC{}, errors.New("getAccountInfo response value is missing required numeric fields")
+	if v := result.Value; v != nil && (v.Executable == nil || v.Lamports == nil || v.RentEpoch == nil || v.Space == nil) {
+		return accountInfoRPC{}, errors.New("getAccountInfo response value is missing required fields")
 	}
 	return result, nil
 }
@@ -454,7 +460,9 @@ func validateAccountData(encoded, encoding string, expectedLength uint64) error 
 	var err error
 	switch encoding {
 	case "base58":
-		decoded, err = mrbase58.Decode(encoded)
+		if encoded != "" {
+			decoded, err = mrbase58.Decode(encoded)
+		}
 	case "base64":
 		decoded, err = base64.StdEncoding.DecodeString(encoded)
 	case "base64+zstd":
@@ -721,21 +729,21 @@ func registerRPCTools(server *mcpsdk.Server, cfg Config) {
 		if *result.Value.Space > maxAccountSpaceBytes {
 			return nil, accountInfoOutput{}, fmt.Errorf("getAccountInfo returned account space above Mithril's %d-byte limit", maxAccountSpaceBytes)
 		}
-		var tuple []string
-		if err := json.Unmarshal(result.Value.Data, &tuple); err != nil || len(tuple) != 2 || tuple[1] != encoding {
+		var tuple []*string
+		if err := json.Unmarshal(result.Value.Data, &tuple); err != nil || len(tuple) != 2 || tuple[0] == nil || tuple[1] == nil || *tuple[1] != encoding {
 			return nil, accountInfoOutput{}, fmt.Errorf("getAccountInfo returned invalid data tuple for encoding %q", encoding)
 		}
-		data := [2]string{tuple[0], tuple[1]}
+		data := [2]string{*tuple[0], encoding}
 		actualLength := uint64(0)
 		if in.DataOffset < *result.Value.Space {
 			actualLength = min(dataLength, *result.Value.Space-in.DataOffset)
 		}
-		if err := validateAccountData(tuple[0], encoding, actualLength); err != nil {
+		if err := validateAccountData(data[0], encoding, actualLength); err != nil {
 			return nil, accountInfoOutput{}, fmt.Errorf("getAccountInfo returned invalid data: %w", err)
 		}
 		out.Value = &accountValueOutput{
 			Data:          data,
-			Executable:    result.Value.Executable,
+			Executable:    *result.Value.Executable,
 			Lamports:      fmt.Sprintf("%d", *result.Value.Lamports),
 			Owner:         result.Value.Owner,
 			RentEpoch:     fmt.Sprintf("%d", *result.Value.RentEpoch),

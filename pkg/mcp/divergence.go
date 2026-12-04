@@ -23,7 +23,7 @@ const (
 	maxDivergenceStringBytes    = 1024
 	maxDivergenceExtraNames     = 16
 	maxDivergenceExtraNameBytes = 128
-	divergenceRecoveryGuidance  = "stop the node, preserve the existing AccountsDB for review, " +
+	divergenceRecoveryGuidance  = "if operator triage confirms the active AccountsDB has diverged, stop the node, preserve the existing AccountsDB for review, " +
 		"and rebuild from a snapshot into a distinct empty AccountsDB root"
 )
 
@@ -300,7 +300,8 @@ type divergenceInput struct{}
 
 type divergenceOutput struct {
 	LogDir       string                      `json:"log_dir"`
-	Diverged     bool                        `json:"diverged"`
+	Scope        string                      `json:"scope"`
+	Diverged     bool                        `json:"diverged" jsonschema:"whether a valid legacy bank-hash mismatch artifact was found; not the current state of the node"`
 	Count        int                         `json:"count"`
 	ScanComplete bool                        `json:"scan_complete"`
 	Meta         DivergenceMeta              `json:"meta"`
@@ -311,7 +312,9 @@ func registerDivergenceTool(server *mcpsdk.Server, cfg Config) {
 	addTool(server, cfg, &mcpsdk.Tool{
 		Name:        "mithril_read_divergence",
 		Annotations: annReadOnlyLocal,
-		Description: "Read bank-hash mismatch artifacts. If a valid artifact is present, " + divergenceRecoveryGuidance + ". At most 10,000 directory entries are scanned; scan_truncated means returned artifacts are newest only within that partial scan. An empty result does not prove verification ran.",
+		Description: "Read only legacy bankhash_mismatch_slot_<N>.json artifacts, not native footer diagnostics or persisted state evidence. " +
+			"Diverged and scan_complete describe this scan, not node health. For recovery, " + divergenceRecoveryGuidance +
+			". At most 10,000 directory entries are scanned; scan_truncated means returned artifacts are newest only within that partial scan. An empty result does not prove verification ran.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, _ divergenceInput) (*mcpsdk.CallToolResult, divergenceOutput, error) {
 		logDir, err := requireConfiguredPath(cfg.LogDir, "MITHRIL_LOG_DIR is not configured")
 		if err != nil {
@@ -323,6 +326,7 @@ func registerDivergenceTool(server *mcpsdk.Server, cfg Config) {
 		}
 		return nil, divergenceOutput{
 			LogDir:       logDir,
+			Scope:        "legacy_bankhash_mismatch_artifacts",
 			Diverged:     len(artifacts) > 0,
 			Count:        len(artifacts),
 			ScanComplete: meta.Invalid == 0 && meta.Oversized == 0 && meta.Unreadable == 0 && !meta.Truncated && !meta.ScanTruncated,

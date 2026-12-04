@@ -78,13 +78,21 @@ func TestReadDivergenceMissingDir(t *testing.T) {
 	}
 }
 
-func TestDivergenceOutputNamesArtifactScanCompleteness(t *testing.T) {
-	wire, err := json.Marshal(divergenceOutput{ScanComplete: true})
-	if err != nil {
+func TestDivergenceOutputScopesCompletedScanToLegacyArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	consensus := filepath.Join(dir, "consensus")
+	if err := os.Mkdir(consensus, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(wire), `"scan_complete":true`) || strings.Contains(string(wire), "evidence_complete") {
-		t.Fatalf("divergence output overstates scan completeness: %s", wire)
+	if err := os.WriteFile(filepath.Join(consensus, "footer-bankhash-mismatch-slot-42.json"), []byte(`{"slot":42}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	session := startInMemorySession(t, Config{LogDir: dir})
+	text, isError := callToolText(t, session, "mithril_read_divergence", map[string]any{})
+	for _, want := range []string{`"scope":"legacy_bankhash_mismatch_artifacts"`, `"scan_complete":true`, `"diverged":false`, `"candidates":0`} {
+		if isError || !strings.Contains(text, want) || strings.Contains(text, "evidence_complete") {
+			t.Fatalf("divergence scan with only a native footer diagnostic: %s; want %s", text, want)
+		}
 	}
 }
 

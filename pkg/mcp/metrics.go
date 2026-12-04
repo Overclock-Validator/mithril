@@ -114,6 +114,10 @@ type MetricsSummary struct {
 	OtherSamplesRetained                     int                                   `json:"other_samples_retained"`
 	OtherSamplesOmitted                      int                                   `json:"other_samples_omitted"`
 	OtherTruncated                           bool                                  `json:"other_truncated"`
+
+	// A family may be present even when its buckets cannot support a projection.
+	replayDurationTotals *histogramTotals
+	txsPerBlockTotals    *histogramTotals
 }
 
 // knownMetricFamilies are summarized or excluded instead of repeated in Other.
@@ -279,13 +283,17 @@ func parseMetrics(body string) (*MetricsSummary, error) {
 			MayBeStale:      true,
 		}
 	}
-	if v, ok := histogramPercentile(families["slot_replay_duration_ms"], 0.50); ok {
+	replayDuration := families["slot_replay_duration_ms"]
+	sum.replayDurationTotals = observedHistogramTotals(replayDuration)
+	if v, ok := histogramPercentile(replayDuration, 0.50); ok {
 		sum.SlotReplayMsP50 = &v
 	}
-	if v, ok := histogramPercentile(families["slot_replay_duration_ms"], 0.99); ok {
+	if v, ok := histogramPercentile(replayDuration, 0.99); ok {
 		sum.SlotReplayMsP99 = &v
 	}
-	if v, ok := histogramMean(families["txs_per_block"]); ok {
+	txsPerBlock := families["txs_per_block"]
+	sum.txsPerBlockTotals = observedHistogramTotals(txsPerBlock)
+	if v, ok := histogramMean(txsPerBlock); ok {
 		sum.TxsPerBlockMean = &v
 	}
 
@@ -479,6 +487,34 @@ type histogramBucket struct {
 	cumulativeCount uint64
 }
 
+type histogramTotals struct {
+	count *uint64
+	sum   *float64
+}
+
+// These node histograms each describe one series. Do not pick an arbitrary
+// series or turn a missing count or sum into the protobuf getter's zero.
+func singleHistogram(f *dto.MetricFamily) *dto.Histogram {
+	if len(f.GetMetric()) != 1 {
+		return nil
+	}
+	return f.Metric[0].GetHistogram()
+}
+
+func observedHistogramTotals(f *dto.MetricFamily) *histogramTotals {
+	if f == nil {
+		return nil
+	}
+	totals := &histogramTotals{}
+	if h := singleHistogram(f); h != nil {
+		totals.count = h.SampleCount
+		if h.SampleSum != nil && isFinite(*h.SampleSum) && *h.SampleSum >= 0 {
+			totals.sum = h.SampleSum
+		}
+	}
+	return totals
+}
+
 // validatedHistogram sorts a histogram's buckets by upper bound and verifies
 // the invariants required by percentile and mean projections. Cumulative
 // bucket counts may remain flat, but must never decrease or exceed the sample
@@ -528,10 +564,10 @@ func validatedHistogram(h *dto.Histogram) ([]histogramBucket, uint64, bool) {
 // using linear interpolation. Malformed histograms and non-finite projections
 // are unavailable rather than being presented as plausible latency values.
 func histogramPercentile(f *dto.MetricFamily, p float64) (float64, bool) {
-	if f == nil || len(f.Metric) == 0 || f.Metric[0].Histogram == nil || !isFinite(p) || p <= 0 || p > 1 {
+	if !isFinite(p) || p <= 0 || p > 1 {
 		return 0, false
 	}
-	buckets, sampleCount, ok := validatedHistogram(f.Metric[0].Histogram)
+	buckets, sampleCount, ok := validatedHistogram(singleHistogram(f))
 	if !ok {
 		return 0, false
 	}
@@ -575,10 +611,7 @@ func histogramPercentile(f *dto.MetricFamily, p float64) (float64, bool) {
 
 // histogramMean computes a histogram's mean from its sum and count.
 func histogramMean(f *dto.MetricFamily) (float64, bool) {
-	if f == nil || len(f.Metric) == 0 || f.Metric[0].Histogram == nil {
-		return 0, false
-	}
-	h := f.Metric[0].Histogram
+	h := singleHistogram(f)
 	_, sampleCount, ok := validatedHistogram(h)
 	if !ok {
 		return 0, false
@@ -673,7 +706,7 @@ func registerMetricsTools(server *mcpsdk.Server, cfg Config) {
 		Name:         "mithril_metric",
 		Annotations:  annReadOnlyNetwork,
 		OutputSchema: dynamicObjectOutputSchema,
-		Description:  "Read one Prometheus metric family or summary projection by name. Use the base family name, not _bucket, _sum, or _count suffixes.",
+		Description:  "Read one Prometheus metric family or summary projection by name. Use the base family name, not _bucket, _sum, or _count suffixes. Replay duration and transactions per block report observed count and sum; null means the field or projection is unavailable.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in metricInput) (*mcpsdk.CallToolResult, metricOutput, error) {
 		if len(in.Metric) > maxMetricNameLength {
 			return nil, metricOutput{}, fmt.Errorf("metric name too long: %d exceeds %d chars", len(in.Metric), maxMetricNameLength)
@@ -750,19 +783,25 @@ func lookupMetric(summary *MetricsSummary, name string) metricOutput {
 	// projection explicit in the returned value.
 	switch name {
 	case "slot_replay_duration_ms":
-		if summary.SlotReplayMsP50 == nil && summary.SlotReplayMsP99 == nil {
+		totals := summary.replayDurationTotals
+		if totals == nil {
 			return metricOutput{Metric: name, Error: "metric not found"}
 		}
-		return metricOutput{Metric: name, Value: map[string]*float64{
-			"p50": summary.SlotReplayMsP50,
-			"p99": summary.SlotReplayMsP99,
+		return metricOutput{Metric: name, Value: map[string]any{
+			"count": totals.count,
+			"sum":   totals.sum,
+			"p50":   summary.SlotReplayMsP50,
+			"p99":   summary.SlotReplayMsP99,
 		}}
 	case "txs_per_block":
-		if summary.TxsPerBlockMean == nil {
+		totals := summary.txsPerBlockTotals
+		if totals == nil {
 			return metricOutput{Metric: name, Error: "metric not found"}
 		}
-		return metricOutput{Metric: name, Value: map[string]*float64{
-			"mean": summary.TxsPerBlockMean,
+		return metricOutput{Metric: name, Value: map[string]any{
+			"count": totals.count,
+			"sum":   totals.sum,
+			"mean":  summary.TxsPerBlockMean,
 		}}
 	}
 

@@ -328,13 +328,14 @@ func TestTurbinePublisherReachesMCPMetricsSummary(t *testing.T) {
 
 func TestHistogramPercentileFiniteBucketBoundary(t *testing.T) {
 	for _, test := range []struct {
-		name          string
-		finiteCount   uint64
-		sampleSum     float64
-		wantAvailable bool
+		name             string
+		finiteCount      uint64
+		sampleSum        float64
+		wantP50, wantP99 bool
 	}{
-		{"overflow only", 1, 50_000, false},
-		{"last finite bucket", 100, 500, true},
+		{"overflow only", 1, 50_000, false, false},
+		{"only p99 overflows", 90, 1_000, true, false},
+		{"last finite bucket", 100, 500, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body := fmt.Sprintf(`# TYPE slot_replay_duration_ms histogram
@@ -347,13 +348,21 @@ slot_replay_duration_ms_count 100
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !test.wantAvailable {
-				if sum.SlotReplayMsP50 != nil || sum.SlotReplayMsP99 != nil {
-					t.Fatalf("overflow-only quantiles must be unavailable, got p50=%v p99=%v", sum.SlotReplayMsP50, sum.SlotReplayMsP99)
-				}
-				return
+			out := lookupMetric(sum, "slot_replay_duration_ms")
+			wire, err := json.Marshal(out.Value)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if sum.SlotReplayMsP99 == nil || *sum.SlotReplayMsP99 <= 0 || *sum.SlotReplayMsP99 > 10 {
+			var values map[string]*float64
+			if err := json.Unmarshal(wire, &values); err != nil {
+				t.Fatal(err)
+			}
+			if out.Error != "" || len(values) != 4 || values["count"] == nil || *values["count"] != 100 ||
+				values["sum"] == nil || *values["sum"] != test.sampleSum ||
+				(values["p50"] != nil) != test.wantP50 || (values["p99"] != nil) != test.wantP99 {
+				t.Fatalf("replay histogram lookup = %s, error %q", wire, out.Error)
+			}
+			if test.wantP99 && (sum.SlotReplayMsP99 == nil || *sum.SlotReplayMsP99 <= 0 || *sum.SlotReplayMsP99 > 10) {
 				t.Fatalf("finite-bucket p99 = %v, want value in (0,10]", sum.SlotReplayMsP99)
 			}
 		})
@@ -787,16 +796,6 @@ func TestLookupMetric(t *testing.T) {
 	if out := lookupMetric(sum, "slot"); out.Error != "" || out.Value == nil {
 		t.Errorf("lookup slot: %+v", out)
 	}
-	replay := lookupMetric(sum, "slot_replay_duration_ms")
-	replayProjection, ok := replay.Value.(map[string]*float64)
-	if replay.Error != "" || !ok || replayProjection["p50"] == nil || replayProjection["p99"] == nil {
-		t.Errorf("lookup real replay histogram family: %+v", replay)
-	}
-	txs := lookupMetric(sum, "txs_per_block")
-	txsProjection, ok := txs.Value.(map[string]*float64)
-	if txs.Error != "" || !ok || txsProjection["mean"] == nil || *txsProjection["mean"] != 25 {
-		t.Errorf("lookup real tx histogram family: %+v", txs)
-	}
 	if out := lookupMetric(sum, "txs_per_block_mean"); out.Error != "" || out.Value == nil {
 		t.Errorf("lookup projected tx mean: %+v", out)
 	}
@@ -809,8 +808,34 @@ func TestLookupMetric(t *testing.T) {
 		t.Errorf("lookup missing metric should report error, got %+v", out)
 	}
 	absent := &MetricsSummary{Other: map[string][]Sample{}}
-	if out := lookupMetric(absent, "slot"); out.Error != "metric not found" || out.Value != nil {
-		t.Errorf("lookup absent known metric should report error, got %+v", out)
+	for _, name := range []string{"slot", "slot_replay_duration_ms", "txs_per_block"} {
+		if out := lookupMetric(absent, name); out.Error != "metric not found" || out.Value != nil {
+			t.Errorf("lookup absent known metric should report error, got %+v", out)
+		}
+	}
+}
+
+func TestHistogramLookupDoesNotInventMissingTotals(t *testing.T) {
+	const name = "slot_replay_duration_ms"
+	for _, test := range []struct{ sample, count, sum string }{
+		{"_count 0", "0", "null"},
+		{"_sum 0", "null", "0"},
+		{"_sum NaN", "null", "null"},
+	} {
+		summary, err := parseMetrics("# TYPE " + name + " histogram\n" + name + test.sample + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := lookupMetric(summary, name)
+		wire, err := json.Marshal(out.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"count":` + test.count, `"sum":` + test.sum, `"p50":null`, `"p99":null`} {
+			if out.Error != "" || !strings.Contains(string(wire), want) {
+				t.Errorf("%s: result %s, error %q; want %s", test.sample, wire, out.Error, want)
+			}
+		}
 	}
 }
 
@@ -826,8 +851,8 @@ func TestMetricToolSupportsPrometheusHistogramFamilyNames(t *testing.T) {
 		name string
 		want []string
 	}{
-		{"slot_replay_duration_ms", []string{`"metric":"slot_replay_duration_ms"`, `"p50":38.75`, `"p99":`}},
-		{"txs_per_block", []string{`"metric":"txs_per_block"`, `"mean":25`}},
+		{"slot_replay_duration_ms", []string{`"metric":"slot_replay_duration_ms"`, `"p50":38.75`, `"p99":`, `"count":1000`, `"sum":55200`}},
+		{"txs_per_block", []string{`"metric":"txs_per_block"`, `"mean":25`, `"count":100`, `"sum":2500`}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

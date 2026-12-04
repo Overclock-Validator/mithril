@@ -45,6 +45,8 @@ func TestValidateAccountDataEncodingsAndLength(t *testing.T) {
 	}{
 		{"base64", base64.StdEncoding.EncodeToString(raw), "base64", 3, false},
 		{"base58", mrbase58.Encode(raw), "base58", 3, false},
+		{"empty base58 slice", "", "base58", 0, false},
+		{"missing requested base58 bytes", "", "base58", 1, true},
 		{"zstd", base64.StdEncoding.EncodeToString(compressed), "base64+zstd", 3, false},
 		{"bad alphabet", "%%%", "base64", 3, true},
 		{"wrong length", base64.StdEncoding.EncodeToString(raw), "base64", 2, true},
@@ -76,6 +78,17 @@ func TestGetSlotInfoSemanticLabels(t *testing.T) {
 	}
 	if info.Consistency != "node_reported_non_atomic" || info.Finality != "local_unfinalized" {
 		t.Fatalf("slot info semantic labels missing: %+v", info)
+	}
+	if info.TransactionCount == nil || *info.TransactionCount != 99 {
+		t.Fatalf("unexpected transaction count: %+v", info.TransactionCount)
+	}
+}
+
+func TestGetSlotInfoWithUnknownTransactionCount(t *testing.T) {
+	c := newRPCClientWithResponse(t, `{"jsonrpc":"2.0","id":1,"result":{"absoluteSlot":285,"blockHeight":250,"epoch":1,"slotIndex":5,"slotsInEpoch":100,"transactionCount":null}}`)
+	info, err := c.getSlotInfo(t.Context())
+	if err != nil || info.AbsoluteSlot != 285 || info.TransactionCount != nil {
+		t.Fatalf("slot info = %+v, %v", info, err)
 	}
 }
 
@@ -211,6 +224,8 @@ func TestValidateSimulationResult(t *testing.T) {
 		{"missing value", `{"context":{}}`, true},
 		{"null context", `{"context":null,"value":{}}`, true},
 		{"missing context slot", `{"context":{},"value":{"err":null}}`, true},
+		{"null context slot", `{"context":{"slot":null},"value":{"err":null}}`, true},
+		{"genesis context slot", `{"context":{"slot":0},"value":{"err":null}}`, false},
 		{"wrong context slot type", `{"context":{"slot":"1"},"value":{"err":null}}`, true},
 		{"negative context slot", `{"context":{"slot":-1},"value":{"err":null}}`, true},
 		{"missing value err", `{"context":{"slot":1},"value":{}}`, true},
@@ -342,6 +357,22 @@ func TestRPCRequiredFieldValidation(t *testing.T) {
 			},
 		},
 		{
+			name:   "account result missing value",
+			result: `{"context":{"slot":1}}`,
+			call: func(c *mithrilRPCClient) error {
+				_, err := c.getAccountInfo(t.Context(), testHash, "base58", accountDataSlice{})
+				return err
+			},
+		},
+		{
+			name:   "account missing executable",
+			result: `{"context":{"slot":1},"value":{"data":["","base58"],"lamports":0,"owner":"11111111111111111111111111111111","rentEpoch":0,"space":0}}`,
+			call: func(c *mithrilRPCClient) error {
+				_, err := c.getAccountInfo(t.Context(), testHash, "base58", accountDataSlice{})
+				return err
+			},
+		},
+		{
 			name:   "account value missing lamports",
 			result: `{"context":{"slot":1},"value":{"data":["","base64"],"executable":false,"owner":"11111111111111111111111111111111","rentEpoch":0,"space":0}}`,
 			call: func(c *mithrilRPCClient) error {
@@ -468,21 +499,27 @@ func TestGetAccountInfoSanitizesAndBoundsAPIVersion(t *testing.T) {
 	}
 }
 
-func TestGetAccountInfoRejectsImpossibleAccountSpace(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, fmt.Sprintf(
-			`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":7},"value":{"data":["","base64"],"executable":false,"lamports":0,"owner":"11111111111111111111111111111111","rentEpoch":0,"space":%d}}}`,
-			maxAccountSpaceBytes+1,
-		))
-	}))
-	defer srv.Close()
-	session := startInMemorySession(t, Config{RPCURL: srv.URL, MetricsURL: srv.URL})
-	zero := uint64(0)
-	text, isError := callToolText(t, session, "mithril_get_account_info", map[string]any{
-		"pubkey": "11111111111111111111111111111111", "data_length": zero,
-	})
-	if !isError || !strings.Contains(text, "account space above Mithril's") {
-		t.Fatalf("oversized account space = isError:%v text:%q", isError, text)
+func TestAccountSliceWireTuple(t *testing.T) {
+	for _, tc := range []struct {
+		data, encoding string
+		space          uint64
+		wantError      string
+	}{
+		{`["","base64"]`, "base64", maxAccountSpaceBytes + 1, "account space above Mithril's"},
+		{`[null,"base58"]`, "base58", 0, "invalid data tuple"},
+		{`["","base58"]`, "base58", 1, ""},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":7},"value":{"data":%s,"executable":false,"lamports":0,"owner":"11111111111111111111111111111111","rentEpoch":0,"space":%d}}}`, tc.data, tc.space)
+		}))
+		t.Cleanup(srv.Close)
+		session := startInMemorySession(t, Config{RPCURL: srv.URL, MetricsURL: srv.URL})
+		text, isError := callToolText(t, session, "mithril_get_account_info", map[string]any{
+			"pubkey": testHash, "encoding": tc.encoding, "data_length": 0,
+		})
+		if isError != (tc.wantError != "") || !strings.Contains(text, tc.wantError) || (!isError && !strings.Contains(text, `"found":true`)) {
+			t.Errorf("account %s at space %d: isError=%v, result=%s", tc.data, tc.space, isError, text)
+		}
 	}
 }
 
