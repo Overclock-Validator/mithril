@@ -3,7 +3,6 @@ package replay
 import (
 	"fmt"
 	"math"
-	"math/big"
 	"os"
 	"runtime"
 	"sync"
@@ -16,6 +15,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/global"
+	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/metrics"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewardcerts"
@@ -26,10 +26,14 @@ import (
 
 // Vote-account reward updates split across workers once a block rewards at
 // least two workers' worth of accounts (about 660 per mainnet block today).
-const voteAccountsPerWorker = 64
+const voteAccountsPerWorker = 32
 
 // maxVoteAccountWorkers caps the workers; tests set it to 1 for the serial reference.
-var maxVoteAccountWorkers = 8
+var maxVoteAccountWorkers = 16
+
+// voteAccountClaim is how many vote accounts a worker takes at a time. Zero
+// gives each worker one fixed share (tests compare the two).
+var voteAccountClaim = 16
 
 // A reward update detaches its payload from execution's reusable arenas. Only
 // the exact value written here can share these bytes at final publication.
@@ -59,7 +63,7 @@ func ApplyAlpenglowVoteRewards(
 
 func applyVoteRewardsWithVersions(
 	slotCtx *sealevel.SlotCtx, block *b.Block, epochSchedule *sealevel.SysvarEpochSchedule,
-	skipRaw, notarRaw, finalCertRaw []byte, shredVersion uint16, versions votePublicationVersions,
+	skipRaw, notarRaw, finalCertRaw []byte, shredVersion uint16, versions *votePublicationVersions,
 	prepared ...*LeaderRewardValidationStatus,
 ) error {
 	if len(skipRaw) == 0 && len(notarRaw) == 0 && len(finalCertRaw) == 0 {
@@ -94,6 +98,7 @@ func applyVoteRewardsWithVersions(
 	var migrationEpoch uint64
 	var leaderVote solana.PublicKey
 	var leaderVoteOK bool
+	var rewardMaterial, finalMaterial *voteRewardVerifierMaterial
 
 	if len(skipRaw) > 0 || len(notarRaw) > 0 {
 		var stateStart time.Time
@@ -114,6 +119,8 @@ func applyVoteRewardsWithVersions(
 		if err != nil {
 			return fmt.Errorf("slot %d vote rewards: %w", block.Slot, err)
 		}
+
+		rewardMaterial = verifierMaterial
 
 		var validated *rewardcerts.ValidatedRewardCert
 		var validationTimings rewardcerts.RewardCertificateValidationTimings
@@ -219,6 +226,7 @@ func applyVoteRewardsWithVersions(
 		if err != nil {
 			return fmt.Errorf("slot %d final cert: %w", block.Slot, err)
 		}
+		finalMaterial = verifierMaterial
 		var validationStart time.Time
 		if rewardDetails != nil {
 			validationStart = time.Now()
@@ -280,6 +288,11 @@ func applyVoteRewardsWithVersions(
 
 	leaderRewardAccum, voteAccountsUpdated, leaderUpdatedInUnion, err := applyVoteAccountUpdates(slotCtx, &voteAccountUpdate{
 		slot:                  block.Slot,
+		skipRaw:               skipRaw,
+		notarRaw:              notarRaw,
+		finalCertRaw:          finalCertRaw,
+		rewardMaterial:        rewardMaterial,
+		finalMaterial:         finalMaterial,
 		rewardValidators:      rewardValidators,
 		finalSigners:          finalSigners,
 		rewardSlot:            rewardSlot,
@@ -330,7 +343,10 @@ func applyVoteRewardsWithVersions(
 				return fmt.Errorf("slot %d vote rewards: set leader vote %s: %w", block.Slot, leaderVote, err)
 			}
 			if versions != nil {
-				versions[leaderVote] = acct
+				if *versions == nil {
+					*versions = make(votePublicationVersions)
+				}
+				(*versions)[leaderVote] = acct
 			}
 			slotCtx.RecordModifiedAcct(leaderVote)
 			if !leaderUpdatedInUnion {
@@ -348,8 +364,10 @@ func applyVoteRewardsWithVersions(
 
 // voteAccountUpdate is the per-block input for crediting vote accounts.
 type voteAccountUpdate struct {
-	versions                                    votePublicationVersions
+	versions                                    *votePublicationVersions
+	rewardMaterial, finalMaterial               *voteRewardVerifierMaterial
 	slot                                        uint64
+	skipRaw, notarRaw, finalCertRaw             []byte
 	rewardValidators, finalSigners              map[solana.PublicKey]struct{}
 	rewardSlot, finalSlot                       uint64
 	rewardSlotTimestampNs, finalSlotTimestampNs int64
@@ -369,16 +387,22 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 	var voteAccountsUpdated int
 	var leaderUpdatedInUnion bool
 
+	fuseLtHash := slotCtx.Replay &&
+		voteFusedLtHashMode != voteLtHashModeOff &&
+		u.versions != nil &&
+		slotCtx.Features != nil &&
+		slotCtx.Features.IsActive(features.AccountsLtHash)
+
 	// updateVoteAccount applies the reward and/or final-certificate credit to one
 	// vote account and stores it. It returns the account, nil when it is not
 	// written.
 	var creditedVersions []*accounts.Account
-	updateVoteAccount := func(votePubkey solana.PublicKey, leaderAccum *uint64, index int) (*creditedVoteAccount, error) {
+	updateVoteAccount := func(votePubkey solana.PublicKey, leaderAccum *uint64, index int, hasher *lthash.AccountHasher, chunkDelta *lthash.LtHash) (*creditedVoteAccount, error) {
 		// Read the live in-slot account (reflecting same-slot transaction writes such as a
 		// Vote Withdraw) and fall back to the persisted parent state otherwise. Rewards are
 		// then a normal in-slot account write: SetAccount + RecordModifiedAcct, and the
 		// end-of-slot batch lt-hash computes -h(parent)+h(final) once from the true parent.
-		acct, parent, err := loadAccountLiveOrParentForReplay(slotCtx, votePubkey)
+		acct, parent, parentSource, err := loadAccountLiveOrParentWithSource(slotCtx, votePubkey)
 		if err != nil {
 			mlog.Log.Infof("slot %d vote rewards: skip missing vote account %s: %v", u.slot, votePubkey, err)
 			return nil, nil
@@ -429,13 +453,41 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 		if !applied {
 			return nil, nil
 		}
+		acct.Data = acct.Data[:len(acct.Data):len(acct.Data)]
 		if err := slotCtx.SetAccount(votePubkey, acct); err != nil {
 			return nil, fmt.Errorf("slot %d vote rewards: set account %s: %w", u.slot, votePubkey, err)
 		}
-		if creditedVersions != nil {
+		if creditedVersions != nil && index >= 0 {
 			creditedVersions[index] = acct
 		}
-		return &creditedVoteAccount{key: votePubkey, parent: parent}, nil
+		credited := &creditedVoteAccount{key: votePubkey, parent: parent}
+		if fuseLtHash && parent != nil && votePubkey != u.leaderVote && hasher != nil && chunkDelta != nil {
+			// Allocate the published header copy here in parallel so WorkingSet
+			// and voteLtCache share its exact pointer with zero post-join rebind.
+			header := *acct
+			published := &header
+			credited.published = published
+			var oldHash, newHash lthash.LtHash
+			if parent.Lamports > 0 {
+				var hit bool
+				oldHash, hit = voteLtCache.lookup(voteFusedLtHashMode, votePubkey, parentSource, hasher)
+				if !hit {
+					hasher.HashInto(&oldHash, parent)
+				}
+			}
+			if published.Lamports > 0 {
+				hasher.HashInto(&newHash, published)
+				voteLtCache.store(voteFusedLtHashMode, votePubkey, published, &newHash)
+			}
+			chunkDelta.Add(&newHash)
+			chunkDelta.Sub(&oldHash)
+			credited.hasLtDelta = true
+		}
+		return credited, nil
+	}
+
+	if lr, cnt, leaderHit, preErr, used := tryApplyPrecomputedVoteAccountUpdates(slotCtx, u, fuseLtHash, updateVoteAccount); used {
+		return lr, cnt, leaderHit, preErr
 	}
 
 	// Vote accounts are independent: each is read, updated and stored on its own,
@@ -456,25 +508,51 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 	if len(votePubkeys) >= 2*voteAccountsPerWorker {
 		workers = min(runtime.GOMAXPROCS(0), maxVoteAccountWorkers, len(votePubkeys)/voteAccountsPerWorker)
 	}
+	// Workers claim short runs of accounts instead of owning a fixed share, so
+	// a worker that starts late (the block's other goroutines can hold every
+	// processor for a few hundred microseconds) does less instead of deciding
+	// when the step ends. Results are kept by account index, so what follows
+	// the join does not depend on which worker updated which account.
 	type voteAccountChunk struct {
 		leaderReward uint64
-		written      []creditedVoteAccount
+		errIndex     int
 		err          error
+		ltDelta      lthash.LtHash
+		hasLtDelta   bool
 	}
 	chunks := make([]voteAccountChunk, workers)
+	claim := voteAccountClaim
+	if claim <= 0 || workers == 1 {
+		claim = (len(votePubkeys) + workers - 1) / workers
+	}
+	var claimed atomic.Int64
+	written := make([]creditedVoteAccount, len(votePubkeys))
+	wrote := make([]bool, len(votePubkeys))
 	updateChunk := func(w int) {
 		chunk := &chunks[w]
-		start := w * len(votePubkeys) / workers
-		keys := votePubkeys[start : (w+1)*len(votePubkeys)/workers]
-		chunk.written = make([]creditedVoteAccount, 0, len(keys))
-		for i, votePubkey := range keys {
-			credited, err := updateVoteAccount(votePubkey, &chunk.leaderReward, start+i)
-			if err != nil {
-				chunk.err = err
+		var hasher lthash.AccountHasher
+		var hasherPtr *lthash.AccountHasher
+		if fuseLtHash {
+			hasherPtr = &hasher
+		}
+		for {
+			end := int(claimed.Add(int64(claim)))
+			start := end - claim
+			if start >= len(votePubkeys) {
 				return
 			}
-			if credited != nil {
-				chunk.written = append(chunk.written, *credited)
+			for i := start; i < min(end, len(votePubkeys)); i++ {
+				credited, err := updateVoteAccount(votePubkeys[i], &chunk.leaderReward, i, hasherPtr, &chunk.ltDelta)
+				if err != nil {
+					chunk.err, chunk.errIndex = err, i
+					return
+				}
+				if credited != nil {
+					if credited.hasLtDelta {
+						chunk.hasLtDelta = true
+					}
+					written[i], wrote[i] = *credited, true
+				}
 			}
 		}
 	}
@@ -492,27 +570,80 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 		updateChunk(0)
 		wg.Wait()
 	}
+	// Report the failure of the earliest account, whichever worker met it.
+	var firstErr error
+	firstErrIndex := len(votePubkeys)
 	for i := range chunks {
-		if chunks[i].err != nil {
-			return 0, 0, false, chunks[i].err
+		if chunks[i].err != nil && chunks[i].errIndex < firstErrIndex {
+			firstErr, firstErrIndex = chunks[i].err, chunks[i].errIndex
 		}
 	}
+	if firstErr != nil {
+		return 0, 0, false, firstErr
+	}
+	var voteLtDelta lthash.LtHash
+	hasAnyVoteLtDelta := false
 	for i := range chunks {
 		leaderRewardAccum += chunks[i].leaderReward
-		for _, update := range chunks[i].written {
-			if update.parent != nil {
-				recordParentImage(slotCtx, update.key, update.parent)
-			}
-			slotCtx.RecordModifiedAcct(update.key)
-			voteAccountsUpdated++
-			if update.key == u.leaderVote {
-				leaderUpdatedInUnion = true
-			}
+		if chunks[i].hasLtDelta {
+			voteLtDelta.Add(&chunks[i].ltDelta)
+			hasAnyVoteLtDelta = true
 		}
 	}
-	for i, acct := range creditedVersions {
-		if acct != nil {
-			u.versions[votePubkeys[i]] = acct
+	recordParents := slotCtx.ParentAccts != nil && slotCtx.Features != nil && slotCtx.Features.IsActive(features.AccountsLtHash)
+	parentMem, parentIsMem := slotCtx.ParentAccts.(accounts.MemAccounts)
+	var batchParentKeys [][32]byte
+	var batchParentAccts []*accounts.Account
+	modKeys := make([]solana.PublicKey, 0, len(written))
+	if recordParents && parentIsMem {
+		batchParentKeys = make([][32]byte, 0, len(written))
+		batchParentAccts = make([]*accounts.Account, 0, len(written))
+	}
+	for i := range written {
+		if !wrote[i] {
+			continue
+		}
+		update := &written[i]
+		if update.parent != nil && recordParents {
+			if parentIsMem {
+				batchParentKeys = append(batchParentKeys, [32]byte(update.key))
+				batchParentAccts = append(batchParentAccts, update.parent)
+			} else {
+				recordParentImage(slotCtx, update.key, update.parent)
+			}
+		}
+		modKeys = append(modKeys, update.key)
+		voteAccountsUpdated++
+		if update.key == u.leaderVote {
+			leaderUpdatedInUnion = true
+		}
+		if update.hasLtDelta && update.published != nil && creditedVersions != nil && creditedVersions[i] != nil {
+			if slotCtx.PrehashedVotePublished == nil {
+				slotCtx.PrehashedVotePublished = make(map[*accounts.Account]*accounts.Account, len(written))
+				slotCtx.PrehashedSkip = make(map[*accounts.Account]struct{}, len(written))
+			}
+			slotCtx.PrehashedVotePublished[creditedVersions[i]] = update.published
+			slotCtx.PrehashedSkip[update.published] = struct{}{}
+		}
+	}
+	if len(batchParentKeys) > 0 {
+		parentMem.SetAccountsIfMissing(batchParentKeys, batchParentAccts)
+	}
+	slotCtx.RecordModifiedAcctsBatch(modKeys)
+	if hasAnyVoteLtDelta {
+		if slotCtx.PrehashedBaseDelta == nil {
+			slotCtx.PrehashedBaseDelta = new(lthash.LtHash)
+		}
+		slotCtx.PrehashedBaseDelta.Add(&voteLtDelta)
+	}
+	if u.versions != nil && len(creditedVersions) > 0 {
+		if *u.versions == nil {
+			*u.versions = make(votePublicationVersions, len(votePubkeys)+1)
+		}
+		for i, acct := range creditedVersions {
+			if acct != nil {
+				(*u.versions)[votePubkeys[i]] = acct
+			}
 		}
 	}
 	return leaderRewardAccum, voteAccountsUpdated, leaderUpdatedInUnion, nil
@@ -521,8 +652,10 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 // creditedVoteAccount is a written vote account, with the parent value its
 // new value was derived from when that came from the account source.
 type creditedVoteAccount struct {
-	key    solana.PublicKey
-	parent *accounts.Account
+	key        solana.PublicKey
+	parent     *accounts.Account
+	published  *accounts.Account
+	hasLtDelta bool
 }
 
 // loadAccountLiveOrParentForReplay returns a mutable copy of the account as
@@ -536,11 +669,37 @@ type creditedVoteAccount struct {
 var voteParentSharedEnabled = os.Getenv("MITHRIL_VOTE_PARENT_SHARED") != "0"
 
 func loadAccountLiveOrParentForReplay(slotCtx *sealevel.SlotCtx, pubkey solana.PublicKey) (acct, parent *accounts.Account, err error) {
+	acct, parent, _, err = loadAccountLiveOrParentWithSource(slotCtx, pubkey)
+	return acct, parent, err
+}
+
+func loadAccountLiveOrParentWithSource(slotCtx *sealevel.SlotCtx, pubkey solana.PublicKey) (acct, parent, parentSource *accounts.Account, err error) {
 	if slotCtx == nil {
-		return nil, nil, fmt.Errorf("missing slot context")
+		return nil, nil, nil, fmt.Errorf("missing slot context")
+	}
+	if voteParentSharedEnabled && slotCtx.UnrootedRead != nil {
+		if ov, ok := slotCtx.Accounts.(*accounts.OverlayAccounts); ok && ov != nil {
+			if ver := ov.DeltaVersion([32]byte(pubkey)); ver != nil {
+				return ver.Clone(), nil, nil, nil
+			}
+			// Not modified in this slot: read directly from the immutable parent
+			// source without contending on ParentAccts.mu or allocating miss errors.
+			shared, readErr := slotCtx.ParentAccountReadOnly(pubkey)
+			if readErr == nil && shared != nil {
+				header := *shared
+				return shared.Clone(), &header, shared, nil
+			}
+			if acct, err := slotCtx.GetAccount(pubkey); err == nil && acct != nil {
+				return acct, nil, nil, nil
+			}
+			if readErr != nil {
+				return nil, nil, nil, readErr
+			}
+			return nil, nil, nil, accountsdb.ErrNoAccount
+		}
 	}
 	if acct, err := slotCtx.GetAccount(pubkey); err == nil && acct != nil {
-		return acct, nil, nil
+		return acct, nil, nil, nil
 	}
 	// Parent data may be borrowed only from a source that explicitly promises
 	// immutable shared accounts. Keep a private header and one mutable deep copy;
@@ -549,24 +708,24 @@ func loadAccountLiveOrParentForReplay(slotCtx *sealevel.SlotCtx, pubkey solana.P
 	if voteParentSharedEnabled {
 		shared, readErr := slotCtx.ParentAccountReadOnly(pubkey)
 		if readErr != nil {
-			return nil, nil, readErr
+			return nil, nil, nil, readErr
 		}
 		if shared == nil {
-			return nil, nil, accountsdb.ErrNoAccount
+			return nil, nil, nil, accountsdb.ErrNoAccount
 		}
 		header := *shared
-		return shared.Clone(), &header, nil
+		return shared.Clone(), &header, shared, nil
 	}
 	parent, err = slotCtx.GetAccountFromAccountsDb(pubkey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// A source may report absence as a nil account without an error; callers
 	// skip a missing vote account, so report it as missing rather than panic.
 	if parent == nil {
-		return nil, nil, accountsdb.ErrNoAccount
+		return nil, nil, nil, accountsdb.ErrNoAccount
 	}
-	return parent.Clone(), parent, nil
+	return parent.Clone(), parent, nil, nil
 }
 
 // recordParentImage keeps parent, read from the account source for an
@@ -611,7 +770,9 @@ func alpenglowMigrationEpoch(block *b.Block, epochSchedule *sealevel.SysvarEpoch
 	if !ok {
 		return 0, fmt.Errorf("alpenglow feature not active")
 	}
-	return epochSchedule.GetEpoch(slot), nil
+	epoch := epochSchedule.GetEpoch(slot)
+	cachedAlpenglowMigrationEpoch.Store(epoch + 1)
+	return epoch, nil
 }
 
 func leaderVotePubkey(
@@ -676,6 +837,10 @@ func applyVoteRewardToAccount(
 	totalStake, validatorStake uint64,
 	leaderRewardAccum *uint64,
 ) (bool, error) {
+	if tryApplyVoteRewardFast(acct.Data, rewardSlot, rewardSlotTimestampNs,
+		currentEpoch, migrationEpoch, inflation, totalStake, validatorStake, leaderRewardAccum) {
+		return true, nil
+	}
 	versioned, err := decodeVoteStateScratch(acct.Data)
 	if err != nil {
 		return false, err
@@ -721,6 +886,11 @@ func applyVoteRewardAndFinalCertToAccount(
 	totalStake, validatorStake uint64,
 	leaderRewardAccum *uint64,
 ) (bool, error) {
+	if tryApplyVoteRewardAndFinalCertFast(acct.Data, rewardSlot, rewardSlotTimestampNs,
+		finalSlot, finalSlotTimestampNs, currentEpoch, migrationEpoch,
+		inflation, totalStake, validatorStake, leaderRewardAccum) {
+		return true, nil
+	}
 	versioned, err := decodeVoteStateScratch(acct.Data)
 	if err != nil {
 		return false, err
@@ -809,6 +979,9 @@ func maybeUpdateVotesV4(vs *sealevel.VoteState4, slot uint64, slotTimestampNs in
 }
 
 func applyFinalCertToAccount(acct *accounts.Account, finalSlot uint64, finalSlotTimestampNs int64) error {
+	if tryApplyFinalCertFast(acct.Data, finalSlot, finalSlotTimestampNs) {
+		return nil
+	}
 	versioned, err := decodeVoteStateScratch(acct.Data)
 	if err != nil {
 		return err
@@ -838,20 +1011,7 @@ func lastVotedSlotV4(vs *sealevel.VoteState4) (uint64, bool) {
 }
 
 func calculateAlpenglowReward(inflation EpochInflationState, totalStake, validatorStake uint64) (validatorReward, leaderReward uint64) {
-	if totalStake == 0 || validatorStake == 0 || inflation.SlotsPerEpoch == 0 {
-		return 0, 0
-	}
-	num := new(big.Int).SetUint64(inflation.MaxPossibleValidatorReward)
-	num.Mul(num, new(big.Int).SetUint64(validatorStake))
-	den := new(big.Int).SetUint64(inflation.SlotsPerEpoch)
-	den.Mul(den, new(big.Int).SetUint64(totalStake))
-	if den.Sign() == 0 {
-		return 0, 0
-	}
-	rewardLamports := new(big.Int).Div(num, den).Uint64()
-	validatorReward = rewardLamports / 2
-	leaderReward = rewardLamports - validatorReward
-	return validatorReward, leaderReward
+	return calculateAlpenglowRewardFast(inflation, totalStake, validatorStake)
 }
 
 // voteRewardInflationState deliberately accepts both epochs to make the

@@ -103,6 +103,9 @@ func digestStakeIndex(entries []accountsdb.StakeIndexEntry) stakeIndexDigest {
 // keys each later slot added first.
 type stakeIndexMembers struct {
 	base        []solana.PublicKey
+	prefix      []uint32                    // 65537-entry 16-bit prefix range index into base
+	bloom       []uint64                    // power-of-two bitset for fast negative membership reject
+	bloomMask   uint32                      // len(bloom)*64 - 1
 	added       map[solana.PublicKey]uint64 // key -> first slot that enqueued it
 	digest      stakeIndexDigest
 	uncommitted map[uint64][]solana.PublicKey
@@ -114,15 +117,88 @@ func newStakeIndexMembers(entries []accountsdb.StakeIndexEntry) *stakeIndexMembe
 		base[i] = entry.Pubkey
 	}
 	sort.Slice(base, func(i, j int) bool { return bytes.Compare(base[i][:], base[j][:]) < 0 })
-	return &stakeIndexMembers{base: base, added: make(map[solana.PublicKey]uint64), digest: digestStakeIndex(entries)}
+	// Build a 16-bit prefix index (256 KiB, L2-resident) so exact base lookups
+	// binary-search ~50 keys instead of the entire 3.5M-key (~112 MiB) slice.
+	prefix := make([]uint32, 65537)
+	for _, k := range base {
+		p := uint32(k[0])<<8 | uint32(k[1])
+		prefix[p+1]++
+	}
+	for p := 1; p < len(prefix); p++ {
+		prefix[p] += prefix[p-1]
+	}
+	// Power-of-two Bloom filter (up to 4 MiB / 33.5M bits) using the pubkey's
+	// already-uniform random Ed25519 bytes: rejects ~98% of non-stake accounts
+	// in ~5 ns without touching base or ParentAccts.
+	bits := uint32(1 << 14)
+	for int(bits) < len(base)*10 && bits < (1<<25) {
+		bits <<= 1
+	}
+	m := &stakeIndexMembers{
+		base:      base,
+		prefix:    prefix,
+		bloom:     make([]uint64, bits>>6),
+		bloomMask: bits - 1,
+		added:     make(map[solana.PublicKey]uint64),
+		digest:    digestStakeIndex(entries),
+	}
+	for _, k := range base {
+		m.bloomSet(k)
+	}
+	return m
+}
+
+func (m *stakeIndexMembers) bloomSet(key solana.PublicKey) {
+	if len(m.bloom) == 0 {
+		return
+	}
+	mask := m.bloomMask
+	h1 := binary.LittleEndian.Uint32(key[0:4]) & mask
+	h2 := binary.LittleEndian.Uint32(key[4:8]) & mask
+	h3 := binary.LittleEndian.Uint32(key[8:12]) & mask
+	m.bloom[h1>>6] |= 1 << (h1 & 63)
+	m.bloom[h2>>6] |= 1 << (h2 & 63)
+	m.bloom[h3>>6] |= 1 << (h3 & 63)
+}
+
+func (m *stakeIndexMembers) mayContain(key solana.PublicKey) bool {
+	if len(m.bloom) == 0 {
+		return true
+	}
+	mask := m.bloomMask
+	h1 := binary.LittleEndian.Uint32(key[0:4]) & mask
+	if (m.bloom[h1>>6] & (1 << (h1 & 63))) == 0 {
+		return false
+	}
+	h2 := binary.LittleEndian.Uint32(key[4:8]) & mask
+	if (m.bloom[h2>>6] & (1 << (h2 & 63))) == 0 {
+		return false
+	}
+	h3 := binary.LittleEndian.Uint32(key[8:12]) & mask
+	return (m.bloom[h3>>6] & (1 << (h3 & 63))) != 0
 }
 
 func (m *stakeIndexMembers) contains(key solana.PublicKey) bool {
-	if _, ok := m.added[key]; ok {
-		return true
+	if len(m.added) > 0 {
+		if _, ok := m.added[key]; ok {
+			return true
+		}
 	}
-	i := sort.Search(len(m.base), func(i int) bool { return bytes.Compare(m.base[i][:], key[:]) >= 0 })
-	return i < len(m.base) && m.base[i] == key
+	if len(m.base) == 0 {
+		return false
+	}
+	lo, hi := 0, len(m.base)
+	if len(m.prefix) == 65537 {
+		p := uint32(key[0])<<8 | uint32(key[1])
+		lo = int(m.prefix[p])
+		hi = int(m.prefix[p+1])
+		if lo >= hi {
+			return false
+		}
+	}
+	sub := m.base[lo:hi]
+	i := sort.Search(len(sub), func(i int) bool { return bytes.Compare(sub[i][:], key[:]) >= 0 })
+	return i < len(sub) && sub[i] == key
 }
 
 func (m *stakeIndexMembers) add(slot uint64, key solana.PublicKey) {
@@ -134,6 +210,7 @@ func (m *stakeIndexMembers) add(slot uint64, key solana.PublicKey) {
 			m.uncommitted = make(map[uint64][]solana.PublicKey)
 		}
 		m.added[key] = slot
+		m.bloomSet(key)
 		m.uncommitted[slot] = append(m.uncommitted[slot], key)
 	}
 }
@@ -210,9 +287,12 @@ func (t *stakeTotalsTracker) recordSlot(slot uint64, slotCtx *sealevel.SlotCtx, 
 	if t == nil || t.broken {
 		return
 	}
-	addedNow := make(map[solana.PublicKey]struct{}, len(enqueued))
-	for _, key := range enqueued {
-		addedNow[key] = struct{}{}
+	var addedNow map[solana.PublicKey]struct{}
+	if len(enqueued) > 0 {
+		addedNow = make(map[solana.PublicKey]struct{}, len(enqueued))
+		for _, key := range enqueued {
+			addedNow[key] = struct{}{}
+		}
 	}
 	var change map[solana.PublicKey]voteDelegationChange
 	add := func(vote solana.PublicKey, stake, accounts int64) {
@@ -230,6 +310,9 @@ func (t *stakeTotalsTracker) recordSlot(slot uint64, slotCtx *sealevel.SlotCtx, 
 	}
 	// Newest first, so a key listed twice counts once, with its final value
 	// (the working set and the lattice hash keep the last write too).
+	// Check index membership first via the Bloom filter + 16-bit prefix index
+	// so non-stake accounts (99.5%+ of a mainnet slot) skip map allocation and
+	// ParentAccts lookups altogether.
 	var counted map[solana.PublicKey]struct{}
 	for i := len(modified) - 1; i >= 0; i-- {
 		acct := modified[i]
@@ -237,28 +320,28 @@ func (t *stakeTotalsTracker) recordSlot(slot uint64, slotCtx *sealevel.SlotCtx, 
 			continue
 		}
 		key := acct.Key
+		enqueuedNow := false
+		if len(addedNow) > 0 {
+			_, enqueuedNow = addedNow[key]
+		}
+		if !enqueuedNow && !t.members.mayContain(key) {
+			continue
+		}
+		memberBefore := t.members.contains(key)
+		if !memberBefore && !enqueuedNow {
+			continue // never in the index: the scan never reads it
+		}
+		if counted == nil {
+			counted = make(map[solana.PublicKey]struct{}, 8)
+		}
 		if _, dup := counted[key]; dup {
 			continue
 		}
-		if counted == nil {
-			counted = make(map[solana.PublicKey]struct{})
-		}
 		counted[key] = struct{}{}
-		// Fast exact filter: a record can count only if its data starts with
-		// the Stake status. When neither the new record nor the stored old one
-		// does, the account cannot change the totals and its index membership
-		// does not matter. A parent image without lamports may be the loader's
-		// placeholder, so the stored old record is unknown and is checked below.
 		parent, parentErr := slotCtx.GetParentAccount(key)
 		parentIsStored := parentErr == nil && parent != nil && parent.Lamports > 0
 		if !mayDelegate(acct.Data) && parentIsStored && !mayDelegate(parent.Data) {
 			continue
-		}
-		memberBefore := t.members.contains(key)
-		_, enqueuedNow := addedNow[key]
-		memberAfter := memberBefore || enqueuedNow
-		if !memberAfter {
-			continue // never in the index: the scan never reads it
 		}
 		if memberBefore {
 			if parentErr != nil {

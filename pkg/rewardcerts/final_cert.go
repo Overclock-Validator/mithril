@@ -3,6 +3,7 @@ package rewardcerts
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/gagliardetto/solana-go"
@@ -130,32 +131,31 @@ func validateDecodedBlockFinalCertificate(
 ) (*ValidatedFinalCert, error) {
 	signers := make(map[solana.PublicKey]struct{})
 	if fc.NotarAggregate != nil {
-		notarSig, err := decompressRewardCertSignature(fc.NotarAggregate.Signature)
-		if err != nil {
-			return nil, fmt.Errorf("decompress notar signature: %w", err)
-		}
-		finalizeSig, err := decompressRewardCertSignature(fc.FinalAggregate.Signature)
-		if err != nil {
-			return nil, fmt.Errorf("decompress finalize signature: %w", err)
-		}
 		notarCert := alpenglow.Certificate{
 			Type:      alpenglow.CertificateNotarize,
 			Slot:      fc.Slot,
 			BlockHash: fc.BlockID,
-			Signature: notarSig,
 			Bitmap:    fc.NotarAggregate.Bitmap,
 		}
 		finalizeCert := alpenglow.Certificate{
-			Type:      alpenglow.CertificateFinalize,
-			Slot:      fc.Slot,
-			Signature: finalizeSig,
-			Bitmap:    fc.FinalAggregate.Bitmap,
+			Type:   alpenglow.CertificateFinalize,
+			Slot:   fc.Slot,
+			Bitmap: fc.FinalAggregate.Bitmap,
 		}
-		if _, _, err := verifier.VerifyCertificateForEpoch(validatorSet.Epoch, notarCert); err != nil {
-			return nil, fmt.Errorf("verify notarize final cert: %w", err)
+		var notarErr, finalizeErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, finalizeErr = verifier.VerifyCertificateCompressedForEpoch(validatorSet.Epoch, finalizeCert, fc.FinalAggregate.Signature)
+		}()
+		_, _, notarErr = verifier.VerifyCertificateCompressedForEpoch(validatorSet.Epoch, notarCert, fc.NotarAggregate.Signature)
+		wg.Wait()
+		if notarErr != nil {
+			return nil, fmt.Errorf("verify notarize final cert: %w", notarErr)
 		}
-		if _, _, err := verifier.VerifyCertificateForEpoch(validatorSet.Epoch, finalizeCert); err != nil {
-			return nil, fmt.Errorf("verify finalize final cert: %w", err)
+		if finalizeErr != nil {
+			return nil, fmt.Errorf("verify finalize final cert: %w", finalizeErr)
 		}
 		if err := collectFinalCertSigners(validatorSet, notarCert, signers); err != nil {
 			return nil, err
@@ -164,18 +164,13 @@ func validateDecodedBlockFinalCertificate(
 			return nil, err
 		}
 	} else {
-		finalizeSig, err := decompressRewardCertSignature(fc.FinalAggregate.Signature)
-		if err != nil {
-			return nil, fmt.Errorf("decompress fast finalize signature: %w", err)
-		}
 		fastCert := alpenglow.Certificate{
 			Type:      alpenglow.CertificateFinalizeFast,
 			Slot:      fc.Slot,
 			BlockHash: fc.BlockID,
-			Signature: finalizeSig,
 			Bitmap:    fc.FinalAggregate.Bitmap,
 		}
-		if _, _, err := verifier.VerifyCertificateForEpoch(validatorSet.Epoch, fastCert); err != nil {
+		if _, _, err := verifier.VerifyCertificateCompressedForEpoch(validatorSet.Epoch, fastCert, fc.FinalAggregate.Signature); err != nil {
 			return nil, fmt.Errorf("verify fast finalize final cert: %w", err)
 		}
 		if err := collectFinalCertSigners(validatorSet, fastCert, signers); err != nil {

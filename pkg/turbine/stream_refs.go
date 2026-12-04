@@ -63,3 +63,62 @@ func SummarizeAccountRefs(txs []*solana.Transaction) *StreamAccountRefs {
 	}
 	return refs
 }
+
+// mergeStreamAccountRefs combines already-summarized prefetched batches into a
+// single block-level StreamAccountRefs without re-walking transactions or
+// re-allocating per-lookup index slices. Returns (nil, false) if any retained
+// batch with transactions lacks a precomputed summary. A batch decoded at
+// completion instead of by the prefetch pool has no transaction view, so the
+// summaries must also account for all of the block's transactions.
+func mergeStreamAccountRefs(batches []*prefetchedShredBatch, transactions int) (*StreamAccountRefs, bool) {
+	if len(batches) == 0 {
+		return nil, false
+	}
+	var keysN, progsN, tablesN, lookupsN int
+	var single *StreamAccountRefs
+	nonEmpty := 0
+	for _, batch := range batches {
+		if batch == nil || batch.marker || len(batch.transactions) == 0 {
+			continue
+		}
+		if batch.refs == nil || !batch.refsDelivered {
+			return nil, false
+		}
+		nonEmpty++
+		transactions -= len(batch.transactions)
+		single = batch.refs
+		keysN += len(batch.refs.Keys)
+		progsN += len(batch.refs.Programs)
+		tablesN += len(batch.refs.Tables)
+		lookupsN += len(batch.refs.Lookups)
+	}
+	if nonEmpty == 0 || transactions != 0 {
+		return nil, false
+	}
+	if nonEmpty == 1 {
+		return single, true
+	}
+	out := &StreamAccountRefs{
+		Keys:     make([]solana.PublicKey, 0, keysN),
+		Programs: make([]solana.PublicKey, 0, progsN),
+		Tables:   make([]solana.PublicKey, 0, tablesN),
+		Lookups:  make([]StreamLookup, 0, lookupsN),
+	}
+	for _, batch := range batches {
+		if batch == nil || batch.marker || batch.refs == nil {
+			continue
+		}
+		r := batch.refs
+		tableOffset := len(out.Tables)
+		out.Keys = append(out.Keys, r.Keys...)
+		out.Programs = append(out.Programs, r.Programs...)
+		out.Tables = append(out.Tables, r.Tables...)
+		for _, l := range r.Lookups {
+			out.Lookups = append(out.Lookups, StreamLookup{
+				Table:   l.Table + tableOffset,
+				Indexes: l.Indexes,
+			})
+		}
+	}
+	return out, true
+}

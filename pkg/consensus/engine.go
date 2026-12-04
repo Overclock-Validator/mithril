@@ -1202,23 +1202,45 @@ func (e *AlpenglowObserverEngine) deliverVerifiedVotorMessage(msg alpenglow.Mess
 // Finalize cert), derived from the verified certs themselves so the result cannot
 // be raced away by tracker pruning.
 func (e *AlpenglowObserverEngine) ObserveFooterCertificates(certs []alpenglow.Certificate) []alpenglow.BlockID {
+	if len(certs) == 0 {
+		return nil
+	}
+	type certOutcome struct {
+		verified alpenglow.Certificate
+		result   alpenglow.CertificateVerifyResult
+		err      error
+	}
+	outcomes := make([]certOutcome, len(certs))
+	if len(certs) == 1 {
+		verified, result, _, err := e.verifyCertificateCollapsed(certs[0], true)
+		outcomes[0] = certOutcome{verified: verified, result: result, err: err}
+	} else {
+		var wg sync.WaitGroup
+		for i := 1; i < len(certs); i++ {
+			wg.Add(1)
+			go func(idx int, c alpenglow.Certificate) {
+				defer wg.Done()
+				verified, result, _, err := e.verifyCertificateCollapsed(c, true)
+				outcomes[idx] = certOutcome{verified: verified, result: result, err: err}
+			}(i, certs[i])
+		}
+		verified, result, _, err := e.verifyCertificateCollapsed(certs[0], true)
+		outcomes[0] = certOutcome{verified: verified, result: result, err: err}
+		wg.Wait()
+	}
 	finalizeSlots := make(map[uint64]struct{})
-	for _, cert := range certs {
-		// A footer may race the same certificate arriving over Votor QUIC.
-		// Wait for that exact in-flight verification instead of duplicating the
-		// pairing work; cached certificates still participate in this footer's
-		// finalized-block result below.
-		verified, result, _, err := e.verifyCertificateCollapsed(cert, true)
-		if err != nil {
-			e.logCertificateVerifyDrop(cert, result, err)
-			e.deferCertIfStakesMissing(cert, err, false)
+	for i, cert := range certs {
+		out := outcomes[i]
+		if out.err != nil {
+			e.logCertificateVerifyDrop(cert, out.result, out.err)
+			e.deferCertIfStakesMissing(cert, out.err, false)
 			continue
 		}
-		switch verified.Type {
+		switch out.verified.Type {
 		case alpenglow.CertificateFinalizeFast, alpenglow.CertificateFinalize, alpenglow.CertificateGenesis:
-			finalizeSlots[verified.Slot] = struct{}{}
+			finalizeSlots[out.verified.Slot] = struct{}{}
 		}
-		e.acceptVerifiedCertificate(verified)
+		e.acceptVerifiedCertificate(out.verified)
 	}
 	var finalized []alpenglow.BlockID
 	for slot := range finalizeSlots {

@@ -48,9 +48,10 @@ type Stack struct {
 
 // Frame is an entry on the shadow stack.
 type Frame struct {
-	FramePtr uint64
 	NVRegs   [4]uint64
+	FramePtr uint64
 	RetAddr  int64
+	_        [2]uint64 // pad to 64 bytes so shadow stack indexing is a shift (<<6)
 }
 
 // StackFrameSize is the addressable memory within a stack frame.
@@ -60,6 +61,9 @@ const (
 	StackFrameSize          = 0x1000
 	StackMax                = 64 * StackFrameSize
 	DynamicStackFramesAlign = 64
+	stackMaxM1              = StackMax - 1
+	stackMaxM4              = StackMax - 4
+	stackMaxM8              = StackMax - 8
 )
 
 // StackDepth is the max frame count of the stack.

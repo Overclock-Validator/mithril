@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -216,7 +217,8 @@ type loadedAcctSizeAccumulatorSimd186 struct {
 	limit                 uint64
 	accumulator           uint64
 	acctKeys              []solana.PublicKey
-	additionalLoadedAccts map[solana.PublicKey]struct{}
+	additionalLoadedAccts []solana.PublicKey
+	additionalBuf         [8]solana.PublicKey
 	slotCtx               *sealevel.SlotCtx
 	overrides             map[solana.PublicKey]*accounts.Account
 }
@@ -225,11 +227,13 @@ func NewLoadedAcctSizeAccumulatorSimd186(
 	slotCtx *sealevel.SlotCtx,
 	limit uint64,
 	acctKeys []solana.PublicKey) *loadedAcctSizeAccumulatorSimd186 {
-	return &loadedAcctSizeAccumulatorSimd186{
-		limit:                 limit,
-		acctKeys:              acctKeys,
-		additionalLoadedAccts: make(map[solana.PublicKey]struct{}),
-		slotCtx:               slotCtx}
+	a := &loadedAcctSizeAccumulatorSimd186{
+		limit:    limit,
+		acctKeys: acctKeys,
+		slotCtx:  slotCtx,
+	}
+	a.additionalLoadedAccts = a.additionalBuf[:0]
+	return a
 }
 
 func (accum *loadedAcctSizeAccumulatorSimd186) wasAlreadyCounted(pubkey solana.PublicKey) bool {
@@ -238,9 +242,12 @@ func (accum *loadedAcctSizeAccumulatorSimd186) wasAlreadyCounted(pubkey solana.P
 			return true
 		}
 	}
-
-	_, exists := accum.additionalLoadedAccts[pubkey]
-	return exists
+	for _, addr := range accum.additionalLoadedAccts {
+		if addr == pubkey {
+			return true
+		}
+	}
+	return false
 }
 
 func (accum *loadedAcctSizeAccumulatorSimd186) add(amount uint64) error {
@@ -266,28 +273,28 @@ func (accum *loadedAcctSizeAccumulatorSimd186) collectAcct(acct *accounts.Accoun
 		return TxErrMaxLoadedAccountsDataSizeExceeded
 	}
 
-	if acct.Owner == addresses.BpfLoaderUpgradeableAddr {
-		acctState, err := sealevel.UnmarshalUpgradeableLoaderState(acct.Data)
-		if err == nil && acctState.Type == sealevel.UpgradeableLoaderStateTypeProgram {
-			programDataAddr := acctState.Program.ProgramDataAddress
-			if !accum.wasAlreadyCounted(programDataAddr) {
-				floorActive := accum.slotCtx.Features.IsActive(features.LoaderV3ProgramDataSizeFloor)
-				programDataLen, exists := accum.programDataLen(programDataAddr, floorActive)
-				var chargedSize uint64
-				if floorActive {
-					// Agave charges this minimum even for missing or closed ProgramData.
-					// Explicit transaction accounts and repeated implicit references are
-					// excluded by wasAlreadyCounted above.
-					chargedSize = safemath.SaturatingAddU64(txAcctBaseSize,
-						max(programDataLen, upgradeableLoaderProgramDataMetadataSize))
-				} else if exists {
-					chargedSize = safemath.SaturatingAddU64(txAcctBaseSize, programDataLen)
-				}
-				if err := accum.add(chargedSize); err != nil {
-					return err
-				}
-				accum.additionalLoadedAccts[programDataAddr] = struct{}{}
+	if acct.Owner == addresses.BpfLoaderUpgradeableAddr &&
+		len(acct.Data) >= 36 &&
+		binary.LittleEndian.Uint32(acct.Data[:4]) == sealevel.UpgradeableLoaderStateTypeProgram {
+		var programDataAddr solana.PublicKey
+		copy(programDataAddr[:], acct.Data[4:36])
+		if !accum.wasAlreadyCounted(programDataAddr) {
+			floorActive := accum.slotCtx.Features.IsActive(features.LoaderV3ProgramDataSizeFloor)
+			programDataLen, exists := accum.programDataLen(programDataAddr, floorActive)
+			var chargedSize uint64
+			if floorActive {
+				// Agave charges this minimum even for missing or closed ProgramData.
+				// Explicit transaction accounts and repeated implicit references are
+				// excluded by wasAlreadyCounted above.
+				chargedSize = safemath.SaturatingAddU64(txAcctBaseSize,
+					max(programDataLen, upgradeableLoaderProgramDataMetadataSize))
+			} else if exists {
+				chargedSize = safemath.SaturatingAddU64(txAcctBaseSize, programDataLen)
 			}
+			if err := accum.add(chargedSize); err != nil {
+				return err
+			}
+			accum.additionalLoadedAccts = append(accum.additionalLoadedAccts, programDataAddr)
 		}
 	}
 
@@ -333,10 +340,13 @@ func loadAndValidateTxAcctsSimd186(slotCtx *sealevel.SlotCtx, txAcctMetas []*sol
 	}
 
 	acctKeys := tx.Message.AccountKeys
-	accumulator := NewLoadedAcctSizeAccumulatorSimd186(slotCtx,
-		uint64(loadedAcctBytesLimit),
-		acctKeys)
-	accumulator.overrides = overrides
+	accumulator := loadedAcctSizeAccumulatorSimd186{
+		limit:     uint64(loadedAcctBytesLimit),
+		acctKeys:  acctKeys,
+		slotCtx:   slotCtx,
+		overrides: overrides,
+	}
+	accumulator.additionalLoadedAccts = accumulator.additionalBuf[:0]
 
 	addrTableLookupCost := safemath.SaturatingMulU64(uint64(len(tx.Message.AddressTableLookups)), addrLookupTableBaseSize)
 	err := accumulator.add(addrTableLookupCost)

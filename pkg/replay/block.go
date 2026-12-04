@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
 	"net"
@@ -23,6 +25,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/arena"
 	"github.com/Overclock-Validator/mithril/pkg/base58"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
@@ -281,9 +284,9 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 		if tx.Message.GetVersion() != solana.MessageVersionV0 {
 			continue
 		}
-
-		for _, addrTableKey := range tx.Message.GetAddressTableLookups().GetTableIDs() {
-			tables[addrTableKey] = nil
+		lookups := tx.Message.AddressTableLookups
+		for i := range lookups {
+			tables[lookups[i].AccountKey] = nil
 		}
 	}
 	if len(tables) == 0 {
@@ -294,7 +297,15 @@ func resolveAddrTableLookups(accountsDb blockAccountSource, block *b.Block, slot
 	for t := range tables {
 		tablesSlice = append(tablesSlice, t)
 	}
-	accts, err := accountsDb.GetAccountsBatch(context.Background(), block.Slot, tablesSlice)
+	var accts []*accounts.Account
+	var err error
+	if sharedSrc, ok := accountsDb.(interface {
+		GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+	}); ok {
+		accts, err = sharedSrc.GetAccountsBatchShared(context.Background(), block.Slot, tablesSlice)
+	} else {
+		accts, err = accountsDb.GetAccountsBatch(context.Background(), block.Slot, tablesSlice)
+	}
 	if err != nil {
 		return err
 	}
@@ -375,41 +386,180 @@ func ResolveAddrTableLookupsForTx(ctx context.Context, accountsDb *accountsdb.Ac
 const transactionPublicationNonTransactionSlack = 8
 const expectedTouchedAccountsPerTransaction = 2
 
+// Account keys in a block are chosen by its leader, so the table's hash is
+// seeded: with a known one, tens of thousands of keys could share one chain.
+var blockAcctHashSeed = maphash.MakeSeed()
+
+func blockAcctHash(key *solana.PublicKey) uint64 {
+	return maphash.Comparable(blockAcctHashSeed, [32]byte(*key))
+}
+
+type blockAcctDedupeSlot struct {
+	key      solana.PublicKey
+	epoch    uint32
+	writable bool
+}
+
+type blockAcctDeduper struct {
+	slots []blockAcctDedupeSlot
+	epoch uint32
+}
+
+var blockAcctDeduperPool = sync.Pool{
+	New: func() any {
+		return &blockAcctDeduper{slots: make([]blockAcctDedupeSlot, 4096)}
+	},
+}
+
+func (d *blockAcctDeduper) reset(minEntries int) {
+	want := 256
+	for want < minEntries*2 {
+		want <<= 1
+	}
+	if len(d.slots) < want {
+		d.slots = make([]blockAcctDedupeSlot, want)
+		d.epoch = 1
+		return
+	}
+	d.epoch++
+	if d.epoch == 0 {
+		clear(d.slots)
+		d.epoch = 1
+	}
+}
+
+func (d *blockAcctDeduper) grow() {
+	old := d.slots
+	oldEpoch := d.epoch
+	newLen := len(old) * 2
+	next := make([]blockAcctDedupeSlot, newLen)
+	mask := uint64(newLen - 1)
+	for i := range old {
+		if old[i].epoch != oldEpoch {
+			continue
+		}
+		k := old[i].key
+		h := blockAcctHash(&k)
+		pos := h & mask
+		for next[pos].epoch == 1 {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = blockAcctDedupeSlot{key: k, epoch: 1, writable: old[i].writable}
+	}
+	d.slots = next
+	d.epoch = 1
+}
+
+func (d *blockAcctDeduper) insertKey(pk solana.PublicKey, writable bool, pubkeys *[]solana.PublicKey, writableCount *int) {
+	if len(*pubkeys) >= len(d.slots)/2 {
+		d.grow()
+	}
+	slots := d.slots
+	mask := uint64(len(slots) - 1)
+	epoch := d.epoch
+	h := blockAcctHash(&pk)
+	pos := h & mask
+	for {
+		s := &slots[pos]
+		if s.epoch != epoch {
+			s.key = pk
+			s.epoch = epoch
+			s.writable = writable
+			*pubkeys = append(*pubkeys, pk)
+			if writable {
+				*writableCount++
+			}
+			return
+		}
+		if s.key == pk {
+			if writable && !s.writable {
+				s.writable = true
+				*writableCount++
+			}
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
 func extractAndDedupeBlockAccts(block *b.Block) ([]solana.PublicKey, int) {
 	var numPubkeys int
 	for _, tx := range block.Transactions {
 		numPubkeys += len(tx.Message.AccountKeys)
 	}
-
 	numPubkeys += len(block.UpdatedAccts)
-	pubkeyMap := make(map[solana.PublicKey]bool, numPubkeys)
+	if numPubkeys == 0 {
+		return nil, 0
+	}
+
+	d := blockAcctDeduperPool.Get().(*blockAcctDeduper)
+	estUnique := numPubkeys/2 + 64
+	d.reset(estUnique)
+	pubkeys := make([]solana.PublicKey, 0, min(numPubkeys, estUnique))
+	writableAccountCount := 0
 
 	for _, tx := range block.Transactions {
-		numStaticAccounts, numWritableLookupAccounts := messageAccountLayout(&tx.Message)
-		for idx, pk := range tx.Message.AccountKeys {
-			if messageAccountIsWritable(&tx.Message, idx, numStaticAccounts, numWritableLookupAccounts) {
-				pubkeyMap[pk] = true
-			} else if _, exists := pubkeyMap[pk]; !exists {
-				pubkeyMap[pk] = false
+		msg := &tx.Message
+		keys := msg.AccountKeys
+		nKeys := len(keys)
+		if nKeys == 0 {
+			continue
+		}
+		numStatic, numWritableLookup := messageAccountLayout(msg)
+		hdr := msg.Header
+		numReqSigs := int(hdr.NumRequiredSignatures)
+		numWritableSigned := numReqSigs - int(hdr.NumReadonlySignedAccounts)
+		numWritableUnsignedEnd := numStatic - int(hdr.NumReadonlyUnsignedAccounts)
+		writableLookupEnd := numStatic + numWritableLookup
+
+		slots := d.slots
+		mask := uint64(len(slots) - 1)
+		limit := len(slots) / 2
+		epoch := d.epoch
+
+		for idx := 0; idx < nKeys; idx++ {
+			writable := (idx < numWritableSigned) ||
+				(idx >= numReqSigs && idx < numWritableUnsignedEnd) ||
+				(idx >= numStatic && idx < writableLookupEnd)
+			if len(pubkeys) >= limit {
+				d.grow()
+				slots = d.slots
+				mask = uint64(len(slots) - 1)
+				limit = len(slots) / 2
+				epoch = d.epoch
+			}
+			pk := &keys[idx]
+			h := blockAcctHash(pk)
+			pos := h & mask
+			for {
+				s := &slots[pos]
+				if s.epoch != epoch {
+					s.key = *pk
+					s.epoch = epoch
+					s.writable = writable
+					pubkeys = append(pubkeys, *pk)
+					if writable {
+						writableAccountCount++
+					}
+					break
+				}
+				if s.key == *pk {
+					if writable && !s.writable {
+						s.writable = true
+						writableAccountCount++
+					}
+					break
+				}
+				pos = (pos + 1) & mask
 			}
 		}
 	}
-
 	for _, pk := range block.UpdatedAccts {
-		pubkeyMap[pk] = true
+		d.insertKey(pk, true, &pubkeys, &writableAccountCount)
 	}
-
-	pubkeys := make([]solana.PublicKey, len(pubkeyMap))
-	i := 0
-	writableAccountCount := 0
-	for pk, writable := range pubkeyMap {
-		pubkeys[i] = pk
-		i++
-		if writable {
-			writableAccountCount++
-		}
+	if len(d.slots) <= 65536 {
+		blockAcctDeduperPool.Put(d)
 	}
-
 	return pubkeys, writableAccountCount
 }
 
@@ -646,10 +796,9 @@ func loadBlockAccountsAndUpdateSysvars(
 	numAccts := len(slotAccts)
 	metrics.GlobalBlockReplay.AccountLoader.ParentAccounts = uint64(numAccts)
 	parentAccts := accounts.NewMemAccountsWithLen(uint64(numAccts))
+	parentMap := parentAccts.Map
 	for _, acct := range slotAccts {
-		if err = parentAccts.SetAccountWithoutLock(acct.Key, acct); err != nil {
-			return nil, nil, 0, bankSysvars, err
-		}
+		parentMap[acct.Key] = acct
 	}
 
 	// accts is a branch-local overlay over the pristine parent snapshot; execution
@@ -1065,6 +1214,7 @@ func loadBlockAccountsAndUpdateSysvars(
 	}
 
 	metrics.GlobalBlockReplay.AccountLoader.SysvarUpdates.AddTimingSince(phaseStart)
+	parentAccts.Seal()
 	return accts, parentAccts, publicationCapacity, bankSysvars, nil
 }
 
@@ -2390,6 +2540,40 @@ func ReplayBlocks(
 	// when the caller must halt (result.Error is already set). force=true
 	// force-folds the trailing partial chunk (epoch-boundary settlement and
 	// shutdown); force=false folds full chunks only.
+	// checkFoldSafetyAndDivergence performs the O(1) fail-closed safety,
+	// promoter-failure, and verifier-divergence checks ahead of ProcessBlock
+	// without stalling AdmittedToReplay on 128-slot fold construction/pruning.
+	checkFoldSafetyAndDivergence := func() (halt bool) {
+		defer func() {
+			if halt && rewardReadPublisher != nil {
+				rewardReadPublisher.ResetEpochRewardView()
+			}
+		}()
+		if promoter.failure != nil {
+			return true
+		}
+		if safety, ok := consensusEngine.(consensusengine.AlpenglowSafetyStatus); ok {
+			if err := safety.AlpenglowSafetyError(); err != nil {
+				if result.Error == nil {
+					result.Error = fmt.Errorf("ALPENGLOW SAFETY: %w; durable state remains at slot %d", err, mithrilState.LastRootedSlot)
+				}
+				mlog.Log.Errorf("ALPENGLOW SAFETY: refusing durable promotion after consensus fault: %v", err)
+				return true
+			}
+		}
+		if lastRootedWatermark > 0 && trailingVerifier != nil {
+			if div := trailingVerifier.Failure(); div != nil {
+				recordReplayDivergenceEvidence(mithrilState, div)
+				if result.Error == nil {
+					result.Error = fmt.Errorf("REPLAY DIVERGENCE (verified vs RPC): %w; halting — durable state remains at slot %d", div, mithrilState.LastRootedSlot)
+				}
+				mlog.Log.Errorf("REPLAY DIVERGENCE (verified vs RPC): %v; durable state remains at slot %d", div, mithrilState.LastRootedSlot)
+				return true
+			}
+		}
+		return false
+	}
+
 	foldRootedPrefix := func(force bool) (halt bool) {
 		defer func() {
 			if halt && rewardReadPublisher != nil {
@@ -2596,6 +2780,18 @@ func ReplayBlocks(
 	// Alpenglow: drive cert-based block/skip selection at the block source from the
 	// engine's ChainTracker when running native turbine in observer mode. Without this
 	// the decision source is nil and applyAlpenglowDecisionLocked is a no-op.
+	var observerFooterQ *footerCertQueue
+	// footerIngest counts goroutines feeding footer certificates to the
+	// consensus engine. Every way out of this function waits for them, so none
+	// touches the engine after replay has returned. The queue's sink may be
+	// kept by a reused Turbine source; once closed it ingests on the caller.
+	var footerIngest sync.WaitGroup
+	defer func() {
+		if observerFooterQ != nil {
+			observerFooterQ.close()
+		}
+		footerIngest.Wait()
+	}()
 	if useTurbine && consensusEngine != nil {
 		if ds, ok := consensusEngine.(consensusengine.AlpenglowDecisionSource); ok {
 			opts.TurbineAlpenglowBlockIDHints = true
@@ -2626,8 +2822,23 @@ func ReplayBlocks(
 		// catchup behind a certificate-skipped slot — the proof of the skip
 		// sits buffered one slot ahead of it. The engine dedupes, so the
 		// replay-time ingestion below stays as-is.
-		opts.AlpenglowFooterCertSink = func(raw []byte) {
-			ingestAlpenglowFooterCertificate(consensusEngine, raw)
+		if earlyFooterCertPrefetchEnabled && asyncObserverFooterCertsEnabled {
+			if _, ok := consensusEngine.(consensusengine.AlpenglowFooterCertificateSink); ok {
+				q := newFooterCertQueue(128, func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) })
+				observerFooterQ = q
+				footerIngest.Add(1)
+				go func() {
+					defer footerIngest.Done()
+					q.run(ctx.Done())
+				}()
+			}
+		}
+		// A reused source keeps this sink across attempts: it must not depend
+		// on this attempt's worker (see footerCertQueue).
+		if q := observerFooterQ; q != nil {
+			opts.AlpenglowFooterCertSink = func(raw []byte) { q.offer(raw, true) }
+		} else {
+			opts.AlpenglowFooterCertSink = func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) }
 		}
 	}
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
@@ -2726,11 +2937,49 @@ func ReplayBlocks(
 		prefetcher = newAccountPrefetcher(src, acctsDb, accountPrefetchAhead, accountPrefetchWorkers, tipWarmEnabled)
 		defer prefetcher.Close()
 		defer prefetcher.installRefsHook()()
-		blockStream.SetReplayEmitHook(prefetcher.Offer)
 		mlog.Log.Infof("account prefetch: on, %d slot ahead of replay, %d storage workers, programs preloaded, tip warming %t", prefetcher.ahead, prefetcher.workers, prefetcher.tipWarm)
 	} else {
 		mlog.Log.Infof("account prefetch: off (MITHRIL_ACCOUNT_PREFETCH=0)")
 	}
+	// Work a queued block needs that does not depend on its parent's execution
+	// starts when the block is queued, so it overlaps the blocks ahead of it.
+	defer unrootedTailState.votePrecompute.close()
+	if earlyFooterCertPrefetchEnabled && epochSchedule != nil {
+		// Only the live observer (above) ingests certificates ahead of replay.
+		// Offline replay feeds the engine as it admits each block, so finality
+		// does not run ahead of the blocks it decides about.
+		turbine.SetFooterCertHook(func(slot uint64, shredVersion uint16, skipRaw, notarRaw, finalRaw []byte) {
+			near := nearReplay(slot, global.ReplayFrontier())
+			if near {
+				offerRewardCertPrefetchRaw(slot, shredVersion, skipRaw, notarRaw, epochSchedule)
+			}
+			if len(finalRaw) > 0 {
+				if near {
+					startFinalCertPrefetchRaw(slot, finalRaw, epochSchedule, shredVersion, false)
+				}
+				if observerFooterQ != nil {
+					observerFooterQ.offer(finalRaw, false)
+				}
+			}
+		})
+		turbine.SetFooterVotePrecomputeHook(func(slot, parentSlot uint64, shredVersion uint16, producerTimeNanos int64, skipRaw, notarRaw, finalRaw []byte) {
+			offerVoteRewardPrecomputeFromFooter(slot, parentSlot, shredVersion, producerTimeNanos, skipRaw, notarRaw, finalRaw, unrootedTailState, epochSchedule)
+		})
+		defer func() {
+			turbine.SetFooterCertHook(nil)
+			turbine.SetFooterVotePrecomputeHook(nil)
+		}()
+	}
+	blockStream.SetReplayEmitHook(func(blk *b.Block) {
+		if prefetcher != nil {
+			prefetcher.Offer(blk)
+		}
+		offerRewardCertPrefetch(blk, epochSchedule)
+		if blk != nil && !blk.IsSkipped {
+			startFinalCertPrefetch(blk, epochSchedule, blk.AlpenglowShredVersion)
+			offerVoteRewardPrecompute(blk, unrootedTailState, epochSchedule)
+		}
+	})
 
 	if !isLive {
 		blockStream.DownloadInitialBlocks()
@@ -2988,6 +3237,7 @@ func ReplayBlocks(
 			parentMark               streamingFrontierMark
 			handedOffAt              time.Time
 			newestShredSlotAtHandoff uint64
+			footerCertCh             chan []alpenglow.BlockID
 		)
 
 		{
@@ -3202,6 +3452,10 @@ func ReplayBlocks(
 				}
 			}
 
+			if !block.IsSkipped {
+				offerVoteRewardPrecompute(block, unrootedTailState, epochSchedule)
+			}
+
 			// Alpenglow: feed the observed block to the consensus engine. This is a
 			// consensus boundary, not telemetry: a latched pool/tracker fault stops
 			// replay before execution or durable promotion can continue.
@@ -3216,10 +3470,21 @@ func ReplayBlocks(
 					break
 				}
 				if len(block.AlpenglowFinalCert) > 0 {
-					finalized := ingestAlpenglowFooterCertificate(consensusEngine, block.AlpenglowFinalCert)
-					if unrootedTailState != nil { // gate capture: only meaningful (and pruned) on the promotion path
-						for _, fin := range finalized {
-							alpenglowFooterFinalized[fin.Slot] = fin.Hash
+					if !block.IsSkipped && footerCertBesideExecution(block.Slot, currentEpoch, epochSchedule) {
+						rawCert := bytes.Clone(block.AlpenglowFinalCert)
+						ch := make(chan []alpenglow.BlockID, 1)
+						footerIngest.Add(1)
+						go func() {
+							defer footerIngest.Done()
+							ch <- ingestAlpenglowFooterCertificate(consensusEngine, rawCert)
+						}()
+						footerCertCh = ch
+					} else {
+						finalized := ingestAlpenglowFooterCertificate(consensusEngine, block.AlpenglowFinalCert)
+						if unrootedTailState != nil { // gate capture: only meaningful (and pruned) on the promotion path
+							for _, fin := range finalized {
+								alpenglowFooterFinalized[fin.Slot] = fin.Hash
+							}
 						}
 					}
 				}
@@ -3234,6 +3499,14 @@ func ReplayBlocks(
 			// selected block in either case.
 			if sw := switchSweeper.sweep(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier); sw != nil {
 				streamer.discard("fork_switch")
+				if footerCertCh != nil {
+					if finalized := <-footerCertCh; unrootedTailState != nil {
+						for _, fin := range finalized {
+							alpenglowFooterFinalized[fin.Slot] = fin.Hash
+						}
+					}
+					footerCertCh = nil
+				}
 				if handleAlpenglowSwitch(sw, func() bool {
 					blockStream.RewindForAlpenglowSwitch(sw.Slot, sw.Certified)
 					return true
@@ -3271,11 +3544,22 @@ func ReplayBlocks(
 				// lines between slot rows are noise. Full detail in logs.
 				mlog.Log.FileOnlyf("forkchoice: rooted watermark advanced to slot %d", rooted)
 			}
-			// Fold the rooted RAM prefix onto disk (irreversible) through the
-			// shared dual-watermark + Alpenglow gate. Runs every iteration so
-			// verified progress alone advances the watermark and a verifier
-			// divergence halts promptly even while finality is flat.
-			if foldRootedPrefix(false) {
+			// Run O(1) fail-closed safety/divergence checks before executing the
+			// admitted block; defer the heavier 128-slot fold job snapshot and
+			// WorkingSet.PromotePrefix to right after ProcessBlock completes so
+			// tip replay never stalls inside AdmittedToReplay every 128 slots.
+			// Nil or skipped blocks fold immediately.
+			haltBeforeReplay := false
+			if block == nil || block.IsSkipped {
+				haltBeforeReplay = foldRootedPrefix(false)
+			} else {
+				haltBeforeReplay = checkFoldSafetyAndDivergence()
+			}
+			if haltBeforeReplay {
+				if footerCertCh != nil {
+					<-footerCertCh
+					footerCertCh = nil
+				}
 				break
 			}
 
@@ -3322,6 +3606,10 @@ func ReplayBlocks(
 		}
 
 		if ctx.Err() != nil {
+			if footerCertCh != nil {
+				<-footerCertCh
+				footerCertCh = nil
+			}
 			mlog.Log.Infof("context cancelled, stopping replay: %v", ctx.Err())
 			result.WasCancelled = true
 			break
@@ -3603,6 +3891,27 @@ func ReplayBlocks(
 		}
 		processBlockEnd := time.Now()
 		metrics.GlobalBlockReplay.ProcessBlock.AddTiming(processBlockEnd.Sub(processBlockStart))
+		if footerCertCh != nil {
+			if finalized := <-footerCertCh; unrootedTailState != nil {
+				for _, fin := range finalized {
+					alpenglowFooterFinalized[fin.Slot] = fin.Hash
+				}
+			}
+			footerCertCh = nil
+			// The certificate was verified beside execution, after the rooted
+			// watermark was sampled for this block. Take up the finality it
+			// added before the fold and the capacity check below use it.
+			if certRooted, certOk := alpenglowRootedSlot(consensusEngine); certOk && certRooted > lastRootedWatermark {
+				lastRootedWatermark = certRooted
+				mlog.Log.FileOnlyf("forkchoice: rooted watermark advanced to slot %d", certRooted)
+			}
+			// A consensus fault the certificate raised stops replay before the
+			// bank is published anywhere.
+			if err == nil && checkFoldSafetyAndDivergence() {
+				global.ClearPendingStakePubkeys()
+				break
+			}
+		}
 		if wholeBlock && err == nil {
 			recordProcessBlockUnstaged(processBlockEnd.Sub(processBlockStart), block.Slot)
 		}
@@ -3814,11 +4123,31 @@ func ReplayBlocks(
 			break
 		}
 
+		// Fold the rooted RAM prefix onto disk (irreversible) through the
+		// shared dual-watermark + Alpenglow gate now that this slot is replayed
+		// and handed off, keeping 128-slot fold construction/pruning off the
+		// critical tip-replay path. Certificates that arrived during execution
+		// may call for a fork switch, which the sweep at the next block (or the
+		// wait for it) makes. Folding first would meet the contradiction in the
+		// promotion gate and halt instead, so the fold waits for the sweep.
+		if switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier) == nil && foldRootedPrefix(false) {
+			break
+		}
+
 		// Rooted-durable backpressure runs only after this slot is complete and its
 		// resume context is attached. If the async writer is merely slower than
 		// replay, wait for safe folds before admitting any more account data. Each
 		// additional fold must pass the same gates as normal promotion.
-		if unrootedTailState.OverCap() {
+		// A fork switch reported during execution is made by the sweep before
+		// the next block. Folding at capacity first would meet the
+		// contradiction in the promotion gate and halt, so capacity waits for
+		// that sweep too; the switch itself releases retained state.
+		capSwitchPending := false
+		if unrootedTailState.OverCap() && switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier) != nil {
+			capSwitchPending = true
+			mlog.Log.Infof("rooted-durable: at capacity at slot %d with a fork switch pending; folding after the switch", block.Slot)
+		}
+		if !capSwitchPending && unrootedTailState.OverCap() {
 			hadInFlightFold := promoter.inFlight
 			pressureStart := time.Now()
 			mlog.Log.Infof("rooted-durable: memory/slot backpressure at slot %d (held_slots=%d retained_bytes=%d)", block.Slot, unrootedTailState.overlay.HeldSlots(), unrootedTailState.overlay.RetainedBytes())
@@ -4221,6 +4550,11 @@ func compileWritableAndModifiedAccts(slotCtx *sealevel.SlotCtx, block *b.Block, 
 }
 
 func compileAccountsWithVoteVersions(slotCtx *sealevel.SlotCtx, block *b.Block, rentAccts []*accounts.Account, versions votePublicationVersions) ([]*accounts.Account, []*accounts.Account) {
+	writable, modified, _ := compileAccountsWithPrehash(slotCtx, block, rentAccts, versions, nil)
+	return writable, modified
+}
+
+func compileAccountsWithPrehash(slotCtx *sealevel.SlotCtx, block *b.Block, rentAccts []*accounts.Account, versions votePublicationVersions, prehash *streamingPrehash) ([]*accounts.Account, []*accounts.Account, []*prehashedAccountEntry) {
 	adhRemoved := accountsDeltaHashRemoved(slotCtx)
 	sysvarAccts := collectSysvarAcctsForAdh(slotCtx)
 	var writableAccts []*accounts.Account
@@ -4235,7 +4569,8 @@ func compileAccountsWithVoteVersions(slotCtx *sealevel.SlotCtx, block *b.Block, 
 		}
 	}
 	modifiedAccts := make([]*accounts.Account, 0, len(slotCtx.ModifiedAccts)+len(block.UpdatedAccts)+len(rentAccts)+4)
-	modifiedAccts = appendModifiedAccountCopiesWithVotes(modifiedAccts, slotCtx, versions)
+	var matchedPrehash []*prehashedAccountEntry
+	modifiedAccts, matchedPrehash = appendModifiedAccountCopiesWithPrehash(modifiedAccts, slotCtx, versions, prehash)
 
 	for _, eua := range block.EpochUpdatedAccts {
 		if eua == nil {
@@ -4271,14 +4606,15 @@ func compileAccountsWithVoteVersions(slotCtx *sealevel.SlotCtx, block *b.Block, 
 	}
 	modifiedAccts = append(modifiedAccts, sysvarAccts...)
 
-	return writableAccts, modifiedAccts
+	return writableAccts, modifiedAccts, matchedPrehash
 }
 
 // modifiedAccountCopyMaxWorkers bounds the goroutines copying modified
 // accounts, and modifiedAccountsPerCopyWorker keeps small slots on fewer.
 const (
-	modifiedAccountCopyMaxWorkers = 8
-	modifiedAccountsPerCopyWorker = 128
+	modifiedAccountCopyMaxWorkers = 16
+	modifiedAccountsPerCopyWorker = 32
+	modifiedAccountCopyClaimSize  = 16
 )
 
 // appendModifiedAccountCopies appends a copy of every account the slot
@@ -4294,6 +4630,11 @@ func appendModifiedAccountCopies(dst []*accounts.Account, slotCtx *sealevel.Slot
 }
 
 func appendModifiedAccountCopiesWithVotes(dst []*accounts.Account, slotCtx *sealevel.SlotCtx, versions votePublicationVersions) []*accounts.Account {
+	out, _ := appendModifiedAccountCopiesWithPrehash(dst, slotCtx, versions, nil)
+	return out
+}
+
+func appendModifiedAccountCopiesWithPrehash(dst []*accounts.Account, slotCtx *sealevel.SlotCtx, versions votePublicationVersions, prehash *streamingPrehash) ([]*accounts.Account, []*prehashedAccountEntry) {
 	keys := make([]solana.PublicKey, 0, len(slotCtx.ModifiedAccts))
 	for pk := range slotCtx.ModifiedAccts {
 		keys = append(keys, pk)
@@ -4301,45 +4642,97 @@ func appendModifiedAccountCopiesWithVotes(dst []*accounts.Account, slotCtx *seal
 	base := len(dst)
 	dst = append(dst, make([]*accounts.Account, len(keys))...)
 	copies := dst[base:]
+	var matched []*prehashedAccountEntry
+	if prehash != nil && len(keys) > 0 {
+		matched = make([]*prehashedAccountEntry, len(keys))
+	}
 	workers := max(1, min(modifiedAccountCopyMaxWorkers, runtime.GOMAXPROCS(0), (len(keys)+modifiedAccountsPerCopyWorker-1)/modifiedAccountsPerCopyWorker))
-	chunk := (len(keys) + workers - 1) / workers
 	errs := make([]error, workers)
 	type reuseCount struct{ accounts, bytes uint64 }
 	var reused *[modifiedAccountCopyMaxWorkers]reuseCount
 	if versions != nil {
 		reused = new([modifiedAccountCopyMaxWorkers]reuseCount)
 	}
+	directMappingFrozen := slotCtx.Replay &&
+		slotCtx.Features != nil &&
+		slotCtx.Features.IsActive(features.VirtualAddressSpaceAdjustments) &&
+		slotCtx.Features.IsActive(features.AccountDataDirectMapping)
+	var claimed atomic.Int64
 	copyRange := func(worker int) {
 		var reusedAccounts, reusedBytes uint64
-		for i := worker * chunk; i < min(len(keys), (worker+1)*chunk); i++ {
-			key := keys[i]
-			if versions != nil {
-				if expected := versions[key]; expected != nil {
-					acct, err := slotCtx.GetAccountShared(key)
-					if err != nil {
-						errs[worker] = fmt.Errorf("unable to get %s: %w", key, err)
-						return
+		for {
+			end := int(claimed.Add(modifiedAccountCopyClaimSize))
+			start := end - modifiedAccountCopyClaimSize
+			if start >= len(keys) {
+				break
+			}
+			for i := start; i < min(end, len(keys)); i++ {
+				key := keys[i]
+				if versions != nil {
+					if expected := versions[key]; expected != nil {
+						acct, err := slotCtx.GetAccountShared(key)
+						if err != nil {
+							errs[worker] = fmt.Errorf("unable to get %s: %w", key, err)
+							return
+						}
+						if expected == acct {
+							// Replay has joined the reward writers. The captured payload
+							// is privately owned and stays immutable after publication.
+							if published := slotCtx.PrehashedVotePublished[expected]; published != nil {
+								copies[i] = published
+							} else {
+								header := *acct
+								header.Data = acct.Data[:len(acct.Data):len(acct.Data)]
+								copies[i] = &header
+							}
+							reusedAccounts++
+							reusedBytes += uint64(len(acct.Data))
+						} else {
+							copies[i] = acct.Clone()
+						}
+						continue
 					}
-					if expected == acct {
-						// Replay has joined the reward writers. The captured payload
-						// is privately owned and stays immutable after publication.
+				}
+				if prehash != nil {
+					if entry, ok := prehash.matchDetached(key); ok {
+						copies[i] = entry.detached
+						matched[i] = entry
+						continue
+					}
+				}
+				var acct *accounts.Account
+				var err error
+				if directMappingFrozen {
+					// Under VASA + AccountDataDirectMapping, neither aligned nor unaligned
+					// BPF deserialization aliases SerializedParameterArena into Account.Data,
+					// and replay has joined all slot writers before finalization. Wrap a
+					// frozen header with cap==len instead of cloning every payload.
+					// Data that was cut short is copied: the retained bytes count
+					// its length, not the buffer it would keep.
+					acct, err = slotCtx.GetAccountShared(key)
+					if err == nil && cap(acct.Data)-len(acct.Data) > len(acct.Data)/8 {
+						acct = acct.CloneLarge(modifiedAccountCopyMaxWorkers)
+					} else if err == nil {
 						header := *acct
 						header.Data = acct.Data[:len(acct.Data):len(acct.Data)]
-						copies[i] = &header
-						reusedAccounts++
-						reusedBytes += uint64(len(acct.Data))
-					} else {
-						copies[i] = acct.Clone()
+						acct = &header
 					}
-					continue
+				} else if modifiedAccountCopySplitLarge {
+					// Same copy as GetAccount, with a large account's data copied
+					// in several pieces at once.
+					acct, err = slotCtx.GetAccountShared(key)
+					if err == nil {
+						acct = acct.CloneLarge(modifiedAccountCopyMaxWorkers)
+					}
+				} else {
+					acct, err = slotCtx.GetAccount(key)
 				}
+				if err != nil {
+					errs[worker] = fmt.Errorf("unable to get %s: %w", keys[i], err)
+					return
+				}
+				copies[i] = acct
 			}
-			acct, err := slotCtx.GetAccount(key)
-			if err != nil {
-				errs[worker] = fmt.Errorf("unable to get %s: %w", keys[i], err)
-				return
-			}
-			copies[i] = acct
 		}
 		if reused != nil {
 			reused[worker] = reuseCount{reusedAccounts, reusedBytes}
@@ -4349,13 +4742,14 @@ func appendModifiedAccountCopiesWithVotes(dst []*accounts.Account, slotCtx *seal
 		copyRange(0)
 	} else {
 		var wg sync.WaitGroup
-		for worker := range workers {
+		for worker := 1; worker < workers; worker++ {
 			wg.Add(1)
-			go func() {
+			go func(w int) {
 				defer wg.Done()
-				copyRange(worker)
-			}()
+				copyRange(w)
+			}(worker)
 		}
+		copyRange(0)
 		wg.Wait()
 	}
 	for _, err := range errs {
@@ -4369,7 +4763,8 @@ func appendModifiedAccountCopiesWithVotes(dst []*accounts.Account, slotCtx *seal
 			metrics.GlobalBlockReplay.ReusedVotePublicationBytes += n.bytes
 		}
 	}
-	return dst
+
+	return dst, matched
 }
 
 // EncodeRecentBlockhashes deep-copies the RecentBlockhashes sysvar into the
@@ -5090,3 +5485,6 @@ func recordFullToReplayed(block *b.Block) time.Time {
 	_ = statsd.Duration(statsd.ReplayFullToReplayed, fullToReplayed, nil)
 	return now
 }
+
+// MITHRIL_MODIFIED_COPY_SPLIT_LARGE=0 copies every modified account on one goroutine.
+var modifiedAccountCopySplitLarge = os.Getenv("MITHRIL_MODIFIED_COPY_SPLIT_LARGE") != "0"

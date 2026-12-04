@@ -110,6 +110,10 @@ type SlotCtx struct {
 	TotalEpochStake           uint64
 	FinalBankhash             []byte
 	AcctsLtHash               *lthash.LtHash
+	PrehashedLtDeltas         map[*accounts.Account]*lthash.LtHash
+	PrehashedBaseDelta        *lthash.LtHash
+	PrehashedSkip             map[*accounts.Account]struct{}
+	PrehashedVotePublished    map[*accounts.Account]*accounts.Account
 	EpochsAcctHash            []byte
 	Replay                    bool
 	LamportsBurnt             uint64
@@ -543,6 +547,14 @@ func (slotCtx *SlotCtx) GetAccountShared(pubkey solana.PublicKey) (*accounts.Acc
 	return accounts.GetAccountByValue(slotCtx.Accounts, pubkey)
 }
 
+func (slotCtx *SlotCtx) GetAccountSharedWithOrigin(pubkey solana.PublicKey) (*accounts.Account, bool, error) {
+	if ov, ok := slotCtx.Accounts.(*accounts.OverlayAccounts); ok {
+		return ov.GetAccountSharedWithOrigin(pubkey)
+	}
+	acct, err := accounts.GetAccountByValue(slotCtx.Accounts, pubkey)
+	return acct, false, err
+}
+
 func (slotCtx *SlotCtx) GetParentAccount(pubkey solana.PublicKey) (*accounts.Account, error) {
 	if slotCtx.ParentReadHook != nil {
 		slotCtx.ParentReadHook(pubkey)
@@ -661,6 +673,21 @@ func (slotCtx *SlotCtx) RecordModifiedAcct(pubkey solana.PublicKey) {
 		slotCtx.WritableAccts[pubkey] = true
 	}
 	slotCtx.ModifiedAccts[pubkey] = true
+}
+
+func (slotCtx *SlotCtx) RecordModifiedAcctsBatch(pubkeys []solana.PublicKey) {
+	if len(pubkeys) == 0 {
+		return
+	}
+	slotCtx.AcctMapsMu.Lock()
+	defer slotCtx.AcctMapsMu.Unlock()
+	recordWritable := slotCtx.Features == nil || !slotCtx.Features.IsActive(features.RemoveAccountsDeltaHash)
+	for _, pubkey := range pubkeys {
+		if recordWritable {
+			slotCtx.WritableAccts[pubkey] = true
+		}
+		slotCtx.ModifiedAccts[pubkey] = true
+	}
 }
 
 func (slotCtx *SlotCtx) RecordModifiedAccountStates(accountStates []*accounts.Account, touched []bool) {

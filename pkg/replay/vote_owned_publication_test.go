@@ -62,13 +62,14 @@ func TestVoteOwnedPublicationRewardPipeline(t *testing.T) {
 	bank, _ := fx.bank(t)
 	expected, _ := fx.bank(t)
 	update := fx.update(bank)
-	update.versions = make(votePublicationVersions)
+	versions := make(votePublicationVersions)
+	update.versions = &versions
 	got, err := runVoteAccountUpdates(bank, update)
 	require.NoError(t, err)
 	want, err := runVoteAccountUpdates(expected, fx.update(expected))
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-	require.NotEmpty(t, update.versions)
+	require.NotEmpty(t, *update.versions)
 	accountsBefore := metrics.GlobalBlockReplay.ReusedVotePublicationAccounts
 	bytesBefore := metrics.GlobalBlockReplay.ReusedVotePublicationBytes
 	t.Cleanup(func() {
@@ -76,7 +77,7 @@ func TestVoteOwnedPublicationRewardPipeline(t *testing.T) {
 		metrics.GlobalBlockReplay.ReusedVotePublicationBytes = bytesBefore
 	})
 
-	out := appendModifiedAccountCopiesWithVotes(nil, bank, update.versions)
+	out := appendModifiedAccountCopiesWithVotes(nil, bank, *update.versions)
 	for _, acct := range out {
 		golden, err := expected.GetAccount(acct.Key)
 		require.NoError(t, err)

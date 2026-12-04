@@ -2358,6 +2358,14 @@ func (bs *BlockSource) RejectAlpenglowParentSwitch(event AlpenglowParentSwitch) 
 // - Immediately retries N+1 if it failed (don't wait for 200ms ticker)
 func (bs *BlockSource) SetLastExecutedSlot(slot uint64) {
 	bs.lastExecutedSlot.Store(slot)
+	// At tip nothing else moves the shred spool's floor. Every 32 slots is
+	// often enough: the spool keeps hundreds of slots behind replay.
+	if slot%32 == 0 && !bs.repairCatchupActive() {
+		bs.alpenglowMu.Lock()
+		receiver := bs.activeTurbineReceiver
+		bs.alpenglowMu.Unlock()
+		receiver.AdvanceSpoolBehindReplay(slot)
+	}
 
 	advancedFrontier := false
 	bs.reorderMu.Lock()

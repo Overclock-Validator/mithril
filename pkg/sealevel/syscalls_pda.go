@@ -1,9 +1,8 @@
 package sealevel
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
-	"math"
 
 	"github.com/Overclock-Validator/mithril/pkg/cu"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
@@ -13,7 +12,7 @@ import (
 const MaxSeeds = 16
 const MaxSeedLen = 32
 
-func translateAndValidateSeeds(vm sbpf.VM, seedsAddr, seedsLen uint64) ([][]byte, error) {
+func translateAndValidateSeedsInto(vm sbpf.VM, seedsAddr, seedsLen uint64, buf *[MaxSeeds][]byte) ([][]byte, error) {
 	if seedsLen > MaxSeeds {
 		return nil, SyscallErrMaxSeedLengthExceeded
 	}
@@ -27,22 +26,17 @@ func translateAndValidateSeeds(vm sbpf.VM, seedsAddr, seedsLen uint64) ([][]byte
 		return nil, err
 	}
 
-	var data []byte
-	reader := bytes.NewReader(seedsData)
-	seedsRet := make([][]byte, 0)
-
+	seedsRet := buf[:0]
 	for count := uint64(0); count < seedsLen; count++ {
-		var vec VectorDescrC
-		err = vec.Unmarshal(reader)
-		if err != nil {
-			return nil, err
-		}
+		off := count * 16
+		addr := binary.LittleEndian.Uint64(seedsData[off : off+8])
+		length := binary.LittleEndian.Uint64(seedsData[off+8 : off+16])
 
-		if vec.Len > MaxSeedLen {
+		if length > MaxSeedLen {
 			return nil, SyscallErrMaxSeedLengthExceeded
 		}
 
-		data, err = vm.Translate(vec.Addr, vec.Len, false)
+		data, err := vm.Translate(addr, length, false)
 		if err != nil {
 			return nil, err
 		}
@@ -52,6 +46,17 @@ func translateAndValidateSeeds(vm sbpf.VM, seedsAddr, seedsLen uint64) ([][]byte
 	return seedsRet, nil
 }
 
+func translateAndValidateSeeds(vm sbpf.VM, seedsAddr, seedsLen uint64) ([][]byte, error) {
+	var buf [MaxSeeds][]byte
+	seeds, err := translateAndValidateSeedsInto(vm, seedsAddr, seedsLen, &buf)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, len(seeds))
+	copy(out, seeds)
+	return out, nil
+}
+
 func SyscallCreateProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programIdAddr, addressAddr uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
 	err := execCtx.ComputeMeter.Consume(cu.CUCreateProgramAddressUnits)
@@ -59,7 +64,8 @@ func SyscallCreateProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programIdA
 		return syscallCuErr()
 	}
 
-	seeds, err := translateAndValidateSeeds(vm, seedsAddr, seedsLen)
+	var seedsBuf [MaxSeeds][]byte
+	seeds, err := translateAndValidateSeedsInto(vm, seedsAddr, seedsLen, &seedsBuf)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -69,7 +75,7 @@ func SyscallCreateProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programIdA
 		return syscallErr(err)
 	}
 
-	newAddress, err := solana.CreateProgramAddressBytes(seeds, programId)
+	newAddress, err := solana.CreateProgramAddress32(seeds, programId)
 	if err != nil {
 		return syscallSuccess(1)
 	}
@@ -79,7 +85,7 @@ func SyscallCreateProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programIdA
 		return syscallErr(err)
 	}
 
-	copy(address, newAddress)
+	copy(address, newAddress[:])
 	return syscallSuccess(0)
 }
 
@@ -92,7 +98,8 @@ func SyscallTryFindProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programId
 		return syscallCuErr()
 	}
 
-	seeds, err := translateAndValidateSeeds(vm, seedsAddr, seedsLen)
+	var seedsBuf [MaxSeeds][]byte
+	seeds, err := translateAndValidateSeedsInto(vm, seedsAddr, seedsLen, &seedsBuf)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -102,40 +109,27 @@ func SyscallTryFindProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programId
 		return syscallErr(err)
 	}
 
-	for bumpSeed := uint8(math.MaxUint8); bumpSeed > 0; bumpSeed-- {
-		seedsWithBump := make([][]byte, 0)
-		for _, seed := range seeds {
-			seedsWithBump = append(seedsWithBump, seed)
-		}
-		seedsWithBump = append(seedsWithBump, []byte{bumpSeed})
-
-		var newAddress []byte
-		newAddress, err = solana.CreateProgramAddressBytes(seedsWithBump, programId)
-		if err == nil {
-			var bumpSeedOut []byte
-			bumpSeedOut, err = vm.Translate(bumpSeedAddr, 1, true)
-			if err != nil {
-				return syscallErr(err)
-			}
-			var addressOut []byte
-			addressOut, err = vm.Translate(addressAddr, 32, true)
-			if err != nil {
-				return syscallErr(err)
-			}
-			if !isNonOverlapping(bumpSeedAddr, 1, addressAddr, 32) {
-				err = SyscallErrCopyOverlapping
-				return syscallErr(err)
-			}
-			bumpSeedOut[0] = bumpSeed
-			copy(addressOut, newAddress)
-
-			// address found
-			return syscallSuccess(0)
-		}
-		err = execCtx.ComputeMeter.Consume(cu.CUCreateProgramAddressUnits)
+	newAddress, bumpSeed, found, err := solana.FindProgramAddress32(seeds, programId, func() error {
+		return execCtx.ComputeMeter.Consume(cu.CUCreateProgramAddressUnits)
+	})
+	if err != nil {
+		return syscallCuErr()
+	}
+	if found {
+		bumpSeedOut, err := vm.Translate(bumpSeedAddr, 1, true)
 		if err != nil {
-			return syscallCuErr()
+			return syscallErr(err)
 		}
+		addressOut, err := vm.Translate(addressAddr, 32, true)
+		if err != nil {
+			return syscallErr(err)
+		}
+		if !isNonOverlapping(bumpSeedAddr, 1, addressAddr, 32) {
+			return syscallErr(SyscallErrCopyOverlapping)
+		}
+		bumpSeedOut[0] = bumpSeed
+		copy(addressOut, newAddress[:])
+		return syscallSuccess(0)
 	}
 
 	// address not found

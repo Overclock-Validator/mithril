@@ -3,6 +3,7 @@ package sealevel
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/cu"
@@ -52,13 +53,8 @@ func translateInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 		return Instruction{}, err
 	}
 
-	byteReader := bytes.NewReader(ixData)
 	var ix SolInstructionC
-
-	err = ix.Unmarshal(byteReader)
-	if err != nil {
-		return Instruction{}, err
-	}
+	ix.decode(ixData)
 
 	err = checkInstructionSize(executionCtx(vm), ix.AccountsLen, ix.DataLen)
 	if err != nil {
@@ -135,13 +131,8 @@ func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 		return Instruction{}, err
 	}
 
-	byteReader := bytes.NewReader(ixData)
-
 	var ix SolInstructionRust
-	err = ix.Unmarshal(byteReader)
-	if err != nil {
-		return Instruction{}, err
-	}
+	ix.decode(ixData)
 
 	err = checkInstructionSize(executionCtx(vm), ix.Accounts.Len, ix.Data.Len)
 	if err != nil {
@@ -199,21 +190,16 @@ func translateSigners(vm sbpf.VM, programId solana.PublicKey, signersSeedsAddr, 
 		return nil, err
 	}
 
-	byteReader := bytes.NewReader(signerSeedsMem)
-	var signerSeeds []VectorDescrC
+	var signerSeedsBuf [MaxSigners]VectorDescrC
+	signerSeeds := signerSeedsBuf[:signersSeedsLen]
 	for count := uint64(0); count < signersSeedsLen; count++ {
-		var s VectorDescrC
-		err = s.Unmarshal(byteReader)
-		if err != nil {
-			return nil, err
-		}
-		signerSeeds = append(signerSeeds, s)
+		signerSeeds[count].decode(signerSeedsMem[count*SolSignerSeedsCSize:])
 	}
 
-	var pdas []solana.PublicKey
+	pdas := make([]solana.PublicKey, 0, signersSeedsLen)
+	var seedBytesBuf [MaxSeeds][]byte
 
 	for _, signerSeed := range signerSeeds {
-
 		if signerSeed.Len > MaxSeeds {
 			return nil, SyscallErrMaxSeedLengthExceeded
 		}
@@ -224,21 +210,10 @@ func translateSigners(vm sbpf.VM, programId solana.PublicKey, signersSeedsAddr, 
 			return nil, err
 		}
 
-		seedReader := bytes.NewReader(mem)
-		var seeds []VectorDescrC
-
+		seedBytes := seedBytesBuf[:0]
 		for i := uint64(0); i < signerSeed.Len; i++ {
 			var seed VectorDescrC
-			err = seed.Unmarshal(seedReader)
-			if err != nil {
-				return nil, err
-			}
-			seeds = append(seeds, seed)
-		}
-
-		var seedBytes [][]byte
-
-		for _, seed := range seeds {
+			seed.decode(mem[i*SolSignerSeedsCSize:])
 			seedFragmentMem, err := vm.Translate(seed.Addr, seed.Len, false)
 			if err != nil {
 				return nil, err
@@ -247,11 +222,11 @@ func translateSigners(vm sbpf.VM, programId solana.PublicKey, signersSeedsAddr, 
 		}
 
 		// The PDA syscalls' derivation, whose on-curve check is memoized.
-		pubkey, err := mithrilsolana.CreateProgramAddressBytes(seedBytes, programId[:])
+		pubkey, err := mithrilsolana.CreateProgramAddress32(seedBytes, programId[:])
 		if err != nil {
 			return nil, PubkeyErrInvalidSeeds
 		}
-		pdas = append(pdas, solana.PublicKeyFromBytes(pubkey))
+		pdas = append(pdas, solana.PublicKey(pubkey))
 	}
 
 	return pdas, nil
@@ -405,6 +380,10 @@ func translateSerializedAccountData(vm sbpf.VM, execCtx *ExecutionCtx, addr, siz
 }
 
 func translateAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64) ([]SolAccountInfoC, []solana.PublicKey, error) {
+	return translateAccountInfosCInto(vm, accountInfosAddr, accountInfosLen, nil, nil)
+}
+
+func translateAccountInfosCInto(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64, infosBuf []SolAccountInfoC, keysBuf []solana.PublicKey) ([]SolAccountInfoC, []solana.PublicKey, error) {
 	size := safemath.SaturatingMulU64(accountInfosLen, SolAccountInfoCSize)
 	execCtx := executionCtx(vm)
 	if syscallParameterAddressRangeRestricted(execCtx, accountInfosAddr, size) {
@@ -417,7 +396,12 @@ func translateAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64
 	}
 
 	// Translate returned exactly accountInfosLen complete records.
-	accountInfos := make([]SolAccountInfoC, accountInfosLen)
+	var accountInfos []SolAccountInfoC
+	if cap(infosBuf) > 0 && uint64(cap(infosBuf)) >= accountInfosLen {
+		accountInfos = infosBuf[:accountInfosLen]
+	} else {
+		accountInfos = make([]SolAccountInfoC, accountInfosLen)
+	}
 	for i := range accountInfos {
 		accountInfos[i].decode(accountInfosData[i*SolAccountInfoCSize:])
 	}
@@ -435,20 +419,28 @@ func translateAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64
 		}
 	}
 
-	accountInfoKeys := make([]solana.PublicKey, 0, len(accountInfos))
+	var accountInfoKeys []solana.PublicKey
+	if cap(keysBuf) > 0 && cap(keysBuf) >= len(accountInfos) {
+		accountInfoKeys = keysBuf[:0]
+	} else {
+		accountInfoKeys = make([]solana.PublicKey, 0, len(accountInfos))
+	}
 	for _, acctInfo := range accountInfos {
 		keyData, err := vm.Translate(acctInfo.KeyAddr, 32, false)
 		if err != nil {
 			return nil, nil, err
 		}
-		key := solana.PublicKeyFromBytes(keyData)
-		accountInfoKeys = append(accountInfoKeys, key)
+		accountInfoKeys = append(accountInfoKeys, solana.PublicKeyFromBytes(keyData))
 	}
 
 	return accountInfos, accountInfoKeys, nil
 }
 
 func translateAccountInfosRust(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64) ([]SolAccountInfoRust, []solana.PublicKey, error) {
+	return translateAccountInfosRustInto(vm, accountInfosAddr, accountInfosLen, nil, nil)
+}
+
+func translateAccountInfosRustInto(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64, infosBuf []SolAccountInfoRust, keysBuf []solana.PublicKey) ([]SolAccountInfoRust, []solana.PublicKey, error) {
 	size := safemath.SaturatingMulU64(accountInfosLen, SolAccountInfoRustSize)
 	execCtx := executionCtx(vm)
 	if syscallParameterAddressRangeRestricted(execCtx, accountInfosAddr, size) {
@@ -461,7 +453,12 @@ func translateAccountInfosRust(vm sbpf.VM, accountInfosAddr, accountInfosLen uin
 	}
 
 	// Translate returned exactly accountInfosLen complete records.
-	accountInfos := make([]SolAccountInfoRust, accountInfosLen)
+	var accountInfos []SolAccountInfoRust
+	if cap(infosBuf) > 0 && uint64(cap(infosBuf)) >= accountInfosLen {
+		accountInfos = infosBuf[:accountInfosLen]
+	} else {
+		accountInfos = make([]SolAccountInfoRust, accountInfosLen)
+	}
 	for i := range accountInfos {
 		accountInfos[i].decode(accountInfosData[i*SolAccountInfoRustSize:])
 	}
@@ -479,14 +476,18 @@ func translateAccountInfosRust(vm sbpf.VM, accountInfosAddr, accountInfosLen uin
 		}
 	}
 
-	accountInfoKeys := make([]solana.PublicKey, 0, len(accountInfos))
+	var accountInfoKeys []solana.PublicKey
+	if cap(keysBuf) > 0 && cap(keysBuf) >= len(accountInfos) {
+		accountInfoKeys = keysBuf[:0]
+	} else {
+		accountInfoKeys = make([]solana.PublicKey, 0, len(accountInfos))
+	}
 	for _, acctInfo := range accountInfos {
 		keyData, err := vm.Translate(acctInfo.PubkeyAddr, 32, false)
 		if err != nil {
 			return nil, nil, err
 		}
-		key := solana.PublicKeyFromBytes(keyData)
-		accountInfoKeys = append(accountInfoKeys, key)
+		accountInfoKeys = append(accountInfoKeys, solana.PublicKeyFromBytes(keyData))
 	}
 
 	return accountInfos, accountInfoKeys, nil
@@ -876,69 +877,73 @@ func translateAndUpdateAccountsC(vm sbpf.VM, instructionAccts []InstructionAccou
 	programAcctIdx := programIndices[idx]
 	accounts = append(accounts, TranslatedAccount{IndexOfAccount: programAcctIdx, CallerAccount: nil})
 
+	callerAccts := make([]CallerAccount, 0, len(instructionAccts))
 	for instructionAcctIdx, instructionAcct := range instructionAccts {
 		if uint64(instructionAcctIdx) != instructionAcct.IndexInCallee {
 			continue
 		}
 
-		err := func() error {
-			calleeAcct, err := ixCtx.BorrowInstructionAccount(txCtx, instructionAcct.IndexInCaller)
-			if err != nil {
-				return err
-			}
-			defer calleeAcct.Drop()
-
-			accountKey, err := txCtx.KeyOfAccountAtIndex(instructionAcct.IndexInTransaction)
-			if err != nil {
-				return err
-			}
-
-			if calleeAcct.IsExecutable() {
-				cost := uint64(len(calleeAcct.Data()) / cu.CUCpiBytesPerUnit)
-				err = execCtx.ComputeMeter.Consume(cost)
-				if err != nil {
-					return InstrErrComputationalBudgetExceeded
-				}
-				accounts = append(accounts, TranslatedAccount{IndexOfAccount: instructionAcct.IndexInCaller, CallerAccount: nil})
-				return nil
-			}
-
-			for index, accountInfoKey := range accountInfoKeys {
-				if accountKey != accountInfoKey {
-					continue
-				}
-
-				accountInfo := accountInfos[index]
-				callerAcct, err := callerAccountFromAccountInfoC(vm, execCtx, instructionAcct.IndexInCaller, uint64(index), accountInfo, accountInfosAddr, isLoaderDeprecated)
-				if err != nil {
-					return err
-				}
-
-				mustUpdateCaller := false
-				if !syscallParameterAddressRestrictions {
-					mustUpdateCaller, err = updateCalleeAccount(vm, execCtx, callerAcct, calleeAcct)
-					if err != nil {
-						return err
-					}
-				}
-
-				var c *CallerAccount
-				if instructionAcct.IsWritable || syscallParameterAddressRestrictions {
-					c = &callerAcct
-				}
-				accounts = append(accounts, TranslatedAccount{
-					IndexOfAccount:      instructionAcct.IndexInCaller,
-					CallerAccount:       c,
-					UpdateCallerAccount: instructionAcct.IsWritable,
-					UpdateCallerRegion:  instructionAcct.IsWritable || mustUpdateCaller || syscallParameterAddressRestrictions,
-				})
-				return nil
-			}
-
-			return InstrErrMissingAccount
-		}()
+		calleeAcct, err := ixCtx.BorrowInstructionAccount(txCtx, instructionAcct.IndexInCaller)
 		if err != nil {
 			return nil, err
+		}
+
+		accountKey, err := txCtx.KeyOfAccountAtIndex(instructionAcct.IndexInTransaction)
+		if err != nil {
+			calleeAcct.Drop()
+			return nil, err
+		}
+
+		if calleeAcct.IsExecutable() {
+			cost := uint64(len(calleeAcct.Data()) / cu.CUCpiBytesPerUnit)
+			err = execCtx.ComputeMeter.Consume(cost)
+			calleeAcct.Drop()
+			if err != nil {
+				return nil, InstrErrComputationalBudgetExceeded
+			}
+			accounts = append(accounts, TranslatedAccount{IndexOfAccount: instructionAcct.IndexInCaller, CallerAccount: nil})
+			continue
+		}
+
+		found := false
+		for index, accountInfoKey := range accountInfoKeys {
+			if accountKey != accountInfoKey {
+				continue
+			}
+			found = true
+
+			accountInfo := accountInfos[index]
+			callerAcct, err := callerAccountFromAccountInfoC(vm, execCtx, instructionAcct.IndexInCaller, uint64(index), accountInfo, accountInfosAddr, isLoaderDeprecated)
+			if err != nil {
+				calleeAcct.Drop()
+				return nil, err
+			}
+
+			mustUpdateCaller := false
+			if !syscallParameterAddressRestrictions {
+				mustUpdateCaller, err = updateCalleeAccount(vm, execCtx, callerAcct, calleeAcct)
+				if err != nil {
+					calleeAcct.Drop()
+					return nil, err
+				}
+			}
+
+			var c *CallerAccount
+			if instructionAcct.IsWritable || syscallParameterAddressRestrictions {
+				callerAccts = append(callerAccts, callerAcct)
+				c = &callerAccts[len(callerAccts)-1]
+			}
+			accounts = append(accounts, TranslatedAccount{
+				IndexOfAccount:      instructionAcct.IndexInCaller,
+				CallerAccount:       c,
+				UpdateCallerAccount: instructionAcct.IsWritable,
+				UpdateCallerRegion:  instructionAcct.IsWritable || mustUpdateCaller || syscallParameterAddressRestrictions,
+			})
+			break
+		}
+		calleeAcct.Drop()
+		if !found {
+			return nil, InstrErrMissingAccount
 		}
 	}
 
@@ -984,69 +989,73 @@ func translateAndUpdateAccountsRust(vm sbpf.VM, instructionAccts []InstructionAc
 	programAcctIdx := programIndices[idx]
 	accounts = append(accounts, TranslatedAccount{IndexOfAccount: programAcctIdx, CallerAccount: nil})
 
+	callerAccts := make([]CallerAccount, 0, len(instructionAccts))
 	for instructionAcctIdx, instructionAcct := range instructionAccts {
 		if uint64(instructionAcctIdx) != instructionAcct.IndexInCallee {
 			continue
 		}
 
-		err := func() error {
-			calleeAcct, err := ixCtx.BorrowInstructionAccount(txCtx, instructionAcct.IndexInCaller)
-			if err != nil {
-				return err
-			}
-			defer calleeAcct.Drop()
-
-			accountKey, err := txCtx.KeyOfAccountAtIndex(instructionAcct.IndexInTransaction)
-			if err != nil {
-				return err
-			}
-
-			if calleeAcct.IsExecutable() {
-				cost := uint64(len(calleeAcct.Data()) / cu.CUCpiBytesPerUnit)
-				err = execCtx.ComputeMeter.Consume(cost)
-				if err != nil {
-					return InstrErrComputationalBudgetExceeded
-				}
-				accounts = append(accounts, TranslatedAccount{IndexOfAccount: instructionAcct.IndexInCaller, CallerAccount: nil})
-				return nil
-			}
-
-			for index, accountInfoKey := range accountInfoKeys {
-				if accountKey != accountInfoKey {
-					continue
-				}
-
-				accountInfo := accountInfos[index]
-				callerAcct, err := callerAccountFromAccountInfoRust(vm, execCtx, instructionAcct.IndexInCaller, accountInfo, isLoaderDeprecated)
-				if err != nil {
-					return err
-				}
-
-				mustUpdateCaller := false
-				if !syscallParameterAddressRestrictions {
-					mustUpdateCaller, err = updateCalleeAccount(vm, execCtx, callerAcct, calleeAcct)
-					if err != nil {
-						return err
-					}
-				}
-
-				var c *CallerAccount
-				if instructionAcct.IsWritable || syscallParameterAddressRestrictions {
-					c = &callerAcct
-				}
-				accounts = append(accounts, TranslatedAccount{
-					IndexOfAccount:      instructionAcct.IndexInCaller,
-					CallerAccount:       c,
-					UpdateCallerAccount: instructionAcct.IsWritable,
-					UpdateCallerRegion:  instructionAcct.IsWritable || mustUpdateCaller || syscallParameterAddressRestrictions,
-				})
-				return nil
-			}
-
-			return InstrErrMissingAccount
-		}()
+		calleeAcct, err := ixCtx.BorrowInstructionAccount(txCtx, instructionAcct.IndexInCaller)
 		if err != nil {
 			return nil, err
+		}
+
+		accountKey, err := txCtx.KeyOfAccountAtIndex(instructionAcct.IndexInTransaction)
+		if err != nil {
+			calleeAcct.Drop()
+			return nil, err
+		}
+
+		if calleeAcct.IsExecutable() {
+			cost := uint64(len(calleeAcct.Data()) / cu.CUCpiBytesPerUnit)
+			err = execCtx.ComputeMeter.Consume(cost)
+			calleeAcct.Drop()
+			if err != nil {
+				return nil, InstrErrComputationalBudgetExceeded
+			}
+			accounts = append(accounts, TranslatedAccount{IndexOfAccount: instructionAcct.IndexInCaller, CallerAccount: nil})
+			continue
+		}
+
+		found := false
+		for index, accountInfoKey := range accountInfoKeys {
+			if accountKey != accountInfoKey {
+				continue
+			}
+			found = true
+
+			accountInfo := accountInfos[index]
+			callerAcct, err := callerAccountFromAccountInfoRust(vm, execCtx, instructionAcct.IndexInCaller, accountInfo, isLoaderDeprecated)
+			if err != nil {
+				calleeAcct.Drop()
+				return nil, err
+			}
+
+			mustUpdateCaller := false
+			if !syscallParameterAddressRestrictions {
+				mustUpdateCaller, err = updateCalleeAccount(vm, execCtx, callerAcct, calleeAcct)
+				if err != nil {
+					calleeAcct.Drop()
+					return nil, err
+				}
+			}
+
+			var c *CallerAccount
+			if instructionAcct.IsWritable || syscallParameterAddressRestrictions {
+				callerAccts = append(callerAccts, callerAcct)
+				c = &callerAccts[len(callerAccts)-1]
+			}
+			accounts = append(accounts, TranslatedAccount{
+				IndexOfAccount:      instructionAcct.IndexInCaller,
+				CallerAccount:       c,
+				UpdateCallerAccount: instructionAcct.IsWritable,
+				UpdateCallerRegion:  instructionAcct.IsWritable || mustUpdateCaller || syscallParameterAddressRestrictions,
+			})
+			break
+		}
+		calleeAcct.Drop()
+		if !found {
+			return nil, InstrErrMissingAccount
 		}
 	}
 
@@ -1073,22 +1082,56 @@ func translateAndUpdateAccountsRust(vm sbpf.VM, instructionAccts []InstructionAc
 	return accounts, nil
 }
 
+type cpiInfosScratch struct {
+	infosC    []SolAccountInfoC
+	infosRust []SolAccountInfoRust
+	keys      []solana.PublicKey
+}
+
+var cpiInfosPool = sync.Pool{
+	New: func() any {
+		return &cpiInfosScratch{
+			infosC:    make([]SolAccountInfoC, 0, 64),
+			infosRust: make([]SolAccountInfoRust, 0, 64),
+			keys:      make([]solana.PublicKey, 0, 64),
+		}
+	},
+}
+
 func translateAccountsC(vm sbpf.VM, instructionAccts []InstructionAccount, programIndices []uint64, accountInfosAddr uint64, accountInfosLen uint64, isLoaderDeprecated bool) (TranslatedAccounts, error) {
-	accountInfos, accountInfoKeys, err := translateAccountInfosC(vm, accountInfosAddr, accountInfosLen)
+	sc := cpiInfosPool.Get().(*cpiInfosScratch)
+	accountInfos, accountInfoKeys, err := translateAccountInfosCInto(vm, accountInfosAddr, accountInfosLen, sc.infosC[:0], sc.keys[:0])
 	if err != nil {
+		cpiInfosPool.Put(sc)
 		return nil, err
 	}
-
-	return translateAndUpdateAccountsC(vm, instructionAccts, programIndices, accountInfoKeys, accountInfos, accountInfosAddr, isLoaderDeprecated)
+	if cap(accountInfos) > cap(sc.infosC) {
+		sc.infosC = accountInfos[:0]
+	}
+	if cap(accountInfoKeys) > cap(sc.keys) {
+		sc.keys = accountInfoKeys[:0]
+	}
+	out, err := translateAndUpdateAccountsC(vm, instructionAccts, programIndices, accountInfoKeys, accountInfos, accountInfosAddr, isLoaderDeprecated)
+	cpiInfosPool.Put(sc)
+	return out, err
 }
 
 func translateAccountsRust(vm sbpf.VM, instructionAccts []InstructionAccount, programIndices []uint64, accountInfosAddr uint64, accountInfosLen uint64, isLoaderDeprecated bool) (TranslatedAccounts, error) {
-	accountInfos, accountInfoKeys, err := translateAccountInfosRust(vm, accountInfosAddr, accountInfosLen)
+	sc := cpiInfosPool.Get().(*cpiInfosScratch)
+	accountInfos, accountInfoKeys, err := translateAccountInfosRustInto(vm, accountInfosAddr, accountInfosLen, sc.infosRust[:0], sc.keys[:0])
 	if err != nil {
+		cpiInfosPool.Put(sc)
 		return nil, err
 	}
-
-	return translateAndUpdateAccountsRust(vm, instructionAccts, programIndices, accountInfoKeys, accountInfos, accountInfosAddr, isLoaderDeprecated)
+	if cap(accountInfos) > cap(sc.infosRust) {
+		sc.infosRust = accountInfos[:0]
+	}
+	if cap(accountInfoKeys) > cap(sc.keys) {
+		sc.keys = accountInfoKeys[:0]
+	}
+	out, err := translateAndUpdateAccountsRust(vm, instructionAccts, programIndices, accountInfoKeys, accountInfos, accountInfosAddr, isLoaderDeprecated)
+	cpiInfosPool.Put(sc)
+	return out, err
 }
 
 // SyscallInvokeSignedCImpl is an implementation of the sol_invoke_signed_c syscall

@@ -26,11 +26,12 @@
 	MOVQ R10, newRem+80(FP); \
 	RET
 
-// func runAsmLoop(text *Slot, textLen int64, r *[16]uint64, regions *[numFastRegions]memRegion, table *[256]uintptr, stack *Stack, pc int64, rem uint64, calls *int64) (newPC int64, newRem uint64)
+// func runAsmLoop(text *Slot, textLen int64, r *[16]uint64, regions *[numFastRegions]memRegion, table *[256]uintptr, stack *Stack, pc int64, rem uint64, calls *int32) (newPC int64, newRem uint64)
 TEXT ·runAsmLoop(SB), NOSPLIT|NOFRAME, $0-88
 	MOVQ text+0(FP), SI
 	MOVQ textLen+8(FP), R9
 	MOVQ r+16(FP), DI
+	MOVQ regions+24(FP), R12
 	MOVQ table+32(FP), R11
 	MOVQ pc+48(FP), R8
 	MOVQ rem+56(FP), R10
@@ -54,16 +55,14 @@ TEXT asmOpLdxb<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -87,16 +86,14 @@ TEXT asmOpLdxh<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -120,16 +117,14 @@ TEXT asmOpLdxw<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -153,16 +148,14 @@ TEXT asmOpLdxdw<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -184,17 +177,15 @@ TEXT asmOpStb<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -209,9 +200,9 @@ TEXT asmOpStb<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVB AL, (R13)
@@ -223,17 +214,15 @@ TEXT asmOpSth<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -248,9 +237,9 @@ TEXT asmOpSth<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVW AX, (R13)
@@ -262,17 +251,15 @@ TEXT asmOpStw<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -287,9 +274,9 @@ TEXT asmOpStw<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVL AX, (R13)
@@ -301,17 +288,15 @@ TEXT asmOpStdw<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -326,9 +311,9 @@ TEXT asmOpStdw<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ AX, (R13)
@@ -342,16 +327,14 @@ TEXT asmOpStxb<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -366,9 +349,9 @@ TEXT asmOpStxb<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -383,16 +366,14 @@ TEXT asmOpStxh<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -407,9 +388,9 @@ TEXT asmOpStxh<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -424,16 +405,14 @@ TEXT asmOpStxw<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -448,9 +427,9 @@ TEXT asmOpStxw<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -465,16 +444,14 @@ TEXT asmOpStxdw<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	MOVL R13, CX
 	TESTQ CX, memRegion_gapBit(R15)
 	JNE out
@@ -489,9 +466,9 @@ TEXT asmOpStxdw<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -506,16 +483,14 @@ TEXT asmOpLdxbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 1(R13), CX
 	CMPQ CX, memRegion_rlen(R15)
@@ -533,16 +508,14 @@ TEXT asmOpLdxhNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 2(R13), CX
 	CMPQ CX, memRegion_rlen(R15)
@@ -560,16 +533,14 @@ TEXT asmOpLdxwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 4(R13), CX
 	CMPQ CX, memRegion_rlen(R15)
@@ -587,16 +558,14 @@ TEXT asmOpLdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(DX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 8(R13), CX
 	CMPQ CX, memRegion_rlen(R15)
@@ -612,17 +581,15 @@ TEXT asmOpStbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 1(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -631,9 +598,9 @@ TEXT asmOpStbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVB AL, (R13)
@@ -645,17 +612,15 @@ TEXT asmOpSthNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 2(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -664,9 +629,9 @@ TEXT asmOpSthNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVW AX, (R13)
@@ -678,17 +643,15 @@ TEXT asmOpStwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 4(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -697,9 +660,9 @@ TEXT asmOpStwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVL AX, (R13)
@@ -711,17 +674,15 @@ TEXT asmOpStdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	SARQ $32, AX
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 8(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -730,9 +691,9 @@ TEXT asmOpStdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ AX, (R13)
@@ -746,16 +707,14 @@ TEXT asmOpStxbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 1(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -764,9 +723,9 @@ TEXT asmOpStxbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -781,16 +740,14 @@ TEXT asmOpStxhNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 2(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -799,9 +756,9 @@ TEXT asmOpStxhNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -816,16 +773,14 @@ TEXT asmOpStxwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 4(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -834,9 +789,9 @@ TEXT asmOpStxwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -851,16 +806,14 @@ TEXT asmOpStxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	ADDQ (DI)(BX*8), R13
 	MOVQ R13, R15
 	SHRQ $32, R15
-	CMPQ R15, $(const_numFastRegions-1)
+	CMPQ R15, $const_numFastRegions
 	JCC out
 	SHLQ $6, R15
-	ADDQ regions+24(FP), R15
+	ADDQ R12, R15
 	SUBL memRegion_start(R15), R13
 	LEAQ 8(R13), CX
 	CMPQ CX, memRegion_wlen(R15)
@@ -869,9 +822,9 @@ TEXT asmOpStxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
 	SHRQ $12, CX
 	CMPQ CX, $64
 	JCC nodirty
-	MOVL $3, R12
-	SHLQ CX, R12
-	ORQ R12, memRegion_dirty(R15)
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
 nodirty:
 	ADDQ memRegion_base(R15), R13
 	MOVQ (DI)(DX*8), DX
@@ -1584,9 +1537,7 @@ out:
 
 TEXT asmOpJa<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
-	MOVQ AX, DX
-	SHLQ $32, DX
-	SARQ $48, DX
+	MOVWQSX 2(SI)(R8*8), DX
 	ADDQ DX, R8
 	NEXT
 out:
@@ -1596,9 +1547,7 @@ TEXT asmOpJeqImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1614,9 +1563,7 @@ TEXT asmOpJeqReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1630,9 +1577,7 @@ TEXT asmOpJgtImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1648,9 +1593,7 @@ TEXT asmOpJgtReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1664,9 +1607,7 @@ TEXT asmOpJgeImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1682,9 +1623,7 @@ TEXT asmOpJgeReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1698,9 +1637,7 @@ TEXT asmOpJltImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1716,9 +1653,7 @@ TEXT asmOpJltReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1732,9 +1667,7 @@ TEXT asmOpJleImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1750,9 +1683,7 @@ TEXT asmOpJleReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1766,9 +1697,7 @@ TEXT asmOpJsetImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	TESTQ AX, (DI)(BX*8)
@@ -1784,9 +1713,7 @@ TEXT asmOpJsetReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	TESTQ DX, (DI)(BX*8)
@@ -1800,9 +1727,7 @@ TEXT asmOpJneImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1818,9 +1743,7 @@ TEXT asmOpJneReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1834,9 +1757,7 @@ TEXT asmOpJsgtImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1852,9 +1773,7 @@ TEXT asmOpJsgtReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1868,9 +1787,7 @@ TEXT asmOpJsgeImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1886,9 +1803,7 @@ TEXT asmOpJsgeReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1902,9 +1817,7 @@ TEXT asmOpJsltImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1920,9 +1833,7 @@ TEXT asmOpJsltReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1936,9 +1847,7 @@ TEXT asmOpJsleImm<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), AX
@@ -1954,9 +1863,7 @@ TEXT asmOpJsleReg<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	XORL CX, CX
 	CMPQ (DI)(BX*8), DX
@@ -1980,22 +1887,19 @@ TEXT asmOpCallStatic<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVQ (Stack_shadow+8)(R15), CX
 	CMPQ CX, (Stack_shadow+16)(R15)
 	JGE out
-	IMUL3Q $Frame__size, CX, R12
-	ADDQ Stack_shadow(R15), R12
+	MOVQ CX, AX
+	SHLQ $6, AX
+	ADDQ Stack_shadow(R15), AX
 	INCQ CX
 	MOVQ CX, (Stack_shadow+8)(R15)
 	LEAQ 1(R8), DX
-	MOVQ DX, Frame_RetAddr(R12)
-	MOVQ 48(DI), DX
-	MOVQ DX, (Frame_NVRegs+0)(R12)
-	MOVQ 56(DI), DX
-	MOVQ DX, (Frame_NVRegs+8)(R12)
-	MOVQ 64(DI), DX
-	MOVQ DX, (Frame_NVRegs+16)(R12)
-	MOVQ 72(DI), DX
-	MOVQ DX, (Frame_NVRegs+24)(R12)
+	MOVQ DX, Frame_RetAddr(AX)
+	MOVOU 48(DI), X0
+	MOVOU 64(DI), X1
+	MOVOU X0, (Frame_NVRegs+0)(AX)
+	MOVOU X1, (Frame_NVRegs+16)(AX)
 	MOVQ 80(DI), DX
-	MOVQ DX, Frame_FramePtr(R12)
+	MOVQ DX, Frame_FramePtr(AX)
 	CMPQ CX, Stack_maxDepth(R15)
 	JLE nomax
 	MOVQ CX, Stack_maxDepth(R15)
@@ -2019,29 +1923,26 @@ TEXT asmOpCallLegacy<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVQ calls+64(FP), R15
 	TESTQ R15, R15
 	JEQ out
-	MOVQ (R15)(R8*8), R13
+	MOVLQSX (R15)(R8*4), R13
 	CMPQ R13, R9
 	JCC out
 	MOVQ stack+40(FP), R15
 	MOVQ (Stack_shadow+8)(R15), CX
 	CMPQ CX, (Stack_shadow+16)(R15)
 	JGE out
-	IMUL3Q $Frame__size, CX, R12
-	ADDQ Stack_shadow(R15), R12
+	MOVQ CX, AX
+	SHLQ $6, AX
+	ADDQ Stack_shadow(R15), AX
 	INCQ CX
 	MOVQ CX, (Stack_shadow+8)(R15)
 	LEAQ 1(R8), DX
-	MOVQ DX, Frame_RetAddr(R12)
-	MOVQ 48(DI), DX
-	MOVQ DX, (Frame_NVRegs+0)(R12)
-	MOVQ 56(DI), DX
-	MOVQ DX, (Frame_NVRegs+8)(R12)
-	MOVQ 64(DI), DX
-	MOVQ DX, (Frame_NVRegs+16)(R12)
-	MOVQ 72(DI), DX
-	MOVQ DX, (Frame_NVRegs+24)(R12)
+	MOVQ DX, Frame_RetAddr(AX)
+	MOVOU 48(DI), X0
+	MOVOU 64(DI), X1
+	MOVOU X0, (Frame_NVRegs+0)(AX)
+	MOVOU X1, (Frame_NVRegs+16)(AX)
 	MOVQ 80(DI), DX
-	MOVQ DX, Frame_FramePtr(R12)
+	MOVQ DX, Frame_FramePtr(AX)
 	CMPQ CX, Stack_maxDepth(R15)
 	JLE nomax
 	MOVQ CX, Stack_maxDepth(R15)
@@ -2067,16 +1968,13 @@ TEXT asmOpExit<>(SB), NOSPLIT|NOFRAME, $0-88
 	CMPQ CX, $1
 	JLE out
 	DECQ CX
-	IMUL3Q $Frame__size, CX, R13
+	MOVQ CX, R13
+	SHLQ $6, R13
 	ADDQ Stack_shadow(R15), R13
-	MOVQ (Frame_NVRegs+0)(R13), DX
-	MOVQ DX, 48(DI)
-	MOVQ (Frame_NVRegs+8)(R13), DX
-	MOVQ DX, 56(DI)
-	MOVQ (Frame_NVRegs+16)(R13), DX
-	MOVQ DX, 64(DI)
-	MOVQ (Frame_NVRegs+24)(R13), DX
-	MOVQ DX, 72(DI)
+	MOVOU (Frame_NVRegs+0)(R13), X0
+	MOVOU (Frame_NVRegs+16)(R13), X1
+	MOVOU X0, 48(DI)
+	MOVOU X1, 64(DI)
 	MOVQ Frame_FramePtr(R13), DX
 	MOVQ DX, 80(DI)
 	MOVQ CX, (Stack_shadow+8)(R15)
@@ -2122,9 +2020,7 @@ TEXT asmOpJeqImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	CMPQ (DI)(BX*8), AX
 	JNE done
@@ -2138,9 +2034,7 @@ TEXT asmOpJneImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
 	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
 	MOVBLZX AH, BX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	SARQ $32, AX
 	CMPQ (DI)(BX*8), AX
 	JEQ done
@@ -2156,14 +2050,2296 @@ TEXT asmOpJltRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
 	MOVL BX, DX
 	SHRL $4, DX
 	ANDL $15, BX
-	MOVQ AX, R13
-	SHLQ $32, R13
-	SARQ $48, R13
+	MOVWQSX 2(SI)(R8*8), R13
 	MOVQ (DI)(DX*8), DX
 	CMPQ (DI)(BX*8), DX
 	JCC done
 	ADDQ R13, R8
 done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJeqRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JNE done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJneRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JEQ done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJgtImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JLS done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJgtRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JLS done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJgeImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JCS done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJgeRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JCS done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJltImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JCC done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJleImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JHI done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJleRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JHI done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsgtImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JLE done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsgtRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JLE done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsgeImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JLT done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsgeRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JLT done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsltImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JGE done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsltRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JGE done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsleImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JGT done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpJsleRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JGT done
+	ADDQ R13, R8
+done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpLdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpLdxwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM4
+	JHI out
+	ADDQ 128(R12), R13
+	MOVL (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpLdxbStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM1
+	JHI out
+	ADDQ 128(R12), R13
+	MOVBLZX (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpStxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpStxwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM4
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVL DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpStxbStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM1
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVB DL, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpStdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, DX
+	SHLQ CX, DX
+	ORQ DX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ AX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpCallDirectFixed<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	SHRQ $32, AX
+	MOVQ stack+40(FP), R15
+	MOVQ (Stack_shadow+8)(R15), CX
+	CMPQ CX, (Stack_shadow+16)(R15)
+	JGE out
+	MOVQ CX, DX
+	SHLQ $6, DX
+	ADDQ Stack_shadow(R15), DX
+	INCQ CX
+	MOVQ CX, (Stack_shadow+8)(R15)
+	LEAQ 1(R8), R13
+	MOVQ R13, Frame_RetAddr(DX)
+	MOVOU 48(DI), X0
+	MOVOU 64(DI), X1
+	MOVOU X0, (Frame_NVRegs+0)(DX)
+	MOVOU X1, (Frame_NVRegs+16)(DX)
+	MOVQ 80(DI), R13
+	MOVQ R13, Frame_FramePtr(DX)
+	CMPQ CX, Stack_maxDepth(R15)
+	JLE nomax
+	MOVQ CX, Stack_maxDepth(R15)
+nomax:
+	ADDQ $const_StackFrameSize, 80(DI)
+	LEAQ -1(AX), R8
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpCallDirectDyn<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	SHRQ $32, AX
+	MOVQ stack+40(FP), R15
+	MOVQ (Stack_shadow+8)(R15), CX
+	CMPQ CX, (Stack_shadow+16)(R15)
+	JGE out
+	MOVQ CX, DX
+	SHLQ $6, DX
+	ADDQ Stack_shadow(R15), DX
+	INCQ CX
+	MOVQ CX, (Stack_shadow+8)(R15)
+	LEAQ 1(R8), R13
+	MOVQ R13, Frame_RetAddr(DX)
+	MOVOU 48(DI), X0
+	MOVOU 64(DI), X1
+	MOVOU X0, (Frame_NVRegs+0)(DX)
+	MOVOU X1, (Frame_NVRegs+16)(DX)
+	MOVQ 80(DI), R13
+	MOVQ R13, Frame_FramePtr(DX)
+	CMPQ CX, Stack_maxDepth(R15)
+	JLE nomax
+	MOVQ CX, Stack_maxDepth(R15)
+nomax:
+	LEAQ -1(AX), R8
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Add64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	ADDQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Rsh64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHRQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Lsh64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHLQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Reg_Exit<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVQ stack+40(FP), R15
+	MOVQ (Stack_shadow+8)(R15), CX
+	CMPQ CX, $1
+	JLE out
+	DECQ CX
+	MOVQ CX, R13
+	SHLQ $6, R13
+	ADDQ Stack_shadow(R15), R13
+	MOVOU (Frame_NVRegs+0)(R13), X0
+	MOVOU (Frame_NVRegs+16)(R13), X1
+	MOVOU X0, 48(DI)
+	MOVOU X1, 64(DI)
+	MOVQ Frame_FramePtr(R13), DX
+	MOVQ DX, 80(DI)
+	MOVQ CX, (Stack_shadow+8)(R15)
+	MOVQ Frame_RetAddr(R13), R8
+	DECQ R8
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwStack_StxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_StxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwStack_StxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p2_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p2_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_StxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p2_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p2_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwStack_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwNoGap_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwStack_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwNoGap_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwStack_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwStack_StxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwNoGap_StxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p2_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p2_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwStack_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwNoGap_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxdwNoGap_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwStack_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_JeqImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JNE p2_done
+	ADDQ R13, R8
+p2_done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_JneImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p2_done
+	ADDQ R13, R8
+p2_done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxdwNoGap_Add64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	ADDQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Reg_LdxbNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	ADDQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 1(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVBLZX (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_StxbNoGap_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 1(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p1_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p1_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVB DL, (R13)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_And64Imm_JneImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ANDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p2_done
+	ADDQ R13, R8
+p2_done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_Mov64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_StxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_StxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p2_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p2_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_And64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ANDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_JltRegJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	MOVQ (DI)(DX*8), DX
+	CMPQ (DI)(BX*8), DX
+	JCC p2_done
+	ADDQ R13, R8
+p2_done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Mov64Imm_CallDirectFixed<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	SHRQ $32, AX
+	MOVQ stack+40(FP), R15
+	MOVQ (Stack_shadow+8)(R15), CX
+	CMPQ CX, (Stack_shadow+16)(R15)
+	JGE out
+	MOVQ CX, DX
+	SHLQ $6, DX
+	ADDQ Stack_shadow(R15), DX
+	INCQ CX
+	MOVQ CX, (Stack_shadow+8)(R15)
+	LEAQ 1(R8), R13
+	MOVQ R13, Frame_RetAddr(DX)
+	MOVOU 48(DI), X0
+	MOVOU 64(DI), X1
+	MOVOU X0, (Frame_NVRegs+0)(DX)
+	MOVOU X1, (Frame_NVRegs+16)(DX)
+	MOVQ 80(DI), R13
+	MOVQ R13, Frame_FramePtr(DX)
+	CMPQ CX, Stack_maxDepth(R15)
+	JLE p2_nomax
+	MOVQ CX, Stack_maxDepth(R15)
+p2_nomax:
+	ADDQ $const_StackFrameSize, 80(DI)
+	LEAQ -1(AX), R8
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Imm_StxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(BX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_wlen(R15)
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	CMPQ CX, $64
+	JCC p2_nodirty
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, memRegion_dirty(R15)
+p2_nodirty:
+	ADDQ memRegion_base(R15), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Imm_StxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, DX
+	SHRL $4, DX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	MOVQ R13, CX
+	SHRQ $12, CX
+	MOVL $3, AX
+	SHLQ CX, AX
+	ORQ AX, (128+memRegion_dirty)(R12)
+	ADDQ 128(R12), R13
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (R13)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Imm_Add64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Imm_Mov64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Reg_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	ADDQ DX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Add64Imm_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	ADDQ AX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxbNoGap_JeqImmJcc<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 1(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVBLZX (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JNE p2_done
+	ADDQ R13, R8
+p2_done:
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Rsh64Imm_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHRQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_Lsh64Imm_Rsh64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHLQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHRQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_LdxwStack_Lsh64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM4
+	JHI out
+	ADDQ 128(R12), R13
+	MOVL (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SHRQ $32, AX
+	MOVL AX, CX
+	SHLQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JneImmJcc_Mov64Imm<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	SARQ $32, AX
+	MOVQ AX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JneImmJcc_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JneImmJcc_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JneImmJcc_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JEQ p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JeqImmJcc_Mov64Reg<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JNE p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVQ (DI)(DX*8), DX
+	MOVQ DX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JeqImmJcc_LdxdwNoGap<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JNE p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	MOVL BX, DX
+	SHRL $4, DX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ (DI)(DX*8), R13
+	MOVQ R13, R15
+	SHRQ $32, R15
+	CMPQ R15, $const_numFastRegions
+	JCC out
+	SHLQ $6, R15
+	ADDQ R12, R15
+	SUBL memRegion_start(R15), R13
+	LEAQ 8(R13), CX
+	CMPQ CX, memRegion_rlen(R15)
+	JHI out
+	ADDQ memRegion_base(R15), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
+	NEXT
+out:
+	LEAVE
+
+TEXT asmOpPair_JeqImmJcc_LdxdwStack<>(SB), NOSPLIT|NOFRAME, $0-88
+	FUNCDATA $FUNCDATA_ArgsPointerMaps, ·runAsmLoop·args_stackmap(SB)
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	SARQ $32, AX
+	CMPQ (DI)(BX*8), AX
+	JNE p1_fall
+	ADDQ R13, R8
+	NEXT
+p1_fall:
+	INCQ R8
+	DECQ R10
+	JEQ out
+	MOVQ (SI)(R8*8), AX
+	MOVBLZX AH, BX
+	ANDL $15, BX
+	MOVWQSX 2(SI)(R8*8), R13
+	ADDQ 80(DI), R13
+	SUBQ (128+memRegion_fullStart)(R12), R13
+	CMPQ R13, $const_stackMaxM8
+	JHI out
+	ADDQ 128(R12), R13
+	MOVQ (R13), CX
+	MOVQ CX, (DI)(BX*8)
 	NEXT
 out:
 	LEAVE
@@ -2281,7 +4457,90 @@ DATA asmHandlers<>+864(SB)/8, $asmOpHor64<>(SB)
 DATA asmHandlers<>+872(SB)/8, $asmOpJeqImmJcc<>(SB)
 DATA asmHandlers<>+880(SB)/8, $asmOpJneImmJcc<>(SB)
 DATA asmHandlers<>+888(SB)/8, $asmOpJltRegJcc<>(SB)
-GLOBL asmHandlers<>(SB), RODATA|NOPTR, $896
+DATA asmHandlers<>+896(SB)/8, $asmOpJeqRegJcc<>(SB)
+DATA asmHandlers<>+904(SB)/8, $asmOpJneRegJcc<>(SB)
+DATA asmHandlers<>+912(SB)/8, $asmOpJgtImmJcc<>(SB)
+DATA asmHandlers<>+920(SB)/8, $asmOpJgtRegJcc<>(SB)
+DATA asmHandlers<>+928(SB)/8, $asmOpJgeImmJcc<>(SB)
+DATA asmHandlers<>+936(SB)/8, $asmOpJgeRegJcc<>(SB)
+DATA asmHandlers<>+944(SB)/8, $asmOpJltImmJcc<>(SB)
+DATA asmHandlers<>+952(SB)/8, $asmOpJleImmJcc<>(SB)
+DATA asmHandlers<>+960(SB)/8, $asmOpJleRegJcc<>(SB)
+DATA asmHandlers<>+968(SB)/8, $asmOpJsgtImmJcc<>(SB)
+DATA asmHandlers<>+976(SB)/8, $asmOpJsgtRegJcc<>(SB)
+DATA asmHandlers<>+984(SB)/8, $asmOpJsgeImmJcc<>(SB)
+DATA asmHandlers<>+992(SB)/8, $asmOpJsgeRegJcc<>(SB)
+DATA asmHandlers<>+1000(SB)/8, $asmOpJsltImmJcc<>(SB)
+DATA asmHandlers<>+1008(SB)/8, $asmOpJsltRegJcc<>(SB)
+DATA asmHandlers<>+1016(SB)/8, $asmOpJsleImmJcc<>(SB)
+DATA asmHandlers<>+1024(SB)/8, $asmOpJsleRegJcc<>(SB)
+DATA asmHandlers<>+1032(SB)/8, $asmOpLdxdwStack<>(SB)
+DATA asmHandlers<>+1040(SB)/8, $asmOpLdxwStack<>(SB)
+DATA asmHandlers<>+1048(SB)/8, $asmOpLdxbStack<>(SB)
+DATA asmHandlers<>+1056(SB)/8, $asmOpStxdwStack<>(SB)
+DATA asmHandlers<>+1064(SB)/8, $asmOpStxwStack<>(SB)
+DATA asmHandlers<>+1072(SB)/8, $asmOpStxbStack<>(SB)
+DATA asmHandlers<>+1080(SB)/8, $asmOpStdwStack<>(SB)
+DATA asmHandlers<>+1088(SB)/8, $asmOpCallDirectFixed<>(SB)
+DATA asmHandlers<>+1096(SB)/8, $asmOpCallDirectDyn<>(SB)
+DATA asmHandlers<>+1104(SB)/8, $asmOpPair_Mov64Reg_Add64Reg<>(SB)
+DATA asmHandlers<>+1112(SB)/8, $asmOpPair_Mov64Reg_Add64Imm<>(SB)
+DATA asmHandlers<>+1120(SB)/8, $asmOpPair_Mov64Reg_Mov64Reg<>(SB)
+DATA asmHandlers<>+1128(SB)/8, $asmOpPair_Mov64Reg_Rsh64Imm<>(SB)
+DATA asmHandlers<>+1136(SB)/8, $asmOpPair_Mov64Reg_Lsh64Imm<>(SB)
+DATA asmHandlers<>+1144(SB)/8, $asmOpPair_Mov64Reg_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1152(SB)/8, $asmOpPair_Mov64Reg_LdxdwStack<>(SB)
+DATA asmHandlers<>+1160(SB)/8, $asmOpPair_Mov64Reg_Exit<>(SB)
+DATA asmHandlers<>+1168(SB)/8, $asmOpPair_LdxdwStack_StxdwStack<>(SB)
+DATA asmHandlers<>+1176(SB)/8, $asmOpPair_LdxdwNoGap_StxdwStack<>(SB)
+DATA asmHandlers<>+1184(SB)/8, $asmOpPair_LdxdwStack_StxdwNoGap<>(SB)
+DATA asmHandlers<>+1192(SB)/8, $asmOpPair_LdxdwNoGap_StxdwNoGap<>(SB)
+DATA asmHandlers<>+1200(SB)/8, $asmOpPair_StxdwStack_LdxdwStack<>(SB)
+DATA asmHandlers<>+1208(SB)/8, $asmOpPair_StxdwNoGap_LdxdwStack<>(SB)
+DATA asmHandlers<>+1216(SB)/8, $asmOpPair_StxdwStack_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1224(SB)/8, $asmOpPair_StxdwNoGap_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1232(SB)/8, $asmOpPair_LdxdwStack_LdxdwStack<>(SB)
+DATA asmHandlers<>+1240(SB)/8, $asmOpPair_LdxdwNoGap_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1248(SB)/8, $asmOpPair_StxdwStack_StxdwStack<>(SB)
+DATA asmHandlers<>+1256(SB)/8, $asmOpPair_StxdwNoGap_StxdwNoGap<>(SB)
+DATA asmHandlers<>+1264(SB)/8, $asmOpPair_StxdwStack_Mov64Reg<>(SB)
+DATA asmHandlers<>+1272(SB)/8, $asmOpPair_StxdwNoGap_Mov64Reg<>(SB)
+DATA asmHandlers<>+1280(SB)/8, $asmOpPair_StxdwNoGap_Add64Imm<>(SB)
+DATA asmHandlers<>+1288(SB)/8, $asmOpPair_LdxdwStack_Mov64Reg<>(SB)
+DATA asmHandlers<>+1296(SB)/8, $asmOpPair_LdxdwNoGap_Mov64Reg<>(SB)
+DATA asmHandlers<>+1304(SB)/8, $asmOpPair_LdxdwNoGap_JeqImmJcc<>(SB)
+DATA asmHandlers<>+1312(SB)/8, $asmOpPair_LdxdwNoGap_JneImmJcc<>(SB)
+DATA asmHandlers<>+1320(SB)/8, $asmOpPair_LdxdwNoGap_Add64Imm<>(SB)
+DATA asmHandlers<>+1328(SB)/8, $asmOpPair_LdxdwNoGap_Add64Reg<>(SB)
+DATA asmHandlers<>+1336(SB)/8, $asmOpPair_Add64Reg_LdxbNoGap<>(SB)
+DATA asmHandlers<>+1344(SB)/8, $asmOpPair_StxbNoGap_Add64Imm<>(SB)
+DATA asmHandlers<>+1352(SB)/8, $asmOpPair_And64Imm_JneImmJcc<>(SB)
+DATA asmHandlers<>+1360(SB)/8, $asmOpPair_Mov64Imm_Mov64Imm<>(SB)
+DATA asmHandlers<>+1368(SB)/8, $asmOpPair_Mov64Imm_StxdwStack<>(SB)
+DATA asmHandlers<>+1376(SB)/8, $asmOpPair_Mov64Imm_StxdwNoGap<>(SB)
+DATA asmHandlers<>+1384(SB)/8, $asmOpPair_Mov64Imm_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1392(SB)/8, $asmOpPair_Mov64Imm_Add64Imm<>(SB)
+DATA asmHandlers<>+1400(SB)/8, $asmOpPair_Mov64Imm_And64Imm<>(SB)
+DATA asmHandlers<>+1408(SB)/8, $asmOpPair_Mov64Imm_JltRegJcc<>(SB)
+DATA asmHandlers<>+1416(SB)/8, $asmOpPair_Mov64Imm_CallDirectFixed<>(SB)
+DATA asmHandlers<>+1424(SB)/8, $asmOpPair_Add64Imm_StxdwNoGap<>(SB)
+DATA asmHandlers<>+1432(SB)/8, $asmOpPair_Add64Imm_StxdwStack<>(SB)
+DATA asmHandlers<>+1440(SB)/8, $asmOpPair_Add64Imm_Add64Imm<>(SB)
+DATA asmHandlers<>+1448(SB)/8, $asmOpPair_Add64Imm_Mov64Imm<>(SB)
+DATA asmHandlers<>+1456(SB)/8, $asmOpPair_Add64Reg_Mov64Reg<>(SB)
+DATA asmHandlers<>+1464(SB)/8, $asmOpPair_Add64Imm_Mov64Reg<>(SB)
+DATA asmHandlers<>+1472(SB)/8, $asmOpPair_LdxbNoGap_JeqImmJcc<>(SB)
+DATA asmHandlers<>+1480(SB)/8, $asmOpPair_Rsh64Imm_Mov64Reg<>(SB)
+DATA asmHandlers<>+1488(SB)/8, $asmOpPair_Lsh64Imm_Rsh64Imm<>(SB)
+DATA asmHandlers<>+1496(SB)/8, $asmOpPair_LdxwStack_Lsh64Imm<>(SB)
+DATA asmHandlers<>+1504(SB)/8, $asmOpPair_JneImmJcc_Mov64Imm<>(SB)
+DATA asmHandlers<>+1512(SB)/8, $asmOpPair_JneImmJcc_Mov64Reg<>(SB)
+DATA asmHandlers<>+1520(SB)/8, $asmOpPair_JneImmJcc_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1528(SB)/8, $asmOpPair_JneImmJcc_LdxdwStack<>(SB)
+DATA asmHandlers<>+1536(SB)/8, $asmOpPair_JeqImmJcc_Mov64Reg<>(SB)
+DATA asmHandlers<>+1544(SB)/8, $asmOpPair_JeqImmJcc_LdxdwNoGap<>(SB)
+DATA asmHandlers<>+1552(SB)/8, $asmOpPair_JeqImmJcc_LdxdwStack<>(SB)
+GLOBL asmHandlers<>(SB), RODATA|NOPTR, $1560
 
 // func asmHandlerTable() *[numAsmHandlers]uintptr
 TEXT ·asmHandlerTable(SB), NOSPLIT, $0-8
