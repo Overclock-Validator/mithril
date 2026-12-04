@@ -89,8 +89,11 @@ polled. It refuses to start unless the configuration has
 `bootstrap.mode = "accountsdb"` or local snapshot files (`--snapshot`),
 verifying consensus mode, a finite replay range (`replay.end_slot` or
 `replay.num_slots`), `turbine.shred_version`, and `block.rpc_fallback` off, and
-says which is missing. Unlike a normal `mithril run`, offline replay does not
-stop other Mithril processes on the host, so it can run beside a live node.
+says which is missing. Offline replay skips the live node's startup process
+check, so it can be started beside an existing live node with separate
+writable storage. Starting in the opposite order matters: a live start sees
+an existing `mithril run --offline` as another `run` and refuses to start.
+Neither command stops the other process.
 
 `mithril backtest` wraps all of this in one command for a shredcap capture:
 see [backtest.md](backtest.md).
