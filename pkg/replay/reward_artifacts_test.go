@@ -16,6 +16,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
 	"github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,13 +146,15 @@ func TestEpochVotingRewardArtifactRedactsRPCSecretsAndTightensMode(t *testing.T)
 
 	dbgOpts, err := NewDebugOptions(nil, nil, true)
 	require.NoError(t, err)
+	calculated := new(atomic.Uint64)
+	calculated.Store(10)
 	maybeDumpEpochVotingRewardDiff(
 		dbgOpts,
 		rpcclient.NewRpcClient(endpoint.String()),
-		&b.Block{},
+		&b.Block{FromLiveStream: true, Rewards: []rpc.BlockReward{}},
 		9,
 		slot,
-		map[solana.PublicKey]*atomic.Uint64{},
+		map[solana.PublicKey]*atomic.Uint64{{1}: calculated},
 	)
 
 	contents, err := os.ReadFile(artifactPath)
@@ -162,8 +165,23 @@ func TestEpochVotingRewardArtifactRedactsRPCSecretsAndTightensMode(t *testing.T)
 	}
 	require.Contains(t, text, endpoint.Scheme+"://"+endpoint.Host)
 	require.Contains(t, text, `"rpc_confirmed_error"`)
+	require.Contains(t, text, `"reward_metadata_reported": false`, "shred blocks do not report source payout metadata")
+	require.NotContains(t, text, `"local_vs_source"`)
+	require.Contains(t, text, `"mismatches": []`, "an unobserved list cannot contradict the nonempty calculation")
 
 	info, err := os.Stat(artifactPath)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+}
+
+func TestVotingRewardComparisonsRequireReportedLists(t *testing.T) {
+	paid := map[string]votingRewardValue{"vote": {Lamports: 10}}
+	missing, noRows := collectRPCVotingRewards(nil)
+	empty, zeroRows := collectRPCVotingRewards([]rpc.BlockReward{})
+	require.False(t, missing.MetadataReported)
+	require.True(t, empty.MetadataReported)
+	require.Nil(t, summarizeVotingRewardComparison(paid, noRows))
+	require.Equal(t, 1, summarizeVotingRewardComparison(paid, zeroRows).MismatchedCount)
+	require.Empty(t, buildVotingRewardMismatchRows(paid, noRows, nil, paid))
+	require.Len(t, buildVotingRewardMismatchRows(paid, noRows, zeroRows, paid), 1)
 }

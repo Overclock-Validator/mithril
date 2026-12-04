@@ -180,14 +180,11 @@ type comparisonSummary struct {
 	MismatchedCount    *int   `json:"mismatched_count"`
 	MissingInLeft      *int   `json:"missing_in_left"`
 	MissingInRight     *int   `json:"missing_in_right"`
-}
-
-func (s *comparisonSummary) matched() bool {
-	return validateComparisonSummary(s) && *s.TotalLamportsDelta == 0 &&
-		*s.MismatchedCount == 0 && *s.MissingInLeft == 0 && *s.MissingInRight == 0
+	amountsMatch       bool
 }
 
 type votingRewardSnapshot struct {
+	MetadataReported    *bool  `json:"reward_metadata_reported,omitempty"`
 	TrackedVoteAccounts *int   `json:"tracked_vote_accounts"`
 	RewardCount         *int   `json:"reward_count"`
 	TotalLamports       *int64 `json:"total_lamports"`
@@ -229,9 +226,12 @@ type calculatedRewardOutput struct {
 type votingRewardOutput struct {
 	Epoch             uint64 `json:"epoch"`
 	GeneratedAt       string `json:"generated_at"`
+	SourceMetadata    string `json:"source_reward_metadata"`
 	LocalSourceStatus string `json:"local_source_status"`
-	ConfirmedStatus   string `json:"confirmed_status"`
-	FinalizedStatus   string `json:"finalized_status"`
+	LocalVsConfirmed  string `json:"local_vs_confirmed"`
+	SourceVsConfirmed string `json:"source_vs_confirmed"`
+	LocalVsFinalized  string `json:"local_vs_finalized"`
+	SourceVsFinalized string `json:"source_vs_finalized"`
 }
 
 type rewardsListOutput struct {
@@ -341,20 +341,34 @@ func requireJSONFields(data []byte, artifactKind string, paths ...string) error 
 	return nil
 }
 
-func comparisonStatus(snapshot *votingRewardSnapshot, rawErr string, left, right *comparisonSummary, endpointConfigured bool) string {
-	if snapshot == nil {
-		if rawErr != "" {
-			return "unavailable"
-		}
-		if !endpointConfigured {
-			return "not_configured"
-		}
+func (s *votingRewardSnapshot) metadataStatus() string {
+	if s == nil {
 		return "unavailable"
 	}
-	if left == nil || right == nil {
-		return "observed_unverified"
+	if s.MetadataReported == nil {
+		// Historical writers encoded both an absent list and a reported empty
+		// list as zero rows. Only a nonempty list proves anything was supplied.
+		if *s.RewardCount > 0 {
+			return "legacy_rows"
+		}
+		return "unknown_legacy"
 	}
-	if left.matched() && right.matched() {
+	if !*s.MetadataReported {
+		return "not_reported"
+	}
+	return "reported"
+}
+
+func comparisonStatus(comparison *comparisonSummary, metadata ...string) string {
+	for _, status := range metadata {
+		if status != "reported" && status != "legacy_rows" {
+			return status
+		}
+	}
+	if comparison == nil {
+		return "unavailable"
+	}
+	if comparison.amountsMatch {
 		return "matched"
 	}
 	return "mismatched"
@@ -370,7 +384,7 @@ func inspectRewardSlot(ctx context.Context, logDir, dir, layout string, slot uin
 		MissingParts:    []string{},
 		Issues:          []string{},
 		Verification:    "unavailable",
-		ComparisonBasis: "lamports_only",
+		ComparisonBasis: "calculated_voting_lamports_by_recipient",
 		SummaryOnly:     true,
 	}
 	if err := ctx.Err(); err != nil {
@@ -479,28 +493,30 @@ func inspectRewardSlot(ctx context.Context, logDir, dir, layout string, slot uin
 		}
 	}
 	if voting != nil {
-		confirmed := comparisonStatus(voting.RPCConfirmed, voting.RPCConfirmedError, voting.LocalVsRPCConfirmed, voting.SourceVsRPCConfirmed, voting.RPCEndpoint != "")
-		finalized := comparisonStatus(voting.RPCFinalized, voting.RPCFinalizedError, voting.LocalVsRPCFinalized, voting.SourceVsRPCFinalized, voting.RPCEndpoint != "")
-		localSource := "mismatched"
-		if voting.LocalVsSource.matched() {
-			localSource = "matched"
+		source := voting.SourceBlock.metadataStatus()
+		confirmed, finalized := voting.RPCConfirmed.metadataStatus(), voting.RPCFinalized.metadataStatus()
+		if voting.RPCEndpoint == "" {
+			confirmed, finalized = "not_configured", "not_configured"
 		}
 		out.Voting = &votingRewardOutput{
 			Epoch:             voting.Epoch,
 			GeneratedAt:       voting.GeneratedAt,
-			LocalSourceStatus: localSource,
-			ConfirmedStatus:   confirmed,
-			FinalizedStatus:   finalized,
+			SourceMetadata:    source,
+			LocalSourceStatus: comparisonStatus(voting.LocalVsSource, source),
+			LocalVsConfirmed:  comparisonStatus(voting.LocalVsRPCConfirmed, confirmed),
+			SourceVsConfirmed: comparisonStatus(voting.SourceVsRPCConfirmed, confirmed, source),
+			LocalVsFinalized:  comparisonStatus(voting.LocalVsRPCFinalized, finalized),
+			SourceVsFinalized: comparisonStatus(voting.SourceVsRPCFinalized, finalized, source),
 		}
 		switch {
-		case localSource == "mismatched" || confirmed == "mismatched" || finalized == "mismatched":
-			out.Verification = "mismatched"
-		case finalized == "matched":
+		case out.Voting.LocalVsFinalized == "matched":
 			out.Verification = "reference_matched"
-		case confirmed == "matched":
+		case out.Voting.LocalVsFinalized == "mismatched":
+			out.Verification = "mismatched"
+		case out.Voting.LocalVsConfirmed == "matched":
 			out.Verification = "confirmed_reference_matched"
-		default:
-			out.Verification = "unavailable"
+		case out.Voting.LocalVsConfirmed == "mismatched":
+			out.Verification = "mismatched"
 		}
 	}
 	if calculated != nil && voting != nil {
@@ -530,7 +546,7 @@ func registerRewardsTool(server *mcpsdk.Server, cfg Config) {
 		Name:         "mithril_read_rewards",
 		Annotations:  annReadOnlyLocal,
 		OutputSchema: dynamicObjectOutputSchema,
-		Description:  "Inspect epoch-boundary reward summaries from debug.dump_epoch_voting_reward_diff. List recent artifacts or query one slot for completeness and lamports verification.",
+		Description:  "Inspect epoch-boundary debug.dump_epoch_voting_reward_diff artifacts. Verification compares calculated voting lamports per recipient with the recorded finalized RPC list, or confirmed if finalized is unavailable. A missing recipient contributes zero lamports; a missing list is not compared. Source-block comparisons are separate. Agreement does not verify payouts or staking rewards.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in rewardsInput) (*mcpsdk.CallToolResult, any, error) {
 		logDir, err := requireConfiguredPath(cfg.LogDir, "MITHRIL_LOG_DIR is not configured")
 		if err != nil {

@@ -255,7 +255,8 @@ func TestInspectRewardSlotCompleteAndSecretSafe(t *testing.T) {
 	writeRewardFixture(t, dir, "epoch_boundary_voting_rewards_slot_100.json", votingRewardFixture(100, 7))
 
 	out := inspectRewardSlotForTest(t, context.Background(), logDir, dir, "flat", 100)
-	if out.ArtifactState != "complete" || !out.Found || out.Verification != "reference_matched" {
+	if out.ArtifactState != "complete" || !out.Found || out.Verification != "reference_matched" ||
+		out.Voting == nil || out.Voting.SourceMetadata != "legacy_rows" || out.Voting.LocalVsConfirmed != "unavailable" {
 		t.Fatalf("unexpected output: %+v", out)
 	}
 	if out.Calculated == nil || out.Calculated.TotalLamports != "9007199254741003" {
@@ -281,6 +282,100 @@ func TestInspectRewardSlotRejectsCrossArtifactMismatch(t *testing.T) {
 	out := inspectRewardSlotForTest(t, context.Background(), logDir, dir, "flat", 100)
 	if out.ArtifactState != "invalid" || out.Verification != "unavailable" || !strings.Contains(strings.Join(out.Issues, " "), "summaries do not match") {
 		t.Fatalf("cross-artifact mismatch was accepted: %+v", out)
+	}
+}
+
+func TestInspectRewardSlotComparesVotingAmountsNotZeroRowPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		secondAmount, rawMismatches int
+		want, verification          string
+	}{
+		{"legacy extra zero row", 0, 1, "matched", "reference_matched"},
+		{"same total different recipient amounts", 1, 2, "mismatched", "mismatched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(votingRewardFixture(5, 1)), &fields); err != nil {
+				t.Fatal(err)
+			}
+			// Historical calculated rows omit zero commissions; native RPC retains them.
+			snapshot := json.RawMessage(fmt.Sprintf(`{"reward_count":2,"total_lamports":10,"rewards":[{"pubkey":"vote-1","lamports":%d},{"pubkey":"vote-2","lamports":%d}]}`, 10-tc.secondAmount, tc.secondAmount))
+			comparison := json.RawMessage(fmt.Sprintf(`{"left_total_lamports":10,"right_total_lamports":10,"total_lamports_delta":0,"mismatched_count":%d,"missing_in_left":1,"missing_in_right":0}`, tc.rawMismatches))
+			fields["source_block"], fields["rpc_finalized"] = snapshot, snapshot
+			fields["local_vs_source"], fields["local_vs_rpc_finalized"] = comparison, comparison
+			body, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logDir, dir := newRewardDir(t)
+			writeRewardFixture(t, dir, "epoch_boundary_voting_rewards_slot_5.json", string(body))
+			out := inspectRewardSlotForTest(t, t.Context(), logDir, dir, "flat", 5)
+			if out.Voting == nil || out.Voting.LocalSourceStatus != tc.want || out.Voting.LocalVsFinalized != tc.want ||
+				out.Voting.SourceVsFinalized != "matched" || out.Verification != tc.verification {
+				t.Fatalf("voting=%+v verification=%s issues=%v", out.Voting, out.Verification, out.Issues)
+			}
+		})
+	}
+}
+
+func TestInspectRewardSlotSeparatesSourceAndReferenceEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, sourceMarker, sourceMetadata, againstSource string
+		emptyReference                                    bool
+		localVsFinal, sourceVsFinal, verification         string
+	}{
+		{"missing source", "false", "not_reported", "not_reported", false, "matched", "not_reported", "reference_matched"},
+		{"historical source", "", "unknown_legacy", "unknown_legacy", false, "matched", "unknown_legacy", "reference_matched"},
+		{"reported empty source", "true", "reported", "mismatched", false, "matched", "mismatched", "reference_matched"},
+		{"reported empty source and reference", "true", "reported", "mismatched", true, "mismatched", "matched", "mismatched"},
+		{"unreported reference", "false", "not_reported", "not_reported", true, "not_reported", "not_reported", "confirmed_reference_matched"},
+		{"historical empty reference", "", "unknown_legacy", "unknown_legacy", true, "unknown_legacy", "unknown_legacy", "confirmed_reference_matched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(votingRewardFixture(5, 1)), &fields); err != nil {
+				t.Fatal(err)
+			}
+			marker := ""
+			if tc.sourceMarker != "" {
+				marker = `"reward_metadata_reported":` + tc.sourceMarker + ","
+			}
+			fields["source_block"] = json.RawMessage(`{` + marker + `"reward_count":0,"total_lamports":0,"rewards":[]}`)
+			fields["local_vs_source"] = json.RawMessage(`{"left_total_lamports":10,"right_total_lamports":0,"total_lamports_delta":10,"mismatched_count":1,"missing_in_left":0,"missing_in_right":1}`)
+			fields["source_vs_rpc_finalized"] = json.RawMessage(`{"left_total_lamports":0,"right_total_lamports":10,"total_lamports_delta":-10,"mismatched_count":1,"missing_in_left":1,"missing_in_right":0}`)
+			delete(fields, "rpc_confirmed_error")
+			fields["rpc_confirmed"] = fields["rpc_finalized"]
+			fields["local_vs_rpc_confirmed"] = fields["local_vs_rpc_finalized"]
+			fields["source_vs_rpc_confirmed"] = fields["source_vs_rpc_finalized"]
+			if tc.emptyReference {
+				fields["rpc_finalized"] = fields["source_block"]
+				fields["local_vs_rpc_finalized"] = fields["local_vs_source"]
+				fields["source_vs_rpc_finalized"] = json.RawMessage(`{"left_total_lamports":0,"right_total_lamports":0,"total_lamports_delta":0,"mismatched_count":0,"missing_in_left":0,"missing_in_right":0}`)
+			}
+			if tc.sourceMarker == "false" {
+				delete(fields, "local_vs_source")
+				delete(fields, "source_vs_rpc_confirmed")
+				delete(fields, "source_vs_rpc_finalized")
+				if tc.emptyReference {
+					delete(fields, "local_vs_rpc_finalized")
+				}
+			}
+			body, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logDir, dir := newRewardDir(t)
+			writeRewardFixture(t, dir, "epoch_boundary_voting_rewards_slot_5.json", string(body))
+			out := inspectRewardSlotForTest(t, t.Context(), logDir, dir, "flat", 5)
+			v := out.Voting
+			if v == nil || v.SourceMetadata != tc.sourceMetadata || v.LocalSourceStatus != tc.againstSource ||
+				v.LocalVsFinalized != tc.localVsFinal || v.SourceVsFinalized != tc.sourceVsFinal ||
+				v.LocalVsConfirmed != "matched" || v.SourceVsConfirmed != tc.againstSource ||
+				out.Verification != tc.verification || out.ComparisonBasis != "calculated_voting_lamports_by_recipient" {
+				t.Fatalf("unexpected comparisons: voting=%+v verification=%s basis=%s issues=%v", v, out.Verification, out.ComparisonBasis, out.Issues)
+			}
+		})
 	}
 }
 
@@ -441,6 +536,8 @@ func TestParseVotingRewardRequiresSnapshotsAndComparisonFields(t *testing.T) {
 func TestParseVotingRewardValidatesSnapshotAndComparisonCoherence(t *testing.T) {
 	valid := votingRewardFixture(1, 1)
 	for name, body := range map[string]string{
+		"unreported nonempty source": strings.Replace(valid, `"source_block":{`, `"source_block":{"reward_metadata_reported":false,`, 1),
+		"invalid metadata marker":    strings.Replace(valid, `"source_block":{`, `"source_block":{"reward_metadata_reported":null,`, 1),
 		"snapshot count": strings.Replace(valid,
 			`"local":{"tracked_vote_accounts":2,"reward_count":1`,
 			`"local":{"tracked_vote_accounts":2,"reward_count":2`, 1),
@@ -502,7 +599,7 @@ func TestParseVotingRewardAcceptsCoherentMismatchWithoutRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("coherent no-RPC mismatch was rejected: %v", err)
 	}
-	if artifact.LocalVsSource.matched() {
+	if artifact.LocalVsSource.amountsMatch {
 		t.Fatal("coherent mismatch was classified as matched")
 	}
 }

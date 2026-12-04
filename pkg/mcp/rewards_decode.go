@@ -61,25 +61,37 @@ func validateRewardSnapshot(name string, snapshot *votingRewardSnapshot, require
 }
 
 func comparisonCoherent(summary *comparisonSummary, left, right validatedRewardSnapshot) bool {
+	if left.rewards == nil || right.rewards == nil {
+		return summary == nil
+	}
 	if !validateComparisonSummary(summary) || *summary.LeftTotalLamports != left.total || *summary.RightTotalLamports != right.total {
 		return false
 	}
-	mismatched, missingLeft, missingRight := 0, 0, 0
+	mismatched, missingLeft, missingRight, zeroRowsOnly := 0, 0, 0, 0
 	for pubkey, leftLamports := range left.rewards {
 		rightLamports, ok := right.rewards[pubkey]
 		if !ok {
 			missingRight++
+			if leftLamports == 0 {
+				zeroRowsOnly++
+			}
 		}
 		if !ok || leftLamports != rightLamports {
 			mismatched++
 		}
 	}
-	for pubkey := range right.rewards {
+	for pubkey, rightLamports := range right.rewards {
 		if _, ok := left.rewards[pubkey]; !ok {
 			missingLeft++
 			mismatched++
+			if rightLamports == 0 {
+				zeroRowsOnly++
+			}
 		}
 	}
+	// Keep checking the native row-presence counts, including historical artifacts.
+	// The public verdict compares amounts: missing versus zero is no lamport difference.
+	summary.amountsMatch = mismatched == zeroRowsOnly
 	return *summary.MismatchedCount == mismatched && *summary.MissingInLeft == missingLeft && *summary.MissingInRight == missingRight
 }
 
@@ -365,6 +377,13 @@ func decodeVotingRewardSnapshot(decoder *json.Decoder, name string, requireTrack
 		}
 		seen[field] = true
 		switch field {
+		case "reward_metadata_reported":
+			token, err := decoder.Token()
+			reported, ok := token.(bool)
+			if err != nil || !ok || requireTracked {
+				return nil, fmt.Errorf("voting artifact %s snapshot has an invalid reward metadata marker", name)
+			}
+			snapshot.MetadataReported = &reported
 		case "tracked_vote_accounts":
 			value, err := decodeRewardInt(decoder, name+".tracked_vote_accounts")
 			if err != nil {
@@ -427,6 +446,14 @@ func decodeVotingRewardSnapshot(decoder *json.Decoder, name string, requireTrack
 	}
 	if requireTracked && (snapshot.TrackedVoteAccounts == nil || *snapshot.TrackedVoteAccounts < *snapshot.RewardCount) {
 		return nil, fmt.Errorf("voting artifact %s snapshot counts are inconsistent", name)
+	}
+	if snapshot.MetadataReported != nil && !*snapshot.MetadataReported {
+		if *snapshot.RewardCount != 0 {
+			return nil, fmt.Errorf("voting artifact %s has rewards without reported metadata", name)
+		}
+		// Only an explicit marker suppresses the comparison in the file. Old
+		// files always included comparisons, even for ambiguous zero rows.
+		validated.rewards = nil
 	}
 	snapshot.validated = validated
 	return snapshot, nil
