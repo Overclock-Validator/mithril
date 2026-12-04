@@ -4025,12 +4025,8 @@ func checkOtherMithrilProcesses(run *cobra.Command) error {
 	return nil
 }
 
-func processGone(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
-}
-
 func checkOtherMithrilCommand(run *cobra.Command, argv []string, readErr error) error {
-	if processGone(readErr) {
+	if errors.Is(readErr, os.ErrProcessDone) {
 		return nil // Exited since enumeration; no signal or subsequent PID use.
 	}
 	if readErr != nil {

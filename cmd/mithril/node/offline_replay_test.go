@@ -34,13 +34,13 @@ func TestNodeStartupLeavesOtherCommandsAlone(t *testing.T) {
 			}
 		})
 	}
-	for _, gone := range []error{os.ErrNotExist, syscall.ESRCH} {
-		if err := checkOtherMithrilCommand(run, nil, gone); err != nil {
-			t.Fatalf("exited candidate blocked startup: %v", err)
-		}
+	if err := checkOtherMithrilCommand(run, nil, os.ErrProcessDone); err != nil {
+		t.Fatalf("confirmed exit blocked startup: %v", err)
 	}
-	if err := checkOtherMithrilCommand(run, nil, os.ErrPermission); err == nil {
-		t.Fatal("unreadable candidate was treated as exited")
+	for _, unreadable := range []error{os.ErrPermission, os.ErrNotExist, syscall.ESRCH, syscall.EINVAL} {
+		if err := checkOtherMithrilCommand(run, nil, unreadable); err == nil {
+			t.Errorf("unconfirmed exit (%v) did not block startup", unreadable)
+		}
 	}
 }
 
