@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,4 +114,80 @@ func TestEpoch116InactiveStakeBankHash(t *testing.T) {
 	require.Zero(t, result.NumStakeRewards)
 	require.Equal(t, uint64(1), result.NumPartitions)
 	require.Empty(t, updated)
+}
+
+func TestRemoveInactiveStakesFromPartitionedRewards(t *testing.T) {
+	const rewardedEpoch, distributionSlot = 70, 7100
+	vote := solana.PublicKey{1}
+	activating, cooling, cooled, neverEffective := solana.PublicKey{2}, solana.PublicKey{3}, solana.PublicKey{4}, solana.PublicKey{5}
+	votes := map[solana.PublicKey]*sealevel.VoteStateVersions{
+		vote: {Type: sealevel.VoteStateVersionV4, V4: sealevel.VoteState4{
+			EpochCredits: []sealevel.EpochCredits{{Epoch: rewardedEpoch, Credits: 1_000_000}},
+		}},
+	}
+	source := func(visit StakeAccountVisitor) (int, error) {
+		stake := sealevel.Delegation{VoterPubkey: vote, StakeLamports: 100, ActivationEpoch: math.MaxUint64, DeactivationEpoch: math.MaxUint64}
+		for i := 0; i < 2046; i++ {
+			visit(solana.PublicKey{100, byte(i >> 8), byte(i)}, &stake, 0)
+		}
+		stake.ActivationEpoch = rewardedEpoch
+		visit(activating, &stake, 0)
+		stake.ActivationEpoch, stake.DeactivationEpoch = rewardedEpoch-3, rewardedEpoch
+		visit(cooling, &stake, 0)
+		stake.DeactivationEpoch = rewardedEpoch - 1
+		visit(cooled, &stake, 1_000_001)
+		stake.ActivationEpoch, stake.DeactivationEpoch = rewardedEpoch, rewardedEpoch
+		visit(neverEffective, &stake, 0)
+		return 2050, nil
+	}
+
+	for _, tc := range []struct {
+		name           string
+		removeInactive bool
+		records, parts uint64
+	}{
+		{name: "before activation", records: 2050, parts: 2},
+		{name: "after activation", removeInactive: true, records: 2048, parts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := features.NewFeaturesDefault()
+			f.EnableFeature(features.ReduceSlotTimeTo200ms, 0)
+			if tc.removeInactive {
+				f.EnableFeature(features.RemoveInactiveStakes, distributionSlot)
+			}
+			db := &accountsdb.AccountsDb{AcctsDir: filepath.Join(t.TempDir(), "accounts")}
+			mode := RewardCalculationMode{FullAlpenglow: true, RewardEpochDelegatedStakes: map[solana.PublicKey]uint64{vote: 2047 * 100}}
+			result, err := CalculateRewardsStreaming(db, distributionSlot, &sealevel.SysvarStakeHistory{}, nil,
+				votes, PointValue{Rewards: 1_000_000}, rewardedEpoch, [32]byte{}, &sealevel.SlotCtx{Features: f}, f,
+				&sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100}, mode, source)
+			require.NoError(t, err)
+			require.Equal(t, tc.records, result.NumStakeRewards)
+			require.Equal(t, tc.parts, result.NumPartitions)
+			paid := make(map[solana.PublicKey]uint64)
+			for p := uint32(0); p < uint32(result.NumPartitions); p++ {
+				reader, err := NewPartitionReader(result.SpoolDir, result.SpoolSlot, p)
+				require.NoError(t, err)
+				require.NotNil(t, reader)
+				for {
+					record, err := reader.Next()
+					if err == io.EOF {
+						break
+					}
+					require.NoError(t, err)
+					paid[record.StakePubkey] = record.RewardLamports
+				}
+				require.NoError(t, reader.Close())
+			}
+			require.Contains(t, paid, activating)
+			require.Zero(t, paid[activating])
+			require.Positive(t, paid[cooling])
+			if tc.removeInactive {
+				require.NotContains(t, paid, cooled)
+				require.NotContains(t, paid, neverEffective)
+			} else {
+				require.Contains(t, paid, cooled)
+				require.Contains(t, paid, neverEffective)
+			}
+		})
+	}
 }

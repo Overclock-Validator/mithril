@@ -987,6 +987,7 @@ func CalculateRewardsStreaming(
 		source = stakeSources[0]
 	}
 	minimum := minimumStakeDelegation(slotCtx)
+	removeInactiveStakes := f.IsActive(features.RemoveInactiveStakes)
 	// Distinct parent banks can calculate the same boundary slot. Their plans
 	// must never share filenames: a later speculative calculation must not
 	// truncate partitions retained by another bank.
@@ -1043,6 +1044,15 @@ func CalculateRewardsStreaming(
 			if delegation.StakeLamports < minimum {
 				phase1BelowMinimum.Add(1)
 				return
+			}
+
+			// Check the rewarded epoch before calculating points or scheduling
+			// credits-only writes. Stake cooling down in that epoch remains eligible.
+			if removeInactiveStakes {
+				status := delegation.StakeActivatingAndDeactivatingV2(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
+				if status.Effective == 0 && status.Activating == 0 {
+					return
+				}
 			}
 
 			voterPk := delegation.VoterPubkey

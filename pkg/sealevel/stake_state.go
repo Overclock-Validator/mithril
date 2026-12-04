@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"math/bits"
 
 	"github.com/Overclock-Validator/mithril/pkg/features"
 
@@ -384,7 +385,49 @@ func (delegation *Delegation) IsBootstrap() bool {
 	return delegation.ActivationEpoch == math.MaxUint64
 }
 
+type stakeChangeAllowance func(epoch, accountPortion, clusterPortion, clusterEffective uint64, newRateActivationEpoch *uint64) uint64
+
+func floatStakeChangeAllowance(epoch, accountPortion, clusterPortion, clusterEffective uint64, newRateActivationEpoch *uint64) uint64 {
+	weight := float64(accountPortion) / float64(clusterPortion)
+	clusterAllowance := float64(clusterEffective) * warmupCooldownRate(epoch, newRateActivationEpoch)
+	return uint64(weight * clusterAllowance)
+}
+
+func integerStakeChangeAllowance(epoch, accountPortion, clusterPortion, clusterEffective uint64, newRateActivationEpoch *uint64) uint64 {
+	if accountPortion == 0 || clusterPortion == 0 || clusterEffective == 0 {
+		return 0
+	}
+	rateBPS := uint64(2500)
+	if newRateActivationEpoch != nil && epoch >= *newRateActivationEpoch {
+		rateBPS = 900
+	}
+
+	// Stake interface v2 rounds the product once and saturates its numerator at u128::MAX.
+	hi, lo := bits.Mul64(accountPortion, clusterEffective)
+	upperHi, upperLo := bits.Mul64(hi, rateBPS)
+	lowerHi, lo := bits.Mul64(lo, rateBPS)
+	hi, carry := bits.Add64(upperLo, lowerHi, 0)
+	if upperHi != 0 || carry != 0 {
+		hi, lo = math.MaxUint64, math.MaxUint64
+	}
+	denominatorHi, denominatorLo := bits.Mul64(clusterPortion, 10_000)
+	if denominatorHi == 0 {
+		if hi >= denominatorLo {
+			return accountPortion
+		}
+		allowance, _ := bits.Div64(hi, lo, denominatorLo)
+		return min(allowance, accountPortion)
+	}
+	allowance := wide.NewUint128(hi, lo).Div(wide.NewUint128(denominatorHi, denominatorLo))
+	// A denominator wider than 64 bits guarantees the quotient fits in 64 bits.
+	return min(allowance.Uint64(), accountPortion)
+}
+
 func (delegation *Delegation) StakeAndActivating(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64) (uint64, uint64) {
+	return delegation.stakeAndActivating(targetEpoch, stakeHistory, newRateActivationEpoch, floatStakeChangeAllowance)
+}
+
+func (delegation *Delegation) stakeAndActivating(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64, allowance stakeChangeAllowance) (uint64, uint64) {
 	delegatedStake := delegation.StakeLamports
 
 	if delegation.IsBootstrap() {
@@ -409,11 +452,7 @@ func (delegation *Delegation) StakeAndActivating(targetEpoch uint64, stakeHistor
 			}
 
 			remainingActivatingStake := delegatedStake - currentEffectiveStake
-			weight := float64(remainingActivatingStake) / float64(prevClusterStake.Activating)
-			warmupCooldownRate := warmupCooldownRate(currentEpoch, newRateActivationEpoch)
-
-			newlyEffectiveClusterStake := float64(prevClusterStake.Effective) * warmupCooldownRate
-			newlyEffectiveStake := max(uint64(weight*newlyEffectiveClusterStake), 1)
+			newlyEffectiveStake := max(allowance(currentEpoch, remainingActivatingStake, prevClusterStake.Activating, prevClusterStake.Effective, newRateActivationEpoch), 1)
 
 			currentEffectiveStake += newlyEffectiveStake
 			if currentEffectiveStake >= delegatedStake {
@@ -439,7 +478,16 @@ func (delegation *Delegation) StakeAndActivating(targetEpoch uint64, stakeHistor
 }
 
 func (delegation *Delegation) StakeActivatingAndDeactivating(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64) StakeHistoryEntry {
-	effectiveStake, activatingStake := delegation.StakeAndActivating(targetEpoch, stakeHistory, newRateActivationEpoch)
+	return delegation.stakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch, floatStakeChangeAllowance)
+}
+
+// StakeActivatingAndDeactivatingV2 computes stake status with basis-point arithmetic.
+func (delegation *Delegation) StakeActivatingAndDeactivatingV2(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64) StakeHistoryEntry {
+	return delegation.stakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch, integerStakeChangeAllowance)
+}
+
+func (delegation *Delegation) stakeActivatingAndDeactivating(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64, allowance stakeChangeAllowance) StakeHistoryEntry {
+	effectiveStake, activatingStake := delegation.stakeAndActivating(targetEpoch, stakeHistory, newRateActivationEpoch, allowance)
 
 	if targetEpoch < delegation.DeactivationEpoch {
 		if activatingStake == 0 {
@@ -461,11 +509,7 @@ func (delegation *Delegation) StakeActivatingAndDeactivating(targetEpoch uint64,
 				break
 			}
 
-			weight := float64(currentEffectiveStake) / float64(prevClusterStake.Deactivating)
-			warmupCooldownRate := warmupCooldownRate(currentEpoch, newRateActivationEpoch)
-
-			newlyNotEffectiveClusterStake := float64(prevClusterStake.Effective) * warmupCooldownRate
-			newlyNotEffectiveStake := max(uint64(weight*newlyNotEffectiveClusterStake), 1)
+			newlyNotEffectiveStake := max(allowance(currentEpoch, currentEffectiveStake, prevClusterStake.Deactivating, prevClusterStake.Effective, newRateActivationEpoch), 1)
 
 			currentEffectiveStake = safemath.SaturatingSubU64(currentEffectiveStake, newlyNotEffectiveStake)
 			if currentEffectiveStake == 0 {
