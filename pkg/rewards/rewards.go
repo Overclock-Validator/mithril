@@ -1049,7 +1049,7 @@ func CalculateRewardsStreaming(
 			// Check the rewarded epoch before calculating points or scheduling
 			// credits-only writes. Stake cooling down in that epoch remains eligible.
 			if removeInactiveStakes {
-				status := delegation.StakeActivatingAndDeactivating(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
+				status := delegation.StakeActivatingAndDeactivatingV2(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
 				if status.Effective == 0 && status.Activating == 0 {
 					return
 				}
