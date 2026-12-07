@@ -17,7 +17,7 @@ func referenceIsWritable(am *AccountMeta, f *features.Features) bool {
 	k := am.Pubkey
 	if k == a.SystemProgramAddr || k == a.BpfLoaderUpgradeableAddr || k == a.BpfLoader2Addr || k == a.BpfLoaderDeprecatedAddr ||
 		k == a.VoteProgramAddr || k == a.StakeProgramAddr || k == a.ConfigProgramAddr || k == a.StakeProgramConfigAddr ||
-		k == a.NativeLoaderAddr {
+		k == a.NativeLoaderAddr || k == a.FeatureAddr {
 		return false
 	}
 	if k == SysvarClockAddr || k == SysvarEpochScheduleAddr || k == SysvarFeesAddr || k == SysvarInstructionsAddr ||

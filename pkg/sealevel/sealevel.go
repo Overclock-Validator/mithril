@@ -60,7 +60,7 @@ var sysvarAddrs = [...]solana.PublicKey{
 var nativeProgramAddrs = [...]solana.PublicKey{
 	a.SystemProgramAddr, a.BpfLoaderUpgradeableAddr, a.BpfLoader2Addr, a.BpfLoaderDeprecatedAddr,
 	a.VoteProgramAddr, a.StakeProgramAddr, a.ConfigProgramAddr, a.StakeProgramConfigAddr,
-	a.NativeLoaderAddr,
+	a.NativeLoaderAddr, a.FeatureAddr,
 }
 
 // writabilityFilter has a bit set for the low 12 bits of every key IsWritable
