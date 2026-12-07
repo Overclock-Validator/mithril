@@ -2,11 +2,15 @@ package rpcserver
 
 import (
 	"bytes"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/gagliardetto/solana-go"
+	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -72,4 +76,48 @@ func TestRequestLimits(t *testing.T) {
 	require.Equal(t, batch(500), left)
 	get := httptest.NewRequest(http.MethodGet, "/", nil)
 	require.False(t, (&RpcServer{}).limitRequest(httptest.NewRecorder(), get))
+}
+
+func TestWebSocketRequestSize(t *testing.T) {
+	rpc := NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{}, solana.Hash{1})
+	require.NoError(t, rpc.listener.Close())
+	rpc.SetRequestLimits(1, 0)
+	endpoint := httptest.NewServer(rpc)
+	defer endpoint.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(endpoint.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+	call := `{"jsonrpc":"2.0","id":1,"method":"getGenesisHash","params":[]}`
+	message := call + strings.Repeat(" ", (1<<20)-len(call))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(message)))
+	var reply struct{ Result string }
+	require.NoError(t, conn.ReadJSON(&reply))
+	require.Equal(t, (solana.Hash{1}).String(), reply.Result)
+	// The limit covers the complete message even when the writer fragments it.
+	writer, err := conn.NextWriter(websocket.TextMessage)
+	require.NoError(t, err)
+	_, err = io.WriteString(writer, message)
+	require.NoError(t, err)
+	_, err = io.WriteString(writer, " ")
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	_, _, err = conn.ReadMessage()
+	require.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "%v", err)
+}
+
+func TestHTTPDispatchUsesConfiguredLimit(t *testing.T) {
+	rpc := NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{}, solana.Hash{1})
+	require.NoError(t, rpc.listener.Close())
+	call := `{"jsonrpc":"2.0","id":1,"method":"getGenesisHash","params":[]}`
+	// Use a small initial dispatch limit to exercise replacement without a
+	// 100 MiB fixture. Leave the HTTP batch limit at its default.
+	for _, limit := range []int{128, -1} {
+		rpc.configureRPCService(16)
+		rpc.SetRequestLimits(limit, 0)
+		response := httptest.NewRecorder()
+		rpc.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(call)))
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Contains(t, response.Body.String(), (solana.Hash{1}).String())
+	}
 }

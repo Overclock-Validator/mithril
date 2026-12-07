@@ -1,13 +1,14 @@
 package rpcserver
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
-	"strings"
 )
 
 // Defaults for the size of one HTTP request and the calls of one batch. The
@@ -19,17 +20,25 @@ const (
 	defaultMaxBatchCalls = 100
 )
 
-// SetRequestLimits sets the largest HTTP request body, in MiB, and the most
+// SetRequestLimits sets the largest HTTP body or WebSocket message, in MiB, and the most
 // calls one batch may hold (rpc.max_request_mb, rpc.max_batch_calls). Zero
 // keeps the default of each; a negative value removes that limit, for a node
 // only its operator calls. Set before the HTTP server starts.
 func (server *RpcServer) SetRequestLimits(requestMiB, batchCalls int) {
 	server.maxRequestMiB, server.maxBatchCalls = requestMiB, batchCalls
+	maxBytes, _ := server.requestLimits()
+	if maxBytes == 0 {
+		// go-jsonrpc reads limit+1 bytes to distinguish an oversized body.
+		maxBytes = math.MaxInt64 - 1
+	}
+	server.configureRPCService(maxBytes)
 }
 
 func (server *RpcServer) requestLimits() (bytes int64, calls int) {
 	bytes, calls = defaultMaxRequestMiB<<20, defaultMaxBatchCalls
 	switch {
+	case int64(server.maxRequestMiB) > math.MaxInt64>>20:
+		bytes = math.MaxInt64 - 1
 	case server.maxRequestMiB > 0:
 		bytes = int64(server.maxRequestMiB) << 20
 	case server.maxRequestMiB < 0:
@@ -48,7 +57,7 @@ func (server *RpcServer) requestLimits() (bytes int64, calls int) {
 // batch holds too many calls, and reports whether it did. Otherwise the body
 // it read is put back for the JSON-RPC server.
 func (server *RpcServer) limitRequest(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
 		return false
 	}
 	maxBytes, maxCalls := server.requestLimits()
@@ -65,6 +74,24 @@ func (server *RpcServer) limitRequest(w http.ResponseWriter, r *http.Request) bo
 	source := io.Reader(r.Body)
 	if maxBytes > 0 {
 		source = http.MaxBytesReader(w, r.Body, maxBytes)
+	}
+	// With a known HTTP length the size check above is definitive. The
+	// decoder can consume ordinary calls directly. Keep counting unknown
+	// lengths here so oversized chunked requests still receive HTTP 413.
+	if r.ContentLength >= 0 || maxBytes == 0 {
+		if maxCalls == 0 {
+			return false
+		}
+		reader := bufio.NewReaderSize(source, 256)
+		source = reader
+		prefix, _ := reader.Peek(1)
+		if len(prefix) > 0 && prefix[0] == '{' {
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{reader, r.Body}
+			return false
+		}
 	}
 	body, err := io.ReadAll(source)
 	if err != nil {
