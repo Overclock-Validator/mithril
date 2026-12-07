@@ -303,12 +303,20 @@ func (a *SlotAssembler) addShredFrom(shred *Shred, fromRepair bool) (*slotComple
 // of this immutable shred. Unauthenticated callers and spool hydration use nil
 // and retain the normal root-computation fallback.
 func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root *solana.Hash) (*slotCompletionWork, error) {
+	work, _, err := a.addShredFromWithRootFresh(shred, fromRepair, root)
+	return work, err
+}
+
+// addShredFromWithRootFresh is addShredFromWithRoot that also reports whether
+// the shred was new to assembly, rather than a repeat or for a slot already
+// completed or too old.
+func (a *SlotAssembler) addShredFromWithRootFresh(shred *Shred, fromRepair bool, root *solana.Hash) (*slotCompletionWork, bool, error) {
 	var admissionEntered int64
 	if shred != nil && entryTraceSelected(shred.Slot) {
 		admissionEntered = entryTraceNow()
 	}
 	if shred == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -318,17 +326,17 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	a.pruneOldSlotsLocked()
 	if a.slotTooOldLocked(shred.Slot) {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, completed := a.completedSlots[shred.Slot]; completed {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 
 	state := a.slotState(shred.Slot, shred.Version)
 	if state.completing {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 	// Diagnostic only; the deferred observation runs while a.mu is still held.
 	var repairTrace *entryRepairTrace
@@ -356,17 +364,17 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	case ShredTypeCode:
 		err = state.addCodingShred(shred)
 	default:
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
 		if errors.Is(err, ErrDuplicateShred) {
 			if repairTrace != nil {
 				repairTrace.Outcome = "duplicate"
 			}
-			return nil, nil
+			return nil, false, nil
 		}
 		state.noteError(err)
-		return nil, err
+		return nil, false, err
 	}
 	source := entryShredSource{Path: "non_repair", FEC: shred.FECSetIndex, TriggerIndex: shred.Index, TriggerCoding: shred.Type == ShredTypeCode, TriggerRepair: fromRepair, AdmissionEntered: admissionEntered}
 	if fromRepair {
@@ -393,13 +401,13 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	recovered, err := a.recoverFEC(state, shred.FECSetIndex)
 	if err != nil {
 		state.noteError(err)
-		return nil, err
+		return nil, false, err
 	}
 	for _, recoveredShred := range recovered {
 		err := state.addDataShred(recoveredShred)
 		if err != nil && !errors.Is(err, ErrDuplicateShred) {
 			state.noteError(err)
-			return nil, err
+			return nil, false, err
 		}
 		if err == nil {
 			source.Path = "fec_recovery"
@@ -416,9 +424,9 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	}
 	a.prefetchEntriesLocked(state)
 	if !state.complete() {
-		return nil, nil
+		return nil, true, nil
 	}
-	return a.claimCompletionLocked(state, false), nil
+	return a.claimCompletionLocked(state, false), true, nil
 }
 
 func (a *SlotAssembler) claimCompletionLocked(state *slotState, reportNonCanonical bool) *slotCompletionWork {

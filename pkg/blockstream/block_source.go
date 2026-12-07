@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -59,7 +60,10 @@ type BlockSourceOpts struct {
 	TurbineUseChaCha8         bool
 	TurbineDedupAddrs         bool
 	// TurbineShredReceivers get a copy of every shred this node relays.
-	TurbineShredReceivers       []*net.UDPAddr
+	TurbineShredReceivers []*net.UDPAddr
+	// TurbineTrustedShredSources are forwarders whose shreds skip the
+	// relay-signature check (see turbine.UDPReceiver.SetTrustedShredSources).
+	TurbineTrustedShredSources  []netip.AddrPort
 	LocalLeaderForSlot          func(slot uint64) bool
 	GossipClient                *gossip.Client
 	AlpenglowDecisionSource     func(anchorSlot uint64) (alpenglow.ChainDecision, bool)
@@ -447,6 +451,7 @@ type BlockSource struct {
 	turbineUseChaCha8            bool
 	turbineDedupAddrs            bool
 	turbineShredReceivers        []*net.UDPAddr
+	turbineTrustedShredSources   []netip.AddrPort
 	localLeaderForSlot           func(slot uint64) bool
 	localBlocks                  <-chan *b.Block
 	gossipClient                 *gossip.Client
@@ -818,6 +823,7 @@ func NewBlockSource(opts *BlockSourceOpts) *BlockSource {
 		turbineUseChaCha8:              opts.TurbineUseChaCha8,
 		turbineDedupAddrs:              opts.TurbineDedupAddrs,
 		turbineShredReceivers:          opts.TurbineShredReceivers,
+		turbineTrustedShredSources:     opts.TurbineTrustedShredSources,
 		localLeaderForSlot:             opts.LocalLeaderForSlot,
 		localBlocks:                    opts.LocalBlocks,
 		gossipClient:                   opts.GossipClient,

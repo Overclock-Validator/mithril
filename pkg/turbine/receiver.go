@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,13 @@ type UDPReceiver struct {
 	repairSocketPackets   atomic.Uint64
 	repairSocketUnmatched atomic.Uint64
 
+	// trustedSources are forwarders, such as an operator's own validator, whose
+	// shreds are taken without the Turbine relay-signature check. Set before Run.
+	trustedSources          trustedShredSources
+	trustedSourceShreds     atomic.Uint64
+	trustedSourceFirst      atomic.Uint64
+	trustedSourceDuplicates atomic.Uint64
+
 	packets         atomic.Uint64
 	dataShreds      atomic.Uint64
 	codingShreds    atomic.Uint64
@@ -127,6 +135,12 @@ type ReceiverStats struct {
 	SigVerifies     uint64
 	SigVerifyCached uint64
 	Retransmit      RetransmitStats
+
+	// Shreds from trusted forwarders: all accepted, the ones that were new to
+	// assembly, and the ones another path delivered first.
+	TrustedSourceShreds     uint64
+	TrustedSourceFirst      uint64
+	TrustedSourceDuplicates uint64
 }
 
 // Repair catchup is packet-processing heavy (wire decode, Merkle proof,
@@ -170,6 +184,18 @@ func (r *UDPReceiver) SetRetransmit(cfg RetransmitConfig) error {
 	cp := cfg
 	r.retransmitCfg = &cp
 	return nil
+}
+
+// SetTrustedShredSources names forwarders whose shreds are taken without the
+// relay-signature check: a validator's shred receiver copy, or a shred proxy,
+// is signed by that forwarder and not by this node's Turbine parent, so on a
+// staked node the check would drop the last FEC set of every block (an
+// unstaked node has no expected parent and skips it). The leader signature and
+// every other check still apply, and these shreds are not relayed onward; the
+// Turbine copy is relayed when it arrives. A zero port matches any port. It
+// must be called before Run.
+func (r *UDPReceiver) SetTrustedShredSources(sources []netip.AddrPort) {
+	r.trustedSources = newTrustedShredSources(sources)
 }
 
 func (r *UDPReceiver) SetLeaderForSlot(fn LeaderForSlotFunc) {
@@ -618,6 +644,10 @@ func (r *UDPReceiver) Stats() ReceiverStats {
 		SigVerifies:           sigVerifies,
 		SigVerifyCached:       sigHits,
 		Retransmit:            r.retransmitStats(),
+
+		TrustedSourceShreds:     r.trustedSourceShreds.Load(),
+		TrustedSourceFirst:      r.trustedSourceFirst.Load(),
+		TrustedSourceDuplicates: r.trustedSourceDuplicates.Load(),
 	}
 }
 
@@ -920,7 +950,11 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 	if onRepairSocket && !matchedRepair {
 		r.repairSocketUnmatched.Add(1)
 	}
-	if r.retransmitter != nil {
+	trusted := !onRepairSocket && r.trustedSources.match(addr)
+	if trusted {
+		r.trustedSourceShreds.Add(1)
+	}
+	if r.retransmitter != nil && !trusted {
 		// Socket origin, rather than mutable nonce-accounting state, decides
 		// whether a packet may be retransmitted. Duplicate or late repair
 		// responses remain repair-path packets even after their nonce entry was
@@ -963,8 +997,16 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 			return true
 		}
 	}
-	work, err := r.assembler.addShredFromWithRoot(shred, matchedRepair, authenticatedRoot)
+	work, fresh, err := r.assembler.addShredFromWithRootFresh(shred, matchedRepair, authenticatedRoot)
 	r.slotResetMu.RUnlock()
+	if trusted && err == nil {
+		// Not fresh: a repeat, or a slot already completed or too old.
+		if fresh {
+			r.trustedSourceFirst.Add(1)
+		} else {
+			r.trustedSourceDuplicates.Add(1)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrDuplicateShred) {
 			return true

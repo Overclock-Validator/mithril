@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -114,6 +115,9 @@ type BlockFetchOpts struct {
 	TurbineDedupAddrs    bool
 	// TurbineShredReceivers get a copy of every shred this node relays.
 	TurbineShredReceivers []*net.UDPAddr
+	// TurbineTrustedShredSources are forwarders whose shreds skip the
+	// relay-signature check.
+	TurbineTrustedShredSources []netip.AddrPort
 }
 
 var SerializedParameterArena *arena.Arena[byte]
@@ -2857,6 +2861,7 @@ func ReplayBlocks(
 		opts.TurbineUseChaCha8 = blockFetchOpts.TurbineUseChaCha8
 		opts.TurbineDedupAddrs = blockFetchOpts.TurbineDedupAddrs
 		opts.TurbineShredReceivers = blockFetchOpts.TurbineShredReceivers
+		opts.TurbineTrustedShredSources = blockFetchOpts.TurbineTrustedShredSources
 
 		// Mode thresholds
 		opts.NearTipThreshold = blockFetchOpts.NearTipThreshold
