@@ -446,10 +446,6 @@ func loadAndValidateTxAcctsSimd186(slotCtx *sealevel.SlotCtx, txAcctMetas []*sol
 	removeAcctsExecutableFlagChecks := slotCtx.Features.IsActive(features.RemoveAccountsExecutableFlagChecks)
 
 	for instrIdx, instr := range instrs {
-		if instr.ProgramId == addresses.NativeLoaderAddr {
-			continue
-		}
-
 		// Use cached account via ProgramIDIndex from tx.Message
 		programIdx := int(tx.Message.Instructions[instrIdx].ProgramIDIndex)
 		var programAcct *accounts.Account
