@@ -1,9 +1,8 @@
 package sealevel
 
 import (
-	"slices"
-
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 )
@@ -168,13 +167,19 @@ func IsTransactionAgeValid(tx *solana.Transaction, instrs []Instruction, slotCtx
 	}
 
 	noncePk := instr.Accounts[0].Pubkey
-
-	numStatic := len(tx.Message.AccountKeys)
-	if tx.Message.IsResolved() {
-		numStatic -= tx.Message.NumLookups()
-	}
-	if !slices.Contains(tx.Message.AccountKeys[:numStatic], noncePk) {
-		return false
+	if slotCtx.Features.IsActive(features.RequireStaticNonceAccount) {
+		message := &tx.Message
+		if len(message.Instructions) == 0 || len(message.Instructions[0].Accounts) == 0 {
+			return false
+		}
+		staticKeyCount := len(message.AccountKeys)
+		if message.IsResolved() {
+			staticKeyCount -= message.NumLookups()
+		}
+		nonceIndex := int(message.Instructions[0].Accounts[0])
+		if nonceIndex >= staticKeyCount || message.AccountKeys[nonceIndex] != noncePk {
+			return false
+		}
 	}
 
 	nonceAcct, err := slotCtx.GetAccount(noncePk)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,7 +59,7 @@ func publicKeyForTest(kind byte, seed byte) solana.PublicKey {
 	return pk
 }
 
-func TestIsTransactionAgeValid_NonceInMemAccounts_ReturnsTrue(t *testing.T) {
+func TestIsTransactionAgeValid_NonceAccountIndex(t *testing.T) {
 	defer withEmptyRecentBlockhashesSysvar(t)()
 
 	authority := publicKeyForTest('A', 1)
@@ -75,8 +76,29 @@ func TestIsTransactionAgeValid_NonceInMemAccounts_ReturnsTrue(t *testing.T) {
 		Data:  marshalNonceCurrentState(t, durable, authority),
 	}))
 
-	slotCtx := &SlotCtx{Accounts: mem, LastBlockhash: [32]byte{0x77}}
-	assert.True(t, IsTransactionAgeValid(tx, instrs, slotCtx))
+	bankFeatures := features.NewFeaturesDefault()
+	slotCtx := &SlotCtx{Accounts: mem, LastBlockhash: [32]byte{0x77}, Features: bankFeatures}
+	require.True(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the inactive gate preserves historical validation")
+
+	bankFeatures.EnableFeature(features.RequireStaticNonceAccount, 0)
+	require.False(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the active gate requires a compiled instruction")
+	tx.Message.Instructions = []solana.CompiledInstruction{{}}
+	require.False(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the compiled instruction must reference an account")
+
+	tx.Message.Instructions[0].Accounts = []uint16{1}
+	require.True(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the compiled index refers to the static nonce account")
+	tx.Message.Instructions[0].Accounts[0] = 0
+	require.False(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the compiled index refers to a different static key")
+	tx.Message.Instructions[0].Accounts[0] = uint16(len(tx.Message.AccountKeys))
+	require.False(t, IsTransactionAgeValid(tx, instrs, slotCtx), "the compiled index is outside the static keys")
+
+	tx.Message.Instructions[0].Accounts[0] = 1
+	tx.Message.AddAddressTableLookup(solana.MessageAddressTableLookup{
+		AccountKey:      publicKeyForTest('T', 3),
+		ReadonlyIndexes: []uint8{0},
+	})
+	require.NoError(t, tx.Message.ResolveLookupsWith(nil, solana.PublicKeySlice{publicKeyForTest('R', 4)}))
+	require.True(t, IsTransactionAgeValid(tx, instrs, slotCtx), "an unrelated lookup leaves the nonce index static")
 }
 
 func TestIsTransactionAgeValid_NonceMissing_NilAccountsDb_ReturnsFalse(t *testing.T) {
@@ -108,7 +130,9 @@ func TestTransactionAgeUsesBankRecentBlockhashQueue(t *testing.T) {
 		Key: SysvarRecentBlockHashesAddr, Lamports: 1, Data: bankRecent.MustMarshal(),
 	})
 	require.NoError(t, err)
-	slotCtx := &SlotCtx{Slot: 42, LatestEvictedBlockhash: [32]byte{0xC3}}
+	bankFeatures := features.NewFeaturesDefault()
+	bankFeatures.EnableFeature(features.RequireStaticNonceAccount, 0)
+	slotCtx := &SlotCtx{Slot: 42, LatestEvictedBlockhash: [32]byte{0xC3}, Features: bankFeatures}
 	require.NoError(t, slotCtx.PublishBankSysvars(bankSnapshot))
 
 	require.True(t, IsTransactionAgeValid(&solana.Transaction{

@@ -113,6 +113,7 @@ var EnableSha512Syscall = newGate("EnableSha512Syscall", "s512oDwgx8hjMnaQjXfqqr
 var EnforceFixedFECSet = newGate("EnforceFixedFECSet", "fixfecLZYMfkGzwq6NJA11Yw6KYztzXiK9QcL3K78in")
 var EnforceCorrectProofSize = newGate("EnforceCorrectProofSize", "turbzzBJLGMJJikLvgCCJu9e1hTmfxwarrbLndYAsK5")
 var RemoveInactiveStakes = newGate("RemoveInactiveStakes", "RMsTKfD6hZnBhhNvgGBeKNrqCNkeoP3DYYxNtcuWtRg")
+var RequireStaticNonceAccount = newGate("RequireStaticNonceAccount", "7VVhpg5oAjAmnmz1zCcSHb2Z9ecZB2FQqpnEwReka9Zm")
 
 var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnablePartitionedEpochReward, EnablePartitionedEpochRewardsSuperfeature,
 	LastRestartSlotSysvar, Libsecp256k1FailOnBadCount, Libsecp256k1FailOnBadCount2, EnableBpfLoaderSetAuthorityCheckedIx,
@@ -137,4 +138,4 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	RelaxProgramdataAccountCheckMigration, ReplaceSplTokenWithPToken, CreateAccountAllowPrefund,
 	RemoveSimpleVoteFromCostModel, DisableZkElgamalProofProgram, ReenableZkElgamalProofProgram, AltBn128LittleEndian, EnableAltBn128G2Syscalls,
 	EnableBls12_381Syscall, UpgradeBpfStakeProgramToV5, DelayCommissionUpdates, ValidateChainedBlockId, DiscardUnexpectedDataCompleteShreds, LoaderV3MinimumExtendProgramSize,
-	LoaderV3ProgramDataSizeFloor, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize, RemoveInactiveStakes}
+	LoaderV3ProgramDataSizeFloor, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize, RemoveInactiveStakes, RequireStaticNonceAccount}

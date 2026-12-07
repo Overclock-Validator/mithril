@@ -56,6 +56,11 @@ func TestRaiseBlockLimitsTo100mFeatureGate(t *testing.T) {
 	assert.Contains(t, AllFeatureGates, RaiseBlockLimitsTo100m)
 }
 
+func TestRequireStaticNonceAccountFeatureGate(t *testing.T) {
+	assert.Equal(t, base58.MustDecodeFromString("7VVhpg5oAjAmnmz1zCcSHb2Z9ecZB2FQqpnEwReka9Zm"), RequireStaticNonceAccount.Address)
+	assert.Contains(t, AllFeatureGates, RequireStaticNonceAccount)
+}
+
 func TestTransactionV1CompanionFeatureGates(t *testing.T) {
 	for _, test := range []struct {
 		gate FeatureGate
