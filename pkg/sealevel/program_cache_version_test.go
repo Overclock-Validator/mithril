@@ -54,7 +54,7 @@ func TestWarmCacheCannotBypassDeploymentSlot(t *testing.T) {
 	// hide this bank's deployment, which cannot be invoked in the same slot.
 	ctx.SlotCtx.AccountsDb.AddProgramToCache(dataKey, &accountsdb.ProgramCacheEntry{DeploymentSlot: 99})
 	err := ctx.ProcessInstruction(nil, nil, []uint64{0})
-	require.ErrorIs(t, err, InstrErrInvalidAccountData)
+	require.ErrorIs(t, err, InstrErrUnsupportedProgramId)
 }
 
 func TestWarmCacheCannotBypassLoaderV4Retraction(t *testing.T) {

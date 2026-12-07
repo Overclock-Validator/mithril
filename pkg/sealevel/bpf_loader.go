@@ -1782,7 +1782,7 @@ func BpfLoaderProgramExecute(execCtx *ExecutionCtx) error {
 
 		programDataSlot := programDataAcctState.ProgramData.Slot
 		if programDataSlot >= execCtx.SlotCtx.Slot {
-			return InstrErrInvalidAccountData
+			return InstrErrUnsupportedProgramId
 		}
 
 		if len(programDataAcct.Data) < upgradeableLoaderSizeOfProgramDataMetaData {
