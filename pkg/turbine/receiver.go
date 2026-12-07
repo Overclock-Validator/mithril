@@ -77,6 +77,10 @@ type UDPReceiver struct {
 	trustedSourceShreds     atomic.Uint64
 	trustedSourceFirst      atomic.Uint64
 	trustedSourceDuplicates atomic.Uint64
+	// sourceMetrics times Turbine against trusted-source copies; nil unless
+	// trusted sources or MITHRIL_SHRED_SOURCE_TRACE_FILE are set. Set in Run
+	// before the packet readers start.
+	sourceMetrics *shredSourceTracker
 
 	packets         atomic.Uint64
 	dataShreds      atomic.Uint64
@@ -141,6 +145,9 @@ type ReceiverStats struct {
 	TrustedSourceShreds     uint64
 	TrustedSourceFirst      uint64
 	TrustedSourceDuplicates uint64
+
+	// Completion timing of Turbine alone against Turbine plus trusted sources.
+	ShredSources ShredSourceStats
 }
 
 // Repair catchup is packet-processing heavy (wire decode, Merkle proof,
@@ -648,6 +655,7 @@ func (r *UDPReceiver) Stats() ReceiverStats {
 		TrustedSourceShreds:     r.trustedSourceShreds.Load(),
 		TrustedSourceFirst:      r.trustedSourceFirst.Load(),
 		TrustedSourceDuplicates: r.trustedSourceDuplicates.Load(),
+		ShredSources:            r.sourceMetrics.snapshot(),
 	}
 }
 
@@ -750,6 +758,10 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 	r.assembler.mu.Unlock()
 	if useEntryPrefetch {
 		entryPrefetch = newEntryPrefetchPool(runCtx, r.assembler, getDefaultTransactionVerifier())
+	}
+	if r.sourceMetrics == nil && (r.trustedSources != nil || shredSourceTracePath != "") {
+		r.sourceMetrics = newShredSourceTracker(shredSourceTracePath)
+		r.sourceMetrics.start(runCtx)
 	}
 	r.signalReady(nil)
 
@@ -953,6 +965,13 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 	trusted := !onRepairSocket && r.trustedSources.match(addr)
 	if trusted {
 		r.trustedSourceShreds.Add(1)
+	}
+	if m := r.sourceMetrics; m != nil && !onRepairSocket {
+		now := receivedNanos
+		if now == 0 {
+			now = time.Now().UnixNano()
+		}
+		m.observe(shred, trusted, addr, now)
 	}
 	if r.retransmitter != nil && !trusted {
 		// Socket origin, rather than mutable nonce-accounting state, decides

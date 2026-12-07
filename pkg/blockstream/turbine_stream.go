@@ -537,6 +537,9 @@ func (bs *BlockSource) runTurbineStream() {
 					lastPacketAge, stats.LastDataSlot, stats.LastBlockSlot,
 					stats.Repair.LiveTipRepair, stats.Repair.Scans, stats.Repair.ScanHeld.Microseconds(), stats.Repair.ScanHeldMax.Microseconds(),
 					stats.TrustedSourceShreds, stats.TrustedSourceFirst, stats.TrustedSourceDuplicates)
+				if stats.ShredSources.Enabled {
+					mlog.Log.FileOnlyf("native turbine shred source stats: %s", stats.ShredSources)
+				}
 			case err := <-streamDone:
 				streamErr = err
 				streamDoneConsumed = true
