@@ -1752,19 +1752,22 @@ func BpfLoaderProgramExecute(execCtx *ExecutionCtx) error {
 		}
 
 		start := time.Now()
-		// Program loading only reads this immutable bank-visible account. The
-		// ELF loader owns its relocated bytes, and BindSource copies on cache
-		// insertion. Only explicitly immutable parent sources can reuse a prior
-		// source comparison; transaction-local accounts retain full validation.
-		programDataAcct, err := execCtx.SlotCtx.GetAccountShared(programAcctState.Program.ProgramDataAddress)
-		if err != nil {
-			programDataAcct, immutableProgramBytes, err = execCtx.SlotCtx.getProgramAccountSource(programAcctState.Program.ProgramDataAddress)
+		programDataAcct := transactionProgramData(txCtx, programAcctState.Program.ProgramDataAddress)
+		if programDataAcct == nil {
+			// Program loading only reads this immutable bank-visible account. The
+			// ELF loader owns its relocated bytes, and BindSource copies on cache
+			// insertion. Only explicitly immutable parent sources can reuse a prior
+			// source comparison; transaction-local accounts retain full validation.
+			programDataAcct, err = execCtx.SlotCtx.GetAccountShared(programAcctState.Program.ProgramDataAddress)
 			if err != nil {
-				return InstrErrUnsupportedProgramId
+				programDataAcct, immutableProgramBytes, err = execCtx.SlotCtx.getProgramAccountSource(programAcctState.Program.ProgramDataAddress)
+				if err != nil {
+					return InstrErrUnsupportedProgramId
+				}
+				metrics.GlobalBlockReplay.GetProgramDataUncachedAccountsDb.AddTimingSince(start)
+			} else {
+				metrics.GlobalBlockReplay.GetProgramDataUncachedAccounts.AddTimingSince(start)
 			}
-			metrics.GlobalBlockReplay.GetProgramDataUncachedAccountsDb.AddTimingSince(start)
-		} else {
-			metrics.GlobalBlockReplay.GetProgramDataUncachedAccounts.AddTimingSince(start)
 		}
 
 		start = time.Now()
@@ -1797,6 +1800,21 @@ func BpfLoaderProgramExecute(execCtx *ExecutionCtx) error {
 	err = executeProgramFromSource(execCtx, programAcctKey, programBytes, immutableProgramBytes)
 
 	return err
+}
+
+// transactionProgramData returns the programdata account if the transaction
+// holds it, or nil if the transaction does not. this is required for later instructions
+// if a prior Upgrade, Close or Extend in the transaction have modified the program
+func transactionProgramData(txCtx *TransactionCtx, programDataAddr solana.PublicKey) *accounts.Account {
+	idx, err := txCtx.IndexOfAccount(programDataAddr)
+	if err != nil {
+		return nil
+	}
+	acct, err := txCtx.AccountAtIndex(idx)
+	if err != nil || acct.IsDummy {
+		return nil
+	}
+	return acct
 }
 
 func UpgradeableLoaderInitializeBuffer(execCtx *ExecutionCtx, txCtx *TransactionCtx, instrCtx *InstructionCtx) error {
