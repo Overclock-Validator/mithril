@@ -2974,7 +2974,9 @@ func ReplayBlocks(
 		}
 		offerRewardCertPrefetch(blk, epochSchedule)
 		if blk != nil && !blk.IsSkipped {
-			startFinalCertPrefetch(blk, epochSchedule, blk.AlpenglowShredVersion)
+			if nearReplay(blk.Slot, global.ReplayFrontier()) {
+				startFinalCertPrefetch(blk, epochSchedule, blk.AlpenglowShredVersion)
+			}
 			offerVoteRewardPrecompute(blk, unrootedTailState, epochSchedule)
 		}
 	})
