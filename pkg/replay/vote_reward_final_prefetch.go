@@ -37,7 +37,8 @@ var finalCertPrefetchRunning atomic.Bool
 
 func startFinalCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpochSchedule, shredVersion uint16) {
 	if block == nil || len(block.BlockFinalCert) == 0 || epochSchedule == nil {
-		pendingFinalCert.Store(nil)
+		// A block without a certificate has no work to offer. An earlier
+		// block can still consume its pending validation.
 		return
 	}
 	startFinalCertPrefetchRaw(block.Slot, block.BlockFinalCert, epochSchedule, shredVersion, true)

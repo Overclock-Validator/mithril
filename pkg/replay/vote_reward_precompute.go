@@ -143,11 +143,16 @@ func offerVoteRewardPrecomputeFromFooter(
 	if len(skipRaw) == 0 && len(notarRaw) == 0 && len(finalCertRaw) == 0 {
 		return
 	}
-	migPlus1 := cachedAlpenglowMigrationEpoch.Load()
-	if migPlus1 == 0 {
-		return
+	// Mirror applyVoteRewardsWithVersions: only vote-credit updates use the
+	// migration epoch. Final-cert-only updates leave it zero in both paths.
+	var migrationEpoch uint64
+	if len(skipRaw) > 0 || len(notarRaw) > 0 {
+		migPlus1 := cachedAlpenglowMigrationEpoch.Load()
+		if migPlus1 == 0 {
+			return
+		}
+		migrationEpoch = migPlus1 - 1
 	}
-	migrationEpoch := migPlus1 - 1
 
 	tip, tailVer := tail.StateVersion()
 	if tip == 0 || tip != parentSlot {

@@ -257,3 +257,40 @@ func TestVotePrecomputeBoundsWorkAfterTakeAndClose(t *testing.T) {
 	offer()
 	require.Nil(t, state.take(11))
 }
+
+func TestVotePrecomputeMigrationEpochInputs(t *testing.T) {
+	enabled := voteRewardPrecomputeEnabled
+	voteRewardPrecomputeEnabled = true
+	defer func() { voteRewardPrecomputeEnabled = enabled }()
+	prev := cachedAlpenglowMigrationEpoch.Load()
+	defer cachedAlpenglowMigrationEpoch.Store(prev)
+	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 432000, LeaderScheduleSlotOffset: 432000}
+	for _, tc := range []struct {
+		name        string
+		cached      uint64
+		skip, notar []byte
+		wantJob     bool
+		wantEpoch   uint64
+	}{
+		{"final only before cache is warm", 0, nil, nil, true, 0},
+		{"final only after migration", 8, nil, nil, true, 0},
+		{"reward before cache is warm", 0, []byte{1}, nil, false, 0},
+		{"skip reward after migration", 8, []byte{1}, nil, true, 7},
+		{"notar reward after migration", 8, nil, []byte{1}, true, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cachedAlpenglowMigrationEpoch.Store(tc.cached)
+			state := &voteRewardPrecomputeState{}
+			tail := &unrootedTail{tipSlot: 10, votePrecompute: state}
+			defer state.close()
+			offerVoteRewardPrecomputeFromFooter(11, 10, 1, 1, tc.skip, tc.notar, []byte{1}, tail, schedule)
+			job := state.take(11)
+			if !tc.wantJob {
+				require.Nil(t, job)
+				return
+			}
+			require.NotNil(t, job)
+			require.Equal(t, tc.wantEpoch, job.migrationEpoch)
+		})
+	}
+}

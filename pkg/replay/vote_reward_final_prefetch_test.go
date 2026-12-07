@@ -75,6 +75,7 @@ func TestFinalCertPrefetchRunsOneValidationAtATime(t *testing.T) {
 	material := &voteRewardVerifierMaterial{}
 	running := &rewardcerts.ValidatedFinalCert{FinalSlot: 99}
 	injectFinalCertPrefetch(99, []byte{1}, 0, material, running, nil)
+	startFinalCertPrefetch(&b.Block{Slot: 100}, schedule, 0)
 	startFinalCertPrefetch(candidate(100), schedule, 0)
 	require.True(t, finalCertPrefetchRunning.Load())
 	_, ok := takeFinalCertPrefetch(100, candidate(100).BlockFinalCert, 0, material)
