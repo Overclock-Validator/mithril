@@ -47,7 +47,7 @@ func TestSavedStakeTotalsBoundToDurableStakeIndex(t *testing.T) {
 			voter, aKey, bKey := solana.PublicKey{7}, solana.PublicKey{1}, solana.PublicKey{2}
 			a := stakeAcct(t, aKey, 100, stakeOwner, sealevel.StakeStateV2StatusStake, voter, 10)
 			// b already holds Stake data but is not in the index yet.
-			b := stakeAcct(t, bKey, 100, [32]byte{9}, sealevel.StakeStateV2StatusStake, voter, 55)
+			b := stakeAcct(t, bKey, 100, stakeOwner, sealevel.StakeStateV2StatusStake, voter, 55)
 			global.EnqueuePendingStakePubkey(100, aKey)
 			_, err = global.FlushPendingStakePubkeysThrough(dir, 100)
 			require.NoError(t, err)

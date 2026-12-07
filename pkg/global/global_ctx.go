@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/leaderschedule"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -787,6 +788,7 @@ func StreamStakeAccounts(
 	var getAccountErrors atomic.Int64
 	var unmarshalErrors atomic.Int64
 	var statusNotStake atomic.Int64
+	var notStakeAcct atomic.Int64
 	var wg sync.WaitGroup
 
 	totalEntries := len(stakeEntries)
@@ -804,6 +806,11 @@ func StreamStakeAccounts(
 			if err != nil {
 				getAccountErrors.Add(1)
 				continue // Account not found or closed
+			}
+
+			if stakeAcct.Owner != a.StakeProgramAddr || stakeAcct.Lamports == 0 {
+				notStakeAcct.Add(1)
+				continue // Not a funded stake-owned account
 			}
 
 			stakeState, err := sealevel.UnmarshalStakeState(stakeAcct.Data)
@@ -856,8 +863,8 @@ func StreamStakeAccounts(
 	}
 
 	// Log diagnostic counters for debugging stake account streaming
-	mlog.Log.Infof("StreamStakeAccounts: totalEntries=%d processed=%d getAccountErrors=%d unmarshalErrors=%d statusNotStake=%d",
-		totalEntries, processedCount.Load(), getAccountErrors.Load(), unmarshalErrors.Load(), statusNotStake.Load())
+	mlog.Log.Infof("StreamStakeAccounts: totalEntries=%d processed=%d getAccountErrors=%d unmarshalErrors=%d statusNotStake=%d notStakeAcct=%d",
+		totalEntries, processedCount.Load(), getAccountErrors.Load(), unmarshalErrors.Load(), statusNotStake.Load(), notStakeAcct.Load())
 
 	return int(processedCount.Load()), nil
 }

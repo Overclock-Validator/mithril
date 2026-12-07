@@ -1218,13 +1218,11 @@ func finishStartupStakeScan() {
 // scanDelegatedStake reproduces mainline's startup stake aggregation exactly:
 // for every key in the stake pubkey index (built during snapshot processing,
 // extended at fold time, never shrunk), read the account as stored in
-// AccountsDB and, if its data decodes as a Stake-state delegation, add the
-// delegation to its vote account. Lamports and owner are not checked: a
-// zero-lamport record still holding Stake data counts, as it did with the
-// original per-key GetAccount reads. The batch read returns a placeholder for
-// zero-lamport accounts, so those are re-read with GetAccount to get the
-// stored record. Each vote account also gets the number of delegating
-// accounts, so one whose delegations sum to zero stake is kept.
+// AccountsDB and, if it is a funded stake-owned account whose data decodes as
+// a Stake-state delegation, add the delegation to its vote account. A key
+// whose record has since been closed or reassigned stays in the index and is
+// skipped. Each vote account also gets the number of delegating accounts, so
+// one whose delegations sum to zero stake is kept.
 func scanDelegatedStake(acctsDb *accountsdb.AccountsDb) (map[solana.PublicKey]voteDelegation, error) {
 	// Entries are sorted by (FileId, Offset) for appendvec locality.
 	acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
@@ -1240,10 +1238,10 @@ func scanDelegatedStake(acctsDb *accountsdb.AccountsDb) (map[solana.PublicKey]vo
 	return totals, nil
 }
 
-// scannedDelegation is mainline's per-account rule: the stored data decodes as
-// a Stake-state delegation, whatever the lamports and owner.
+// scannedDelegation is mainline's per-account rule: a funded stake-owned
+// account whose data decodes as a Stake-state delegation.
 func scannedDelegation(stored *accounts.Account) (solana.PublicKey, uint64, bool) {
-	if stored == nil {
+	if stored == nil || stored.Owner != a.StakeProgramAddr || stored.Lamports == 0 {
 		return solana.PublicKey{}, 0, false
 	}
 	stakeState, err := sealevel.UnmarshalStakeState(stored.Data)

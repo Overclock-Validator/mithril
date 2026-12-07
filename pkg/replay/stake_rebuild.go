@@ -73,8 +73,8 @@ func loadStakeAccountRange(db stakeAccountReader, slot uint64, entries []account
 				acct = batch[i]
 			}
 			// Batch reads normalize zero-lamport records to empty placeholders
-			// and fail as a unit on I/O errors. Preserve the previous per-account
-			// behavior in both cases, including stake data on zero-lamport records.
+			// and fail as a unit on I/O errors. Fall back to the per-account read
+			// in both cases so the stored record is what gets checked.
 			if acct == nil || acct.Lamports == 0 {
 				var err error
 				acct, err = db.GetAccount(slot, key)

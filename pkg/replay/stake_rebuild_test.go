@@ -12,6 +12,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
@@ -61,7 +62,7 @@ func rebuildTestStake(t *testing.T, key, voter solana.PublicKey, amount uint64) 
 	s.Stake.Stake.Delegation = sealevel.Delegation{VoterPubkey: voter, StakeLamports: amount}
 	data, err := sealevel.MarshalStakeStake(s)
 	require.NoError(t, err)
-	return &accounts.Account{Key: key, Lamports: 1, Data: data}
+	return &accounts.Account{Key: key, Lamports: 1, Owner: [32]byte(addresses.StakeProgramAddr), Data: data}
 }
 
 func TestStakeRebuildPreservesIndividualReadResults(t *testing.T) {
@@ -84,7 +85,7 @@ func TestStakeRebuildPreservesIndividualReadResults(t *testing.T) {
 			r.accounts[solana.PublicKey{4}].Data = data
 			r.accounts[solana.PublicKey{5}].Lamports = 0
 			entries = append(entries, entries[0]) // Preserve duplicate-key behavior.
-			want := map[solana.PublicKey]uint64{voter: 1 + 5 + 6 + 7 + 1}
+			want := map[solana.PublicKey]uint64{voter: 1 + 6 + 7 + 1}
 			require.Equal(t, want, stakesOf(loadStakeAccountTotals(r, 100, entries)))
 			if !failBatch {
 				require.Equal(t, []solana.PublicKey{{2}, {5}}, r.gets)
@@ -97,7 +98,7 @@ func TestStakeRebuildPreservesIndividualReadResults(t *testing.T) {
 			// Rebuild after a rewind must reread the current account version,
 			// even with the same snapshot-era index entries.
 			r.accounts[solana.PublicKey{6}] = rebuildTestStake(t, solana.PublicKey{6}, solana.PublicKey{8}, 20)
-			require.Equal(t, map[solana.PublicKey]uint64{voter: 14, {8}: 20}, stakesOf(loadStakeAccountTotals(r, 90, entries)))
+			require.Equal(t, map[solana.PublicKey]uint64{voter: 9, {8}: 20}, stakesOf(loadStakeAccountTotals(r, 90, entries)))
 		})
 	}
 }
