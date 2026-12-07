@@ -226,7 +226,7 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 				InstructionError: err,
 			}
 			if errors.Is(err, sealevel.TxErrInvalidLoadedAccountsDataSizeLimit) {
-				txErr = &TransactionError{ErrorType: TransactionErrorInvalidLoadedAccountsDataSizeLimit}
+				txErr.ErrorType = TransactionErrorInvalidLoadedAccountsDataSizeLimit
 			}
 			return LoadAndExecuteTransactionOutput{
 				ProcessingResult: TransactionProcessingResult{
