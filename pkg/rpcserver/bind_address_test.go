@@ -43,7 +43,7 @@ func TestRPCBindAddressLoopbackServesHTTPAndWebSocket(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	req, err := http.NewRequest(http.MethodGet, url, strings.NewReader(call))
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	require.NoError(t, err)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")

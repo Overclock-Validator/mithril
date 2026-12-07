@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -227,16 +228,7 @@ func NewRpcServerWithBindAddress(acctsDb *accountsdb.AccountsDb, bindAddress str
 	}
 	rpcServer := &RpcServer{genesisHash: genesisHash.String(), listener: listener}
 
-	rpcErrors := rpcErrorRegistry()
-	rpcServer.rpcService = jsonrpc.NewServer(
-		jsonrpc.WithServerMethodNameFormatter(
-			func(namespace, method string) string {
-				return strings.ToLower(string(method[0])) + method[1:]
-			}),
-		jsonrpc.WithServerErrors(rpcErrors),
-	)
-
-	rpcServer.rpcService.Register("MithrilRpc", rpcHandler{rpcServer})
+	rpcServer.SetRequestLimits(0, 0)
 	rpcServer.acctsDb = acctsDb
 	if epochSchedule != nil {
 		rpcServer.epochSchedule = epochSchedule
@@ -250,6 +242,20 @@ func NewRpcServerWithBindAddress(acctsDb *accountsdb.AccountsDb, bindAddress str
 	rpcServer.sendTransactionLeaderForwardCount = sendTransactionLeaderForwardCount
 
 	return rpcServer, nil
+}
+
+func (rpcServer *RpcServer) configureRPCService(maxBytes int64) {
+	rpcErrors := rpcErrorRegistry()
+	rpcServer.rpcService = jsonrpc.NewServer(
+		jsonrpc.WithMaxRequestSize(maxBytes),
+		jsonrpc.WithServerMethodNameFormatter(
+			func(namespace, method string) string {
+				return strings.ToLower(string(method[0])) + method[1:]
+			}),
+		jsonrpc.WithServerErrors(rpcErrors),
+	)
+
+	rpcServer.rpcService.Register("MithrilRpc", rpcHandler{rpcServer})
 }
 
 func fetchAndUnmarshalEpochScheduleSysvar(acctsDb *accountsdb.AccountsDb) *sealevel.SysvarEpochSchedule {
@@ -283,6 +289,33 @@ func (rpcServer *RpcServer) Start() {
 }
 
 func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// go-jsonrpc uses this header to select its WebSocket transport. Route
+	// upgrades before HTTP body inspection: a normal handshake has no body.
+	if strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
+		if r.Method != http.MethodGet || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "invalid WebSocket upgrade", http.StatusBadRequest)
+			return
+		}
+		// Older clients send an HTTP body with the handshake. Drain it
+		// within the configured bound before handing the socket to Gorilla.
+		if r.Body != nil && r.Body != http.NoBody {
+			body := r.Body
+			if limit, _ := rpcServer.requestLimits(); limit > 0 {
+				body = http.MaxBytesReader(w, body, limit)
+			}
+			if _, err := io.Copy(io.Discard, body); err != nil {
+				var over *http.MaxBytesError
+				if errors.As(err, &over) {
+					http.Error(w, "upgrade body too large", http.StatusRequestEntityTooLarge)
+				} else {
+					http.Error(w, "invalid upgrade body", http.StatusBadRequest)
+				}
+				return
+			}
+		}
+		rpcServer.rpcService.ServeHTTP(w, r)
+		return
+	}
 	if quietNonRPCProbe(w, r) || rpcServer.limitRequest(w, r) || writeQuietRPCProbeError(w, r) {
 		return
 	}
@@ -306,9 +339,6 @@ type rpcProbeError struct {
 }
 
 func quietNonRPCProbe(w http.ResponseWriter, r *http.Request) bool {
-	if strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") {
-		return false
-	}
 	if r.Method == http.MethodPost {
 		return false
 	}
