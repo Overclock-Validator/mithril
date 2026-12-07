@@ -300,6 +300,9 @@ func ComputeBudgetExecuteInstructions(instructions []Instruction, f *features.Fe
 
 	var loadedAccountBytes uint32
 	if hasUpdatedLoadedAccountsDataSizeLimit {
+		if updatedLoadedAccountsDataSizeLimit == 0 {
+			return nil, TxErrInvalidLoadedAccountsDataSizeLimit
+		}
 		loadedAccountBytes = min(updatedLoadedAccountsDataSizeLimit, MaxLoadedAccountsDataSizeBytes)
 	} else {
 		loadedAccountBytes = MaxLoadedAccountsDataSizeBytes
