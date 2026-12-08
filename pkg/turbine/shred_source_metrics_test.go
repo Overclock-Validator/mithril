@@ -237,3 +237,40 @@ func BenchmarkShredSourceObserve(b *testing.B) {
 		tr.observe(s, n&1 == 1, testMeshA, int64(n))
 	}
 }
+
+// A last-in-slot shred recovered from coding is never observed; the completed
+// block supplies the last index instead, and only while the slot is open.
+func TestShredSourceBlockEndFromAssembler(t *testing.T) {
+	tr := newShredSourceTracker("")
+	// Set 0 of two data shreds: data 0 plus one coding shred reach k, data 1
+	// (the last in slot) never arrives.
+	tr.observe(dataShred(40, 0, 0, false), false, nil, msNs)
+	tr.observe(codingShred(40, 0, 0, 2, 2), false, nil, 3*msNs)
+	tr.noteBlockEnd(40, 1)
+	// Same layout, but the block end arrives after the slot was finalized.
+	tr.observe(dataShred(41, 0, 0, false), false, nil, msNs)
+	tr.observe(codingShred(41, 0, 0, 2, 2), false, nil, 3*msNs)
+	tr.mu.Lock()
+	done := tr.drainLocked(42)
+	tr.mu.Unlock()
+	for _, s := range done {
+		tr.finalizeSlot(s)
+	}
+	tr.noteBlockEnd(41, 1)
+	// A received last-in-slot index is not overwritten.
+	tr.observe(dataShred(42, 0, 0, true), false, nil, msNs)
+	tr.noteBlockEnd(42, 7)
+	tr.mu.Lock()
+	last, fromBlock := tr.slots[42].lastIndex, tr.slots[42].lastFromBlock
+	tr.mu.Unlock()
+	require.Equal(t, int64(0), last)
+	require.False(t, fromBlock)
+	tr.flushAll()
+
+	st := tr.snapshot()
+	require.Equal(t, uint64(1), st.Blocks) // slot 40
+	// Slot 41 finalized before its block end; slot 42 never reached k.
+	require.Equal(t, uint64(2), st.BlocksUnmeasured)
+	var nilTracker *shredSourceTracker
+	nilTracker.noteBlockEnd(1, 1)
+}

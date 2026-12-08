@@ -152,7 +152,10 @@ type slotArrivals struct {
 	slot      uint64
 	first     int64
 	lastIndex int64 // data index carrying LAST_IN_SLOT, -1 when unseen
-	sets      map[uint32]*fecArrivals
+	// lastFromBlock is set when lastIndex came from the assembled block
+	// rather than a received shred (the last data shred was recovered).
+	lastFromBlock bool
+	sets          map[uint32]*fecArrivals
 }
 
 type shredLinkCounts struct {
@@ -253,6 +256,21 @@ func (t *shredSourceTracker) closeTrace() {
 		_ = t.traceFile.Close()
 		t.trace, t.traceFile = nil, nil
 	}
+}
+
+// noteBlockEnd records the last data index of a completed block. It covers a
+// last-in-slot shred recovered from coding, which observe never sees. A slot
+// already finalized is left as it was.
+func (t *shredSourceTracker) noteBlockEnd(slot uint64, lastIndex uint32) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if s := t.slots[slot]; s != nil && s.lastIndex < 0 {
+		s.lastIndex = int64(lastIndex)
+		s.lastFromBlock = true
+	}
+	t.mu.Unlock()
 }
 
 // observe records one verified shred from the Turbine socket. mesh is true for
@@ -417,6 +435,7 @@ type shredSourceSlotRecord struct {
 	Slot             uint64     `json:"slot"`
 	FirstUnixNs      int64      `json:"first_unix_ns"`
 	LastIndex        int64      `json:"last_index"`
+	LastFromBlock    bool       `json:"last_from_block,omitempty"`
 	Sets             [][4]int64 `json:"sets"` // fec index, k, turbine us, both us
 	BlockTurbineUs   int64      `json:"block_turbine_us"`
 	BlockBothUs      int64      `json:"block_both_us"`
@@ -437,7 +456,7 @@ func (t *shredSourceTracker) finalizeSlot(s *slotArrivals) {
 		}
 		return (ns - s.first) / 1000
 	}
-	rec := shredSourceSlotRecord{Slot: s.slot, FirstUnixNs: s.first, LastIndex: s.lastIndex, BlockTurbineUs: -1, BlockBothUs: -1}
+	rec := shredSourceSlotRecord{Slot: s.slot, FirstUnixNs: s.first, LastIndex: s.lastIndex, LastFromBlock: s.lastFromBlock, BlockTurbineUs: -1, BlockBothUs: -1}
 
 	results := make([]fecResult, 0, len(s.sets))
 	links := make(map[uint8]*shredLinkCounts)
