@@ -14,6 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sigverify"
 	"github.com/gagliardetto/solana-go"
 )
@@ -758,6 +759,12 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 	r.assembler.mu.Unlock()
 	if useEntryPrefetch {
 		entryPrefetch = newEntryPrefetchPool(runCtx, r.assembler, getDefaultTransactionVerifier())
+	}
+	if r.trustedSources != nil {
+		if h := meshRepairHoldFromEnv(); h != (meshRepairHold{}) {
+			r.assembler.setMeshRepairHold(h)
+			mlog.Log.Infof("turbine: mesh repair hold set=%s slot=%s", h.set, h.slot)
+		}
 	}
 	if r.sourceMetrics == nil && (r.trustedSources != nil || shredSourceTracePath != "") {
 		r.sourceMetrics = newShredSourceTracker(shredSourceTracePath)

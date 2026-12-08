@@ -46,6 +46,7 @@ const (
 
 type SlotAssembler struct {
 	mu                  sync.Mutex
+	meshHold            meshRepairHold // zero unless trusted sources and a hold are configured
 	slots               map[uint64]*slotState
 	completedSlots      map[uint64]struct{}
 	knownBlockIDs       map[uint64]solana.Hash
@@ -120,6 +121,9 @@ type PartialShredObservation struct {
 }
 
 type slotState struct {
+	// lastTurbineAt is when the slot last took a shred that repair did not
+	// send (Turbine or a trusted source).
+	lastTurbineAt time.Time
 	pipelineTrace *entryPipelineTrace
 	slot          uint64
 	parentSlot    uint64
@@ -388,6 +392,7 @@ func (a *SlotAssembler) addShredFromWithRootFresh(shred *Shred, fromRepair bool,
 		state.firstShredAt = now
 	}
 	if !fromRepair {
+		state.lastTurbineAt = now
 		if fec := state.fecSets[shred.FECSetIndex]; fec != nil {
 			fec.lastTurbineAt = now
 		}
@@ -1026,12 +1031,12 @@ func (s *slotState) repairRequest(maxMissing int) (SlotRepairRequest, bool) {
 }
 
 func (s *slotState) repairRequestWithPrefix(maxMissing int, prefix bool) (SlotRepairRequest, bool) {
-	return s.repairRequestAt(maxMissing, prefix, time.Time{})
+	return s.repairRequestAt(maxMissing, prefix, time.Time{}, meshRepairHold{})
 }
 
 // repairRequestAt leaves out FEC sets Turbine is still filling at liveNow; the
 // zero time leaves out none.
-func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time) (SlotRepairRequest, bool) {
+func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time, hold meshRepairHold) (SlotRepairRequest, bool) {
 	req := SlotRepairRequest{Slot: s.slot}
 
 	if s.maxDataOf != len(s.shreds) {
@@ -1043,12 +1048,13 @@ func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Ti
 	}
 	maxObserved, haveData := s.maxData, len(s.shreds) > 0
 
-	req.NeedHighestDataShred = !s.haveLast
+	slotHeld := hold.slotHeld(s, liveNow)
+	req.NeedHighestDataShred = !s.haveLast && !slotHeld
 	if haveData && maxObserved < maxDataShredsPerSlot-1 {
 		req.HighestDataShredIndex = maxObserved + 1
 	}
 
-	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow)
+	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow, hold)
 
 	if len(req.MissingDataShreds) == 0 && !req.NeedHighestDataShred {
 		return SlotRepairRequest{}, false
@@ -1102,13 +1108,13 @@ func (s *slotState) missingDataForRepair(maxObserved uint32, maxMissing int) []u
 }
 
 func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissing int, prefix bool) []uint32 {
-	return s.missingDataForRepairAt(maxObserved, maxMissing, prefix, time.Time{})
+	return s.missingDataForRepairAt(maxObserved, maxMissing, prefix, time.Time{}, meshRepairHold{})
 }
 
 // fillingAt reports whether Turbine is still filling the set at liveNow, so its
 // missing shreds are more likely to arrive, or to be recovered, than to be
 // needed from repair.
-func (fec *fecState) fillingAt(liveNow time.Time) bool {
+func (fec *fecState) fillingAt(liveNow time.Time, hold meshRepairHold) bool {
 	if liveNow.IsZero() || fec.lastTurbineAt.IsZero() {
 		return false
 	}
@@ -1116,10 +1122,11 @@ func (fec *fecState) fillingAt(liveNow time.Time) bool {
 	if fec.fecSetIndex == 0 {
 		grace = liveTipFirstFECGrace
 	}
+	grace = max(grace, hold.set)
 	return liveNow.Sub(fec.lastTurbineAt) < grace
 }
 
-func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time) []uint32 {
+func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time, hold meshRepairHold) []uint32 {
 	spans := make([]codedSpan, 0, len(s.fecSets))
 	for _, fec := range s.fecSets {
 		if !fec.haveLayout || fec.layout.dataShreds == 0 {
@@ -1129,7 +1136,7 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 			start:   fec.fecSetIndex,
 			end:     fec.fecSetIndex + uint32(fec.layout.dataShreds),
 			deficit: int(fec.layout.dataShreds) - len(fec.data) - len(fec.coding),
-			filling: fec.fillingAt(liveNow),
+			filling: fec.fillingAt(liveNow, hold),
 		})
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
@@ -1169,6 +1176,10 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 		}
 	}
 
+	if hold.slotHeld(s, liveNow) {
+		// No coding layout yet: under a mesh hold, wait for the feeds.
+		uncovered = nil
+	}
 	order := make([]int, 0, len(spans))
 	for i := range spans {
 		if len(spans[i].missing) > 0 && !spans[i].filling {
@@ -1524,7 +1535,11 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 		if live && slot+1 >= a.maxObservedSlot {
 			liveNow = now
 		}
-		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow); ok {
+		hold := meshRepairHold{}
+		if !liveNow.IsZero() {
+			hold = a.meshHold
+		}
+		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow, hold); ok {
 			seen[slot] = struct{}{}
 			return append(dst, req)
 		}
