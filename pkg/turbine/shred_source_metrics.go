@@ -94,6 +94,17 @@ type ShredSourceStats struct {
 	MeshFirstLeadSum   time.Duration
 	MeshFirstLeadHisto [len(ShredLeadBucketUpperMs) + 1]uint64
 
+	// Matched repair responses for shreds of tracked slots, split by the
+	// state of their FEC set from the feeds (Turbine and mesh) alone: the
+	// feeds had already made the set recoverable (the response was wasted),
+	// made it recoverable later (the lead sum bounds what repair saved), or
+	// never did.
+	RepairShreds        uint64
+	RepairAfterFeedSet  uint64
+	RepairBeforeFeedSet uint64
+	RepairFeedLeadSum   time.Duration
+	RepairNoFeedSet     uint64
+
 	Links []ShredSourceLinkStats
 
 	FinalizeDropped uint64
@@ -113,6 +124,7 @@ type ShredSourceLinkStats struct {
 type shredArrival struct {
 	turbine int64
 	mesh    int64
+	repair  int64 // first matched repair response
 	link    uint8 // 1-based index into links; 0 when no mesh copy
 }
 
@@ -269,6 +281,34 @@ func (t *shredSourceTracker) noteBlockEnd(slot uint64, lastIndex uint32) {
 	if s := t.slots[slot]; s != nil && s.lastIndex < 0 {
 		s.lastIndex = int64(lastIndex)
 		s.lastFromBlock = true
+	}
+	t.mu.Unlock()
+}
+
+// observeRepair records a matched repair response for a slot the feeds have
+// already opened. It never opens a slot or moves the horizon, and its time
+// takes no part in the Turbine or mesh completion times.
+func (t *shredSourceTracker) observeRepair(shred *Shred, nowNanos int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	s := t.last
+	if s == nil || s.slot != shred.Slot {
+		s = t.slots[shred.Slot]
+	}
+	if s != nil {
+		if shred.Type == ShredTypeData && shred.LastInSlot() && s.lastIndex < 0 {
+			s.lastIndex = int64(shred.Index)
+		}
+		set := s.sets[shred.FECSetIndex]
+		if set == nil {
+			set = &fecArrivals{}
+			s.sets[shred.FECSetIndex] = set
+		}
+		if a := set.at(shred); a != nil && a.repair == 0 {
+			a.repair = nowNanos
+		}
 	}
 	t.mu.Unlock()
 }
@@ -446,6 +486,11 @@ type shredSourceSlotRecord struct {
 	TurbineLate      int        `json:"turbine_late"`
 	TurbineShreds    int        `json:"turbine_shreds"`
 	MeshFirstLeadSum int64      `json:"mesh_first_lead_sum_us"`
+	RepairShreds     int        `json:"repair_shreds,omitempty"`
+	RepairAfterFeed  int        `json:"repair_after_feed_set,omitempty"`
+	RepairBeforeFeed int        `json:"repair_before_feed_set,omitempty"`
+	RepairFeedLead   int64      `json:"repair_feed_lead_sum_us,omitempty"`
+	RepairNoFeed     int        `json:"repair_no_feed_set,omitempty"`
 }
 
 func (t *shredSourceTracker) finalizeSlot(s *slotArrivals) {
@@ -465,6 +510,22 @@ func (t *shredSourceTracker) finalizeSlot(s *slotArrivals) {
 	for index, set := range s.sets {
 		k, tDone, uDone := set.recoverable()
 		results = append(results, fecResult{index: index, k: k, turbine: tDone, union: uDone})
+		for _, list := range [2][]shredArrival{set.data, set.coding} {
+			for _, a := range list {
+				switch {
+				case a.repair == 0:
+					continue
+				case uDone == 0:
+					rec.RepairNoFeed++
+				case uDone <= a.repair:
+					rec.RepairAfterFeed++
+				default:
+					rec.RepairBeforeFeed++
+					rec.RepairFeedLead += (uDone - a.repair) / 1000
+				}
+				rec.RepairShreds++
+			}
+		}
 		for _, list := range [2][]shredArrival{set.data, set.coding} {
 			for _, a := range list {
 				if a.turbine != 0 {
@@ -613,6 +674,11 @@ func (t *shredSourceTracker) finalizeSlot(s *slotArrivals) {
 	st.TurbineMissing += uint64(rec.TurbineMissing)
 	st.TurbineLate += uint64(rec.TurbineLate)
 	st.MeshFirstLeadSum += meshFirstLead
+	st.RepairShreds += uint64(rec.RepairShreds)
+	st.RepairAfterFeedSet += uint64(rec.RepairAfterFeed)
+	st.RepairBeforeFeedSet += uint64(rec.RepairBeforeFeed)
+	st.RepairFeedLeadSum += time.Duration(rec.RepairFeedLead) * time.Microsecond
+	st.RepairNoFeedSet += uint64(rec.RepairNoFeed)
 	for i := range histo {
 		st.MeshFirstLeadHisto[i] += histo[i]
 	}
@@ -685,13 +751,14 @@ func (s ShredSourceStats) String() string {
 		}
 		return float64(sum.Microseconds()) / 1000 / float64(n)
 	}
-	out := fmt.Sprintf("slots=%d blocks=%d blocks_mesh_earlier=%d block_lead_avg_ms=%.2f block_lead_max_ms=%.2f blocks_turbine_incomplete=%d blocks_turbine_late=%d blocks_unmeasured=%d sets=%d sets_mesh_earlier=%d set_lead_avg_ms=%.2f set_lead_max_ms=%.2f sets_turbine_incomplete=%d sets_turbine_late=%d mesh_shreds=%d mesh_first=%d mesh_after=%d turbine_missing=%d turbine_late=%d mesh_first_lead_avg_ms=%.2f lead_histo_ms=%v finalize_dropped=%d trace_dropped=%d",
+	out := fmt.Sprintf("slots=%d blocks=%d blocks_mesh_earlier=%d block_lead_avg_ms=%.2f block_lead_max_ms=%.2f blocks_turbine_incomplete=%d blocks_turbine_late=%d blocks_unmeasured=%d sets=%d sets_mesh_earlier=%d set_lead_avg_ms=%.2f set_lead_max_ms=%.2f sets_turbine_incomplete=%d sets_turbine_late=%d mesh_shreds=%d mesh_first=%d mesh_after=%d turbine_missing=%d turbine_late=%d mesh_first_lead_avg_ms=%.2f lead_histo_ms=%v repair_shreds=%d repair_after_feed_set=%d repair_before_feed_set=%d repair_feed_lead_avg_ms=%.2f repair_no_feed_set=%d finalize_dropped=%d trace_dropped=%d",
 		s.Slots, s.Blocks, s.BlocksMeshEarlier, avg(s.BlockLeadSum, s.BlocksMeshEarlier), float64(s.BlockLeadMax.Microseconds())/1000,
 		s.BlocksTurbineIncomplete, s.BlocksTurbineLate, s.BlocksUnmeasured,
 		s.Sets, s.SetsMeshEarlier, avg(s.SetLeadSum, s.SetsMeshEarlier), float64(s.SetLeadMax.Microseconds())/1000,
 		s.SetsTurbineIncomplete, s.SetsTurbineLate,
 		s.MeshShreds, s.MeshFirst, s.MeshAfter, s.TurbineMissing, s.TurbineLate, avg(s.MeshFirstLeadSum, s.MeshFirst),
-		s.MeshFirstLeadHisto, s.FinalizeDropped, s.TraceDropped)
+		s.MeshFirstLeadHisto, s.RepairShreds, s.RepairAfterFeedSet, s.RepairBeforeFeedSet, avg(s.RepairFeedLeadSum, s.RepairBeforeFeedSet), s.RepairNoFeedSet,
+		s.FinalizeDropped, s.TraceDropped)
 	for _, l := range s.Links {
 		out += fmt.Sprintf(" link[%s]=shreds:%d,first:%d,after:%d,turbine_missing:%d,first_lead_avg_ms:%.2f",
 			l.Addr, l.Shreds, l.First, l.After, l.TurbineMissing, avg(l.MeshFirstLeadSum, l.First))

@@ -274,3 +274,45 @@ func TestShredSourceBlockEndFromAssembler(t *testing.T) {
 	var nilTracker *shredSourceTracker
 	nilTracker.noteBlockEnd(1, 1)
 }
+
+// Repair responses are split by when the feeds alone made their set
+// recoverable, and never change the Turbine or union completion times.
+func TestShredSourceRepairClassification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	tr := newShredSourceTracker(path)
+	// Set 0 (k=2): the repaired data 1 beats the mesh coding shred by 3 ms.
+	tr.observe(dataShred(50, 0, 0, false), false, nil, msNs)
+	tr.observeRepair(dataShred(50, 0, 1, false), 2*msNs)
+	tr.observe(codingShred(50, 0, 0, 2, 2), true, testMeshA, 5*msNs)
+	// Set 2 (k=2): the feeds finished at 2 ms; repair arrives at 4 ms.
+	tr.observe(codingShred(50, 2, 0, 2, 2), false, nil, msNs)
+	tr.observe(dataShred(50, 2, 2, false), false, nil, 2*msNs)
+	tr.observeRepair(dataShred(50, 2, 3, false), 4*msNs)
+	// Set 4 (k=2): only one feed shred, so the feeds never finish it.
+	tr.observe(codingShred(50, 4, 0, 2, 2), false, nil, msNs)
+	tr.observeRepair(dataShred(50, 4, 5, true), 6*msNs)
+	// A repair for a slot the feeds never opened is ignored.
+	tr.observeRepair(dataShred(51, 0, 0, false), msNs)
+	tr.flushAll()
+	tr.closeTrace()
+
+	st := tr.snapshot()
+	require.Equal(t, uint64(1), st.Slots)
+	require.Equal(t, uint64(3), st.RepairShreds)
+	require.Equal(t, uint64(1), st.RepairBeforeFeedSet)
+	require.Equal(t, 3*time.Millisecond, st.RepairFeedLeadSum)
+	require.Equal(t, uint64(1), st.RepairAfterFeedSet)
+	require.Equal(t, uint64(1), st.RepairNoFeedSet)
+	// The repaired last-in-slot shred gives the block end; set 4 is not
+	// recoverable from the feeds, so the block is unmeasured.
+	require.Equal(t, uint64(1), st.BlocksUnmeasured)
+	require.Contains(t, st.String(), "repair_before_feed_set=1")
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var rec shredSourceSlotRecord
+	require.NoError(t, json.Unmarshal(raw, &rec))
+	require.Equal(t, [][4]int64{{0, 2, -1, 4000}, {2, 2, 1000, 1000}, {4, 2, -1, -1}}, rec.Sets)
+	require.Equal(t, int64(3000), rec.RepairFeedLead)
+	require.Equal(t, int64(5), rec.LastIndex)
+}
