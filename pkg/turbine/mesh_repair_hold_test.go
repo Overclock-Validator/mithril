@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,4 +81,29 @@ func TestMeshRepairHoldFromEnv(t *testing.T) {
 	t.Setenv("MITHRIL_MESH_REPAIR_SET_HOLD_MS", "5000")
 	t.Setenv("MITHRIL_MESH_REPAIR_SLOT_HOLD_MS", "20")
 	require.Equal(t, meshRepairHold{slot: 20 * time.Millisecond}, meshRepairHoldFromEnv())
+}
+
+// A highest-index follow-up obeys the hold at the live tip, and only under it.
+func TestMeshRepairHoldGatesHighestFollowup(t *testing.T) {
+	defer func(f uint64) { global.SetReplayFrontier(f) }(global.ReplayFrontier())
+	global.SetReplayFrontier(899)
+	now := time.Now()
+	follow := func(h meshRepairHold, at time.Time) int {
+		a := NewSlotAssembler()
+		a.setMeshRepairHold(h)
+		fillingSlot(a, 900, at)
+		req, ok := a.highestRepairFollowup(900)
+		if !ok {
+			return 0
+		}
+		return len(req.MissingDataShreds)
+	}
+	// The set took a feed shred 20 ms ago: past the default grace.
+	recent := now.Add(-20 * time.Millisecond)
+	require.NotZero(t, follow(meshRepairHold{}, recent), "no hold: unchanged")
+	require.Zero(t, follow(meshRepairHold{set: 40 * time.Millisecond}, recent))
+	require.NotZero(t, follow(meshRepairHold{set: 40 * time.Millisecond}, now.Add(-50*time.Millisecond)))
+	// Catch-up: replay far behind the newest slot ignores the hold.
+	global.SetReplayFrontier(800)
+	require.NotZero(t, follow(meshRepairHold{set: 40 * time.Millisecond}, recent))
 }
