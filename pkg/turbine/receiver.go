@@ -1102,6 +1102,9 @@ func (r *UDPReceiver) handleCompletionResult(ctx context.Context, result slotCom
 	if r.repairClient != nil {
 		r.repairClient.cancelSlotRequests(result.block.Slot)
 	}
+	if m := r.sourceMetrics; m != nil && result.block.DataShreds > 0 {
+		m.noteBlockEnd(result.block.Slot, uint32(result.block.DataShreds-1))
+	}
 	if result.hydrated {
 		r.hydratedFromDisk.Add(1)
 	}
