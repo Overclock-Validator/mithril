@@ -973,12 +973,16 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 	if trusted {
 		r.trustedSourceShreds.Add(1)
 	}
-	if m := r.sourceMetrics; m != nil && !onRepairSocket {
+	if m := r.sourceMetrics; m != nil && (!onRepairSocket || matchedRepair) {
 		now := receivedNanos
 		if now == 0 {
 			now = time.Now().UnixNano()
 		}
-		m.observe(shred, trusted, addr, now)
+		if onRepairSocket {
+			m.observeRepair(shred, now)
+		} else {
+			m.observe(shred, trusted, addr, now)
+		}
 	}
 	if r.retransmitter != nil && !trusted {
 		// Socket origin, rather than mutable nonce-accounting state, decides
