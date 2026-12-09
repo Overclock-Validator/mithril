@@ -126,7 +126,8 @@ func translateInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 		accounts = append(accounts, newAccountMeta)
 	}
 
-	return Instruction{Accounts: accounts, Data: data, ProgramId: programId}, nil
+	// The instruction trace must retain the data even if the caller reuses its buffer.
+	return Instruction{Accounts: accounts, Data: bytes.Clone(data), ProgramId: programId}, nil
 }
 
 func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
@@ -180,7 +181,8 @@ func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 		}
 	}
 
-	return Instruction{Accounts: accountMetas, Data: data, ProgramId: ix.Pubkey}, nil
+	// The instruction trace must retain the data even if the caller reuses its buffer.
+	return Instruction{Accounts: accountMetas, Data: bytes.Clone(data), ProgramId: ix.Pubkey}, nil
 }
 
 func translateSigners(vm sbpf.VM, programId solana.PublicKey, signersSeedsAddr, signersSeedsLen uint64) ([]solana.PublicKey, error) {

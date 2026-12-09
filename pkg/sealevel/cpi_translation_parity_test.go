@@ -14,6 +14,53 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
+func TestCPIInstructionOwnsData(t *testing.T) {
+	const payloadOffset = SolInstructionRustStructSize
+	const payload = "original CPI data"
+	const payloadAddr = sbpf.VaddrInput + payloadOffset
+
+	for _, tc := range []struct {
+		name      string
+		header    any
+		translate func(sbpf.VM, uint64) (Instruction, error)
+	}{
+		{
+			name: "C",
+			header: SolInstructionC{
+				ProgramIdAddr: sbpf.VaddrInput, AccountsAddr: payloadAddr,
+				DataAddr: payloadAddr, DataLen: uint64(len(payload)),
+			},
+			translate: translateInstructionC,
+		},
+		{
+			name: "Rust",
+			header: SolInstructionRust{
+				Accounts: VectorDescrRust{Addr: payloadAddr},
+				Data:     VectorDescrRust{Addr: payloadAddr, Cap: uint64(len(payload)), Len: uint64(len(payload))},
+			},
+			translate: translateInstructionRust,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := make([]byte, payloadOffset+len(payload))
+			if _, err := binary.Encode(input, binary.LittleEndian, tc.header); err != nil {
+				t.Fatal(err)
+			}
+			copy(input[payloadOffset:], payload)
+			vm, _ := newMemSyscallVM(t, input, nil)
+			instruction, err := tc.translate(vm, sbpf.VaddrInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			clear(input[payloadOffset:])
+			if string(instruction.Data) != payload {
+				t.Fatalf("translated data = %q, want %q", instruction.Data, payload)
+			}
+		})
+	}
+}
+
 // Reference translators keep the earlier per-record io.Reader loop, so the
 // differential test below checks that decoding from the translated slice keeps
 // the output, error precedence, CU consumption and VM access order.
