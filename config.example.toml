@@ -433,6 +433,8 @@ name = "mithril"
     #   tip_payment_program          = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
     #   tip_distribution_program     = "4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7"
     #   merkle_root_upload_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"
+    # Cranks for Jito's mainnet tip payment program route the 3% block engine
+    # commission to Jito's block builder address.
     tip_payment_program = ""
     tip_distribution_program = ""
     merkle_root_upload_authority = ""

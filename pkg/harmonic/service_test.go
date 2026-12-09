@@ -15,7 +15,6 @@ import (
 	authpb "github.com/Overclock-Validator/mithril/pkg/harmonic/proto/auth"
 	blockenginepb "github.com/Overclock-Validator/mithril/pkg/harmonic/proto/blockengine"
 	relayerpb "github.com/Overclock-Validator/mithril/pkg/harmonic/proto/relayer"
-	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -122,14 +121,13 @@ func startService(t *testing.T) *serviceHarness {
 	return h
 }
 
-// routeTipsHere sets the bank's tip state to route tips here already, with
-// the mock block engine's block builder, so the slot needs no crank.
+// routeTipsHere seeds the validator's tip account and Jito's mainnet fee so
+// the slot needs no crank.
 func (h *serviceHarness) routeTipsHere(t *testing.T, env *blockprod.TestEnv) {
 	t.Helper()
 	tda, _, err := h.crank.TipDistributionAccount(env.Bank.Epoch())
 	require.NoError(t, err)
-	builder := solana.MustPublicKeyFromBase58(h.be.feeInfo.GetPubkey())
-	require.NoError(t, env.SlotCtx.SetAccount(h.crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(tda, builder, h.be.feeInfo.GetCommission()))))
+	require.NoError(t, env.SlotCtx.SetAccount(h.crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(tda, mainnetJitoBlockBuilder, 3))))
 	require.NoError(t, env.SlotCtx.SetAccount(tda, owned(mainnetTipDistribution, nil)))
 }
 

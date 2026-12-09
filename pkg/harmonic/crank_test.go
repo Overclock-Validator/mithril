@@ -1,6 +1,7 @@
 package harmonic
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -18,10 +19,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The mainnet tip programs, and the inputs of Harmonic Major's crank in
+const wantJitoBlockBuilder = "GSyXx6WRm2o6Qu4RWxTH17swLZKpTKQdQTS2uGcus1NF"
+
+// The mainnet tip distribution program, and the inputs of Harmonic Major's crank in
 // transaction tVoDkAas...PxttW (slot 447985272, epoch 1037).
 var (
-	mainnetTipPayment      = solana.MustPublicKeyFromBase58("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt")
 	mainnetTipDistribution = solana.MustPublicKeyFromBase58("4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7")
 	majorVote              = solana.MustPublicKeyFromBase58("MajorF3gAYEmUhqkoRXoL546Zim8nMa82tuUTz9LkmE")
 	majorMerkleAuthority   = solana.MustPublicKeyFromBase58("8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt")
@@ -142,11 +144,9 @@ func TestTipDiscriminatorsAreAnchorSighashes(t *testing.T) {
 	assert.Equal(t, sighash("global:initialize_tip_distribution_account"), initTipDistributionDiscriminator)
 }
 
-// TestTipCrankMatchesHarmonicMajorsCrank builds the crank from the inputs of
-// Harmonic Major's and compares the instructions: same programs, accounts and
-// data. Harmonic Major sent them in one transaction after a compute budget;
-// ours are an initialization and a change, signed by a test key in its place.
-func TestTipCrankMatchesHarmonicMajorsCrank(t *testing.T) {
+// TestTipCrankAgainstHarmonicMajorFixture checks the crank against the
+// historical instructions, with Jito as the new builder and a test signer.
+func TestTipCrankAgainstHarmonicMajorFixture(t *testing.T) {
 	raw, err := base64.StdEncoding.DecodeString(harmonicMajorCrank)
 	require.NoError(t, err)
 	mainnet, err := solana.TransactionFromBytes(raw)
@@ -186,6 +186,9 @@ func TestTipCrankMatchesHarmonicMajorsCrank(t *testing.T) {
 				wantKeys[j] = identity
 			}
 		}
+		if bytes.HasPrefix(want.Data, changeBlockBuilderDiscriminator) {
+			wantKeys[3] = solana.MustPublicKeyFromBase58(wantJitoBlockBuilder)
+		}
 		assert.Equalf(t, wantKeys, instructionKeys(got.tx, got.ix), "instruction %d accounts", i+1)
 		assert.Equalf(t, []byte(want.Data), []byte(got.ix.Data), "instruction %d data", i+1)
 	}
@@ -203,16 +206,18 @@ func TestTipCrankMatchesHarmonicMajorsCrank(t *testing.T) {
 
 func TestTipCrankIsEmptyWhenTipsAlreadyRouteHere(t *testing.T) {
 	crank, state := majorCrank(t, newIdentity(t))
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, majorOldBuilder, 3))
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, mainnetJitoBlockBuilder, 3))
 	txs, err := crank.Build(state, otherBuilder, "FBA")
 	require.NoError(t, err)
 	assert.Empty(t, txs)
 
-	for name, fee := range map[string]FeeInfo{
-		"new block builder": {Pubkey: majorOldReceiver, Commission: 3},
-		"new commission":    {Pubkey: majorOldBuilder, Commission: 4},
+	for name, config := range map[string]TipPaymentConfig{
+		"wrong block builder": {TipReceiver: majorTDA, BlockBuilder: majorOldBuilder, CommissionPct: 3},
+		"wrong commission":    {TipReceiver: majorTDA, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: 4},
+		"wrong tip receiver":  {TipReceiver: majorOldReceiver, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: 3},
 	} {
-		txs, err := crank.Build(state, fee, "FBA")
+		state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(config.TipReceiver, config.BlockBuilder, config.CommissionPct))
+		txs, err := crank.Build(state, otherBuilder, "FBA")
 		require.NoError(t, err)
 		assert.Lenf(t, txs, 1, "%s needs a change", name)
 	}
@@ -238,38 +243,57 @@ func TestTipCrankInitializesThisEpochsTipDistributionAccount(t *testing.T) {
 
 	// Tips already point at the account, which is missing: only initialize.
 	delete(state.accounts, majorTDA)
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, majorOldBuilder, 3))
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, mainnetJitoBlockBuilder, 3))
 	txs, err = crank.Build(state, otherBuilder, "MRV")
 	require.NoError(t, err)
 	require.Len(t, txs, 1)
 	assert.Equal(t, mainnetTipDistribution, txs[0].Message.AccountKeys[txs[0].Message.Instructions[0].ProgramIDIndex])
 }
 
-// TestTipCrankValidatorAsItsOwnBlockBuilder covers the identity being the
-// block builder: the instructions reference the identity's existing key
-// instead of listing it twice.
-func TestTipCrankValidatorAsItsOwnBlockBuilder(t *testing.T) {
+func TestTipCrankReplacesValidatorIdentityWithJito(t *testing.T) {
 	key := newIdentity(t)
 	identity := key.PublicKey()
 	crank, state := majorCrank(t, key)
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, identity, 5))
 
-	txs, err := crank.Build(state, FeeInfo{Pubkey: identity, Commission: 0}, "FBA")
+	// The engine still reports the fee already configured on-chain.
+	fee := FeeInfo{Pubkey: identity, Commission: 5}
+	txs, err := crank.Build(state, fee, "FBA")
 	require.NoError(t, err)
 	require.Len(t, txs, 1)
 	tx := txs[0]
 	requireWellFormed(t, tx, identity)
+	require.Len(t, tx.Message.Instructions, 3)
+	changeReceiver := tx.Message.Instructions[0]
+	assert.Equal(t, uint16(0), changeReceiver.Accounts[3], "the old builder is the payer")
 	changeBuilder := tx.Message.Instructions[1]
-	assert.Equal(t, uint16(0), changeBuilder.Accounts[3], "the new block builder is the identity at index 0")
-	assert.Equal(t, uint16(0), changeBuilder.Accounts[12], "as is the signer")
-	assert.True(t, tx.Message.IsSigner(identity))
+	assert.Equal(t, uint16(0), changeBuilder.Accounts[2], "the old builder is still passed to the program")
+	assert.Equal(t, uint16(0), changeBuilder.Accounts[12], "the validator still signs")
+	jitoBuilder := solana.MustPublicKeyFromBase58(wantJitoBlockBuilder)
+	assert.Equal(t, jitoBuilder, instructionKeys(tx, changeBuilder)[3])
+	assert.Equal(t, uint64(3), binary.LittleEndian.Uint64(changeBuilder.Data[8:]))
 
-	// The previous slot's leader made itself the builder; now it is us.
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorOldReceiver, identity, 0))
-	txs, err = crank.Build(state, otherBuilder, "FBA")
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, jitoBuilder, 3))
+	txs, err = crank.Build(state, fee, "FBA")
+	require.NoError(t, err)
+	assert.Empty(t, txs, "a later crank keeps the corrected fee")
+}
+
+func TestTipCrankUsesEngineFeeForOtherTipPaymentPrograms(t *testing.T) {
+	mainnetCrank, state := majorCrank(t, newIdentity(t))
+	cfg := mainnetCrank.cfg
+	cfg.TipPaymentProgram = newIdentity(t).PublicKey()
+	crank, err := NewTipCrank(cfg)
+	require.NoError(t, err)
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(cfg.TipPaymentProgram, tipConfigData(majorTDA, majorOldBuilder, 3))
+	fee := FeeInfo{Pubkey: newIdentity(t).PublicKey(), Commission: 7}
+	txs, err := crank.Build(state, fee, "FBA")
 	require.NoError(t, err)
 	require.Len(t, txs, 1)
-	requireWellFormed(t, txs[0], identity)
-	assert.Equal(t, uint16(0), txs[0].Message.Instructions[0].Accounts[3], "the old block builder is the identity at index 0")
+	tx := txs[0]
+	changeBuilder := tx.Message.Instructions[1]
+	assert.Equal(t, fee.Pubkey, instructionKeys(tx, changeBuilder)[3])
+	assert.Equal(t, fee.Commission, binary.LittleEndian.Uint64(changeBuilder.Data[8:]))
 }
 
 func TestTipCrankRefusesToBuildFromBadState(t *testing.T) {
@@ -338,7 +362,7 @@ func TestExecutorRunsTheTipCrankFromTheSlotsBank(t *testing.T) {
 		if receiver.IsZero() {
 			receiver = tda
 		}
-		require.NoError(t, env.SlotCtx.SetAccount(crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(receiver, majorOldBuilder, 3))))
+		require.NoError(t, env.SlotCtx.SetAccount(crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(receiver, mainnetJitoBlockBuilder, 3))))
 		require.NoError(t, env.SlotCtx.SetAccount(tda, owned(mainnetTipDistribution, nil)))
 	}
 

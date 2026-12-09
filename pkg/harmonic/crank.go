@@ -14,7 +14,9 @@ import (
 )
 
 var (
-	memoProgram = solana.MustPublicKeyFromBase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+	memoProgram             = solana.MustPublicKeyFromBase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+	mainnetTipPayment       = solana.MustPublicKeyFromBase58("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt")
+	mainnetJitoBlockBuilder = solana.MustPublicKeyFromBase58("GSyXx6WRm2o6Qu4RWxTH17swLZKpTKQdQTS2uGcus1NF")
 
 	// Anchor discriminators: the first 8 bytes of sha256("account:Config")
 	// and of sha256("global:<instruction>").
@@ -27,7 +29,8 @@ var (
 )
 
 const (
-	tipAccounts = 8
+	tipAccounts              = 8
+	mainnetJitoCommissionPct = 3
 	// tipPaymentConfigSize is the discriminator, tip receiver, block builder,
 	// commission and nine bumps.
 	tipPaymentConfigSize = 8 + 32 + 32 + 8 + 9
@@ -80,9 +83,8 @@ type TipState interface {
 	LastBlockhash() solana.Hash
 }
 
-// TipCrank builds the transactions that route a slot's tips to this
-// validator's tip distribution account with the block engine's block builder
-// and commission, before any block bundle executes.
+// TipCrank builds the transactions that set the validator's tip distribution
+// account and the block builder fee before any block bundle executes.
 type TipCrank struct {
 	cfg                TipConfig
 	config             solana.PublicKey
@@ -140,6 +142,11 @@ func (c *TipCrank) TipDistributionAccount(epoch uint64) (solana.PublicKey, uint8
 func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Transaction, error) {
 	if fee.Pubkey.IsZero() {
 		return nil, errNoFeeInfo
+	}
+	// Pin the Jito Block Engine fee for the mainnet tip payment program
+	// independently of the fee Harmonic reports.
+	if c.cfg.TipPaymentProgram == mainnetTipPayment {
+		fee = FeeInfo{Pubkey: mainnetJitoBlockBuilder, Commission: mainnetJitoCommissionPct}
 	}
 	configAcct, ok := state.ReadAccount(c.config)
 	if !ok || solana.PublicKeyFromBytes(configAcct.Owner[:]) != c.cfg.TipPaymentProgram {
