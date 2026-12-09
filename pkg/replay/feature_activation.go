@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -78,16 +79,16 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 		}
 	}
 
-	for _, featureAcct := range modifiedAccts {
-		if f.IsActive(features.DeprecateRentExemptionThreshold) && featureAcct.Key == features.DeprecateRentExemptionThreshold.Address {
-			modifiedRentAcct, parentRentAcct, err := applyDeprecateRentExemptionThresholdActivation(acctsDb, slot)
-			if err != nil {
-				panic(err)
-			}
-			modifiedAccts = append(modifiedAccts, modifiedRentAcct)
-			parentAccts = append(parentAccts, parentRentAcct)
-		}
+	modifiedRentAcct, parentRentAcct, err := applyRentFeatureActivations(acctsDb, replayCtx, slot, modifiedAccts)
+	if err != nil {
+		panic(err)
+	}
+	if modifiedRentAcct != nil {
+		modifiedAccts = append(modifiedAccts, modifiedRentAcct)
+		parentAccts = append(parentAccts, parentRentAcct)
+	}
 
+	for _, featureAcct := range modifiedAccts {
 		if f.IsActive(features.ReplaceSplTokenWithPToken) && featureAcct.Key == features.ReplaceSplTokenWithPToken.Address {
 			migratedAccts, parentMigratedAccts, err := applyReplaceSplTokenWithPTokenActivation(acctsDb, replayCtx, slot, f)
 			if err != nil {
@@ -114,26 +115,66 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 	return f, modifiedAccts, parentAccts
 }
 
-func applyDeprecateRentExemptionThresholdActivation(acctsDb *accountsdb.AccountsDb, slot uint64) (*accounts.Account, *accounts.Account, error) {
-	rentSysvar := sealevel.SysvarRent{
-		LamportsPerUint8Year: uint64(float64(sealevel.SysvarCache.Rent.Sysvar.LamportsPerUint8Year) * sealevel.SysvarCache.Rent.Sysvar.ExemptionThreshold),
-		ExemptionThreshold:   1.0,
-		BurnPercent:          sealevel.SysvarCache.Rent.Sysvar.BurnPercent,
+func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx, slot uint64, activated []*accounts.Account) (*accounts.Account, *accounts.Account, error) {
+	activatedHere := func(gate features.FeatureGate) bool {
+		return slices.ContainsFunc(activated, func(acct *accounts.Account) bool { return acct.Key == gate.Address })
+	}
+	deprecateThreshold := activatedHere(features.DeprecateRentExemptionThreshold)
+	// Agave applies newly activated rates in step order, so the last step
+	// wins when several activate together. A prior epoch's rates are already
+	// reflected in the Rent sysvar carried by the parent.
+	steps := [...]struct {
+		gate features.FeatureGate
+		rate uint64
+	}{
+		{features.SetLamportsPerByteTo6333, 6333},
+		{features.SetLamportsPerByteTo5080, 5080},
+		{features.SetLamportsPerByteTo2575, 2575},
+		{features.SetLamportsPerByteTo1322, 1322},
+		{features.SetLamportsPerByteTo696, 696},
+	}
+	var activatedRates []uint64
+	for _, step := range steps {
+		if activatedHere(step.gate) {
+			activatedRates = append(activatedRates, step.rate)
+		}
+	}
+	if !deprecateThreshold && len(activatedRates) == 0 {
+		return nil, nil, nil
 	}
 
-	rentAcct, err := acctsDb.GetAccount(slot, sealevel.SysvarRentAddr)
+	parentRentAcct, err := acctsDb.GetAccount(slot, sealevel.SysvarRentAddr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("load parent Rent sysvar for feature activation: %w", err)
 	}
-	parentRentAcct := rentAcct.Clone()
-
-	newRentSysvarBytes := rentSysvar.MustMarshal()
-	copy(rentAcct.Data, newRentSysvarBytes)
+	var rentSysvar sealevel.SysvarRent
+	if err := rentSysvar.UnmarshalWithDecoder(bin.NewBinDecoder(parentRentAcct.Data)); err != nil {
+		return nil, nil, fmt.Errorf("decode parent Rent sysvar for feature activation: %w", err)
+	}
+	if deprecateThreshold {
+		rentSysvar.LamportsPerUint8Year = uint64(float64(rentSysvar.LamportsPerUint8Year) * rentSysvar.ExemptionThreshold)
+		rentSysvar.ExemptionThreshold = 1.0
+	}
+	rentAcct := parentRentAcct.Clone()
+	if len(activatedRates) == 0 {
+		copy(rentAcct.Data, rentSysvar.MustMarshal())
+	} else {
+		for _, rate := range activatedRates {
+			rentSysvar.LamportsPerUint8Year = rate
+			rentAcct.Data = rentSysvar.MustMarshal()
+			rentAcct.Lamports = max(rentAcct.Lamports, rentSysvar.MinimumBalance(uint64(len(rentAcct.Data))))
+		}
+		if rentAcct.Lamports > parentRentAcct.Lamports {
+			if err := applyCapitalizationChange(replayCtx, 0, rentAcct.Lamports-parentRentAcct.Lamports); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 
 	sealevel.SysvarCache.Rent.Sysvar = &rentSysvar
 	sealevel.SysvarCache.Rent.Acct = rentAcct
 
-	return rentAcct, parentRentAcct, nil
+	return rentAcct, parentRentAcct.Clone(), nil
 }
 
 func marshalUpgradeableLoaderStateSized(state *sealevel.UpgradeableLoaderState, size int) ([]byte, error) {
