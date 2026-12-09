@@ -524,6 +524,19 @@ name = "mithril"
     # shred_receiver_addresses = ["127.0.0.1:8003"]
     # shred_retransmit_receiver_addresses = ["127.0.0.1:8003"]
 
+    # Forwarders whose shreds this node takes without the Turbine
+    # relay-signature check, as "IP" (any port) or "IP:port". Use it for your
+    # own validator's shred receiver copy (Jito-Agave --shred-receiver-address,
+    # or Mithril's shred_retransmit_receiver_addresses) or a local shred proxy
+    # sending to bind_addr. Their copies are signed by the forwarder rather than
+    # by this node's Turbine parent, so a staked node drops the last FEC set of
+    # every block they forward (an unstaked node does not check that signature
+    # and needs this only for the counts below). The leader signature is still
+    # verified, and these shreds are not relayed onward. The stats line reports
+    # how many arrived first (trusted_source_first) or after another copy.
+    # Also --trusted-shred-source (repeatable).
+    # trusted_shred_sources = ["10.0.0.5"]
+
 
 # ============================================================================
 # [lightbringer] - Lightbringer Sidecar (block.source = "lightbringer")

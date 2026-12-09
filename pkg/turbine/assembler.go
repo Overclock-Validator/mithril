@@ -46,6 +46,7 @@ const (
 
 type SlotAssembler struct {
 	mu                  sync.Mutex
+	meshHold            meshRepairHold // zero unless trusted sources and a hold are configured
 	slots               map[uint64]*slotState
 	completedSlots      map[uint64]struct{}
 	knownBlockIDs       map[uint64]solana.Hash
@@ -120,6 +121,9 @@ type PartialShredObservation struct {
 }
 
 type slotState struct {
+	// lastTurbineAt is when the slot last took a shred that repair did not
+	// send (Turbine or a trusted source).
+	lastTurbineAt time.Time
 	pipelineTrace *entryPipelineTrace
 	slot          uint64
 	parentSlot    uint64
@@ -303,12 +307,20 @@ func (a *SlotAssembler) addShredFrom(shred *Shred, fromRepair bool) (*slotComple
 // of this immutable shred. Unauthenticated callers and spool hydration use nil
 // and retain the normal root-computation fallback.
 func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root *solana.Hash) (*slotCompletionWork, error) {
+	work, _, err := a.addShredFromWithRootFresh(shred, fromRepair, root)
+	return work, err
+}
+
+// addShredFromWithRootFresh is addShredFromWithRoot that also reports whether
+// the shred was new to assembly, rather than a repeat or for a slot already
+// completed or too old.
+func (a *SlotAssembler) addShredFromWithRootFresh(shred *Shred, fromRepair bool, root *solana.Hash) (*slotCompletionWork, bool, error) {
 	var admissionEntered int64
 	if shred != nil && entryTraceSelected(shred.Slot) {
 		admissionEntered = entryTraceNow()
 	}
 	if shred == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -318,17 +330,17 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	a.pruneOldSlotsLocked()
 	if a.slotTooOldLocked(shred.Slot) {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, completed := a.completedSlots[shred.Slot]; completed {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 
 	state := a.slotState(shred.Slot, shred.Version)
 	if state.completing {
 		a.ignoredOldShreds++
-		return nil, nil
+		return nil, false, nil
 	}
 	// Diagnostic only; the deferred observation runs while a.mu is still held.
 	var repairTrace *entryRepairTrace
@@ -356,17 +368,17 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	case ShredTypeCode:
 		err = state.addCodingShred(shred)
 	default:
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
 		if errors.Is(err, ErrDuplicateShred) {
 			if repairTrace != nil {
 				repairTrace.Outcome = "duplicate"
 			}
-			return nil, nil
+			return nil, false, nil
 		}
 		state.noteError(err)
-		return nil, err
+		return nil, false, err
 	}
 	source := entryShredSource{Path: "non_repair", FEC: shred.FECSetIndex, TriggerIndex: shred.Index, TriggerCoding: shred.Type == ShredTypeCode, TriggerRepair: fromRepair, AdmissionEntered: admissionEntered}
 	if fromRepair {
@@ -380,6 +392,7 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 		state.firstShredAt = now
 	}
 	if !fromRepair {
+		state.lastTurbineAt = now
 		if fec := state.fecSets[shred.FECSetIndex]; fec != nil {
 			fec.lastTurbineAt = now
 		}
@@ -393,13 +406,13 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	recovered, err := a.recoverFEC(state, shred.FECSetIndex)
 	if err != nil {
 		state.noteError(err)
-		return nil, err
+		return nil, false, err
 	}
 	for _, recoveredShred := range recovered {
 		err := state.addDataShred(recoveredShred)
 		if err != nil && !errors.Is(err, ErrDuplicateShred) {
 			state.noteError(err)
-			return nil, err
+			return nil, false, err
 		}
 		if err == nil {
 			source.Path = "fec_recovery"
@@ -416,9 +429,9 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	}
 	a.prefetchEntriesLocked(state)
 	if !state.complete() {
-		return nil, nil
+		return nil, true, nil
 	}
-	return a.claimCompletionLocked(state, false), nil
+	return a.claimCompletionLocked(state, false), true, nil
 }
 
 func (a *SlotAssembler) claimCompletionLocked(state *slotState, reportNonCanonical bool) *slotCompletionWork {
@@ -1018,12 +1031,12 @@ func (s *slotState) repairRequest(maxMissing int) (SlotRepairRequest, bool) {
 }
 
 func (s *slotState) repairRequestWithPrefix(maxMissing int, prefix bool) (SlotRepairRequest, bool) {
-	return s.repairRequestAt(maxMissing, prefix, time.Time{})
+	return s.repairRequestAt(maxMissing, prefix, time.Time{}, meshRepairHold{})
 }
 
 // repairRequestAt leaves out FEC sets Turbine is still filling at liveNow; the
 // zero time leaves out none.
-func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time) (SlotRepairRequest, bool) {
+func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time, hold meshRepairHold) (SlotRepairRequest, bool) {
 	req := SlotRepairRequest{Slot: s.slot}
 
 	if s.maxDataOf != len(s.shreds) {
@@ -1035,12 +1048,13 @@ func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Ti
 	}
 	maxObserved, haveData := s.maxData, len(s.shreds) > 0
 
-	req.NeedHighestDataShred = !s.haveLast
+	slotHeld := hold.slotHeld(s, liveNow)
+	req.NeedHighestDataShred = !s.haveLast && !slotHeld
 	if haveData && maxObserved < maxDataShredsPerSlot-1 {
 		req.HighestDataShredIndex = maxObserved + 1
 	}
 
-	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow)
+	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow, hold)
 
 	if len(req.MissingDataShreds) == 0 && !req.NeedHighestDataShred {
 		return SlotRepairRequest{}, false
@@ -1094,13 +1108,13 @@ func (s *slotState) missingDataForRepair(maxObserved uint32, maxMissing int) []u
 }
 
 func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissing int, prefix bool) []uint32 {
-	return s.missingDataForRepairAt(maxObserved, maxMissing, prefix, time.Time{})
+	return s.missingDataForRepairAt(maxObserved, maxMissing, prefix, time.Time{}, meshRepairHold{})
 }
 
 // fillingAt reports whether Turbine is still filling the set at liveNow, so its
 // missing shreds are more likely to arrive, or to be recovered, than to be
 // needed from repair.
-func (fec *fecState) fillingAt(liveNow time.Time) bool {
+func (fec *fecState) fillingAt(liveNow time.Time, hold meshRepairHold) bool {
 	if liveNow.IsZero() || fec.lastTurbineAt.IsZero() {
 		return false
 	}
@@ -1108,10 +1122,11 @@ func (fec *fecState) fillingAt(liveNow time.Time) bool {
 	if fec.fecSetIndex == 0 {
 		grace = liveTipFirstFECGrace
 	}
+	grace = max(grace, hold.set)
 	return liveNow.Sub(fec.lastTurbineAt) < grace
 }
 
-func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time) []uint32 {
+func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time, hold meshRepairHold) []uint32 {
 	spans := make([]codedSpan, 0, len(s.fecSets))
 	for _, fec := range s.fecSets {
 		if !fec.haveLayout || fec.layout.dataShreds == 0 {
@@ -1121,7 +1136,7 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 			start:   fec.fecSetIndex,
 			end:     fec.fecSetIndex + uint32(fec.layout.dataShreds),
 			deficit: int(fec.layout.dataShreds) - len(fec.data) - len(fec.coding),
-			filling: fec.fillingAt(liveNow),
+			filling: fec.fillingAt(liveNow, hold),
 		})
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
@@ -1161,6 +1176,10 @@ func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, p
 		}
 	}
 
+	if hold.slotHeld(s, liveNow) {
+		// No coding layout yet: under a mesh hold, wait for the feeds.
+		uncovered = nil
+	}
 	order := make([]int, 0, len(spans))
 	for i := range spans {
 		if len(spans[i].missing) > 0 && !spans[i].filling {
@@ -1516,7 +1535,11 @@ func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, no
 		if live && slot+1 >= a.maxObservedSlot {
 			liveNow = now
 		}
-		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow); ok {
+		hold := meshRepairHold{}
+		if !liveNow.IsZero() {
+			hold = a.meshHold
+		}
+		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow, hold); ok {
 			seen[slot] = struct{}{}
 			return append(dst, req)
 		}
