@@ -606,3 +606,67 @@ func testFollowupsAreMeteredByTokenBucket(t *testing.T) {
 		t.Fatalf("bucket holds %.0f tokens, want ~%.0f (unused grant returned)", remaining, wantTokens)
 	}
 }
+
+// Fanout and retries should use distinct destinations until every eligible
+// peer has an outstanding attempt for this shred.
+func TestRepairEndgamePeerDiversity(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		wantPackets       []int
+		saturateAlternate bool
+	}{
+		{"three_available", []int{1, 1, 1}, false},
+		{"single_peer", []int{3}, false},
+		{"alternate_at_capacity", []int{3, 0}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listen := func() *net.UDPConn {
+				s, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				return s
+			}
+			conn := listen()
+			c := newPacingTestClient(t)
+			c.liveTip.Store(true)
+			c.setRepairHead([]SlotRepairRequest{{Slot: 100}})
+			var peers []gossip.RepairPeer
+			var sinks []*net.UDPConn
+			for range tc.wantPackets {
+				sink := listen()
+				sinks = append(sinks, sink)
+				peers = append(peers, gossip.RepairPeer{Addr: sink.LocalAddr().(*net.UDPAddr)})
+			}
+			// Peer zero has the best head-slot score and remains silent.
+			recordHeadTestResponse(t, c, peers[0], 100, repairRequestWindowIndex, 1, false)
+			if tc.saturateAlternate {
+				addr, _ := repairAddressKeyFromUDP(peers[1].Addr)
+				c.perPeer[addr] = &peerRecord{inflight: c.adaptivePerPeerCapLocked(len(peers))}
+			}
+			sk := shredKey{kind: repairRequestWindowIndex, slot: 100, index: 122}
+			pol := liveTipHeadPolicy(1)
+			for i := 0; i < 3; i++ {
+				if i == 2 {
+					c.inflight[sk].lastSentAt = time.Now().Add(-pol.retryInterval)
+				}
+				if !c.sendShredAttempt(conn, peers, sk.kind, sk.slot, sk.index, pol, time.Second) {
+					t.Fatalf("attempt %d was not sent", i)
+				}
+			}
+			for i, sink := range sinks {
+				want := tc.wantPackets[i]
+				var packet [2048]byte
+				if err := sink.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				for n := 0; n < want; n++ {
+					if _, _, err := sink.ReadFromUDP(packet[:]); err != nil {
+						t.Fatalf("peer %d got %d of %d requests: %v", i, n, want, err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package turbine
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -65,7 +66,7 @@ func (c *repairClient) noteHeadTimeoutLocked(req outstandingRepairRequest) {
 	}
 }
 
-func (c *repairClient) pickHeadResponderLocked(peers []gossip.RepairPeer, cap int, request shredKey) (gossip.RepairPeer, bool) {
+func (c *repairClient) pickHeadResponderLocked(peers []gossip.RepairPeer, cap int, request shredKey, used []repairAddressKey) (gossip.RepairPeer, bool) {
 	if !c.isHeadDataRequest(request) {
 		return gossip.RepairPeer{}, false
 	}
@@ -94,6 +95,9 @@ func (c *repairClient) pickHeadResponderLocked(peers []gossip.RepairPeer, cap in
 	// request and falls back to global selection when these peers are busy.
 	for _, peer := range h.ranked {
 		addr, _ := repairAddressKeyFromUDP(peer.Addr)
+		if slices.Contains(used, addr) {
+			continue
+		}
 		if rec := c.perPeer[addr]; rec != nil && rec.inflight >= cap {
 			continue
 		}

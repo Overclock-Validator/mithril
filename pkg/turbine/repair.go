@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -1140,6 +1141,19 @@ func (c *repairClient) nextPeerForRequestLocked(peers []gossip.RepairPeer, reque
 	// window, so the cap tracks the rate and the peer count rather than being
 	// a fixed number that throttles a small validator set.
 	cap := c.adaptivePerPeerCapLocked(len(peers))
+	// An attempt remains outstanding during its accounting grace period.
+	// Check only this shred's attempt IDs, even when the global queue is full.
+	var active [repairMaxAttemptsHeadEndgame]repairAddressKey
+	used := active[:0]
+	if inf := c.inflight[request]; inf != nil {
+		key := repairRequestKey{kind: request.kind, slot: request.slot, index: request.index}
+		for attempt := range int(inf.nextAttempt) {
+			key.attempt = uint8(attempt)
+			if req, ok := c.outstanding[key]; ok {
+				used = append(used, req.addr)
+			}
+		}
+	}
 	c.gateCursor++
 	// 3 of 4 requests (15 of 16 at the live tip) go to the quality-ranked
 	// responder set; every other one round-robins the FULL set so new or newly-caught-up peers keep being
@@ -1152,27 +1166,34 @@ func (c *repairClient) nextPeerForRequestLocked(peers []gossip.RepairPeer, reque
 		explore = liveTipExploreMod
 	}
 	if c.gateCursor%explore != 0 {
-		if peer, ok := c.pickHeadResponderLocked(peers, cap, request); ok {
+		if peer, ok := c.pickHeadResponderLocked(peers, cap, request, used); ok {
 			return peer, true
 		}
-		if peer, ok := c.pickResponderLocked(peers, cap); ok {
+		if peer, ok := c.pickResponderLocked(peers, cap, used); ok {
 			return peer, true
 		}
 	}
+	var fallback gossip.RepairPeer
 	for attempts := 0; attempts < len(peers); attempts++ {
 		c.exploreCursor++
 		peer := peers[int(c.exploreCursor%uint64(len(peers)))]
-		if peer.Addr == nil || peer.Addr.Port == 0 {
+		key, ok := repairAddressKeyFromUDP(peer.Addr)
+		if !ok {
 			continue
 		}
-		if key, ok := repairAddressKeyFromUDP(peer.Addr); ok {
-			if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
-				continue
+		if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
+			continue
+		}
+		if slices.Contains(used, key) {
+			if fallback.Addr == nil {
+				fallback = peer
 			}
+			continue
 		}
 		return peer, true
 	}
-	return gossip.RepairPeer{}, false
+	// Retrying a previous destination still helps if it is the only option.
+	return fallback, fallback.Addr != nil
 }
 
 // adaptivePerPeerCapLocked is each peer's fair share of the admission window
@@ -1199,7 +1220,7 @@ func (c *repairClient) adaptivePerPeerCapLocked(peerCount int) int {
 // start, or the whole set went quiet) — the caller falls back to the full
 // round-robin. The ranking is cached briefly: selection runs once per
 // request and must not rebuild-and-sort the set per call.
-func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int) (gossip.RepairPeer, bool) {
+func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int, used []repairAddressKey) (gossip.RepairPeer, bool) {
 	now := time.Now()
 	if now.Sub(c.rankedAt) > repairRankedRebuildTTL {
 		c.rebuildRankedLocked(peers, now)
@@ -1208,6 +1229,9 @@ func (c *repairClient) pickResponderLocked(peers []gossip.RepairPeer, cap int) (
 		c.rankedCursor++
 		peer := c.ranked[int(c.rankedCursor%uint64(len(c.ranked)))]
 		if key, ok := repairAddressKeyFromUDP(peer.Addr); ok {
+			if slices.Contains(used, key) {
+				continue
+			}
 			if rec := c.perPeer[key]; rec != nil && rec.inflight >= cap {
 				continue // saturated: give the slot to a peer that can use it
 			}
