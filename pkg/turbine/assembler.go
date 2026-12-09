@@ -59,6 +59,10 @@ type SlotAssembler struct {
 	// recovery is per-call FEC recovery scratch, guarded by mu.
 	recovery *fecRecoveryScratch
 
+	// Scans for missing shreds, and the time they held mu: in all, and the
+	// longest since it was last read.
+	repairScans, repairScanHeld, repairScanHeldMax atomic.Uint64
+
 	partialShredObs map[uint64]PartialShredObservation // shreds seen for slots that never became full (retained for skip observability)
 	retentionFloor  uint64                             // when non-zero, slots >= floor are never "too old" (repair catchup holds a window far behind the live edge)
 	edgeScanLag     uint64                             // how far behind the shred edge the freshness-repair scan reaches (0 = repairScanSlotWindow)
@@ -140,7 +144,12 @@ type slotState struct {
 	// recoveredShreds counts data shreds rebuilt from coding shreds.
 	recoveredShreds int
 	// completing makes the immutable full state a single-owner generation token.
-	completing      bool
+	completing bool
+	// repairFrom is below every missing data index: the scan starts there.
+	repairFrom uint32
+	// maxData is the highest data index held, when maxDataOf counts s.shreds.
+	maxData         uint32
+	maxDataOf       int
 	batchIndex      *entryBatchIndex
 	completeBatches []shredBatchRange
 	prefetch        *slotEntryPrefetch
@@ -207,6 +216,8 @@ type fecState struct {
 	dataVariant byte
 	codeVariant byte
 	rootCache   *authenticatedFECRoot
+	// lastTurbineAt is when the set last took a shred that repair did not send.
+	lastTurbineAt time.Time
 }
 
 func NewSlotAssembler() *SlotAssembler {
@@ -365,8 +376,14 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 	state.traceAcceptedShred(shred, source)
 	a.notePrefetchShredLocked(state, shred)
 	state.lastReceivedNanos = shred.ReceivedNanos
+	now := time.Now()
 	if state.firstShredAt.IsZero() {
-		state.firstShredAt = time.Now()
+		state.firstShredAt = now
+	}
+	if !fromRepair {
+		if fec := state.fecSets[shred.FECSetIndex]; fec != nil {
+			fec.lastTurbineAt = now
+		}
 	}
 	if root != nil {
 		if fec := state.fecSets[shred.FECSetIndex]; fec != nil {
@@ -985,6 +1002,10 @@ func (s *slotState) addDataShred(shred *Shred) error {
 	if err := s.addDataToFEC(shred); err != nil {
 		return err
 	}
+	if s.maxDataOf == len(s.shreds) {
+		s.maxData = max(s.maxData, shred.Index)
+		s.maxDataOf++
+	}
 	s.shreds[shred.Index] = shred
 	if shred.LastInSlot() {
 		s.haveLast = true
@@ -998,23 +1019,29 @@ func (s *slotState) repairRequest(maxMissing int) (SlotRepairRequest, bool) {
 }
 
 func (s *slotState) repairRequestWithPrefix(maxMissing int, prefix bool) (SlotRepairRequest, bool) {
+	return s.repairRequestAt(maxMissing, prefix, time.Time{})
+}
+
+// repairRequestAt leaves out FEC sets Turbine is still filling at liveNow; the
+// zero time leaves out none.
+func (s *slotState) repairRequestAt(maxMissing int, prefix bool, liveNow time.Time) (SlotRepairRequest, bool) {
 	req := SlotRepairRequest{Slot: s.slot}
 
-	var maxObserved uint32
-	haveData := false
-	for index := range s.shreds {
-		if !haveData || index > maxObserved {
-			maxObserved = index
-			haveData = true
+	if s.maxDataOf != len(s.shreds) {
+		s.maxData = 0
+		for index := range s.shreds {
+			s.maxData = max(s.maxData, index)
 		}
+		s.maxDataOf = len(s.shreds)
 	}
+	maxObserved, haveData := s.maxData, len(s.shreds) > 0
 
 	req.NeedHighestDataShred = !s.haveLast
 	if haveData && maxObserved < maxDataShredsPerSlot-1 {
 		req.HighestDataShredIndex = maxObserved + 1
 	}
 
-	req.MissingDataShreds = s.missingDataForRepairWithPrefix(maxObserved, maxMissing, prefix)
+	req.MissingDataShreds = s.missingDataForRepairAt(maxObserved, maxMissing, prefix, liveNow)
 
 	if len(req.MissingDataShreds) == 0 && !req.NeedHighestDataShred {
 		return SlotRepairRequest{}, false
@@ -1028,6 +1055,7 @@ func (s *slotState) repairRequestWithPrefix(maxMissing int, prefix bool) (SlotRe
 type codedSpan struct {
 	start, end uint32 // data index span [start, end)
 	deficit    int    // shreds still needed to cross the recovery threshold
+	filling    bool   // Turbine delivered a shred within the grace
 	missing    []uint32
 }
 
@@ -1067,6 +1095,24 @@ func (s *slotState) missingDataForRepair(maxObserved uint32, maxMissing int) []u
 }
 
 func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissing int, prefix bool) []uint32 {
+	return s.missingDataForRepairAt(maxObserved, maxMissing, prefix, time.Time{})
+}
+
+// fillingAt reports whether Turbine is still filling the set at liveNow, so its
+// missing shreds are more likely to arrive, or to be recovered, than to be
+// needed from repair.
+func (fec *fecState) fillingAt(liveNow time.Time) bool {
+	if liveNow.IsZero() || fec.lastTurbineAt.IsZero() {
+		return false
+	}
+	grace := liveTipFECGrace
+	if fec.fecSetIndex == 0 {
+		grace = liveTipFirstFECGrace
+	}
+	return liveNow.Sub(fec.lastTurbineAt) < grace
+}
+
+func (s *slotState) missingDataForRepairAt(maxObserved uint32, maxMissing int, prefix bool, liveNow time.Time) []uint32 {
 	spans := make([]codedSpan, 0, len(s.fecSets))
 	for _, fec := range s.fecSets {
 		if !fec.haveLayout || fec.layout.dataShreds == 0 {
@@ -1076,6 +1122,7 @@ func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissin
 			start:   fec.fecSetIndex,
 			end:     fec.fecSetIndex + uint32(fec.layout.dataShreds),
 			deficit: int(fec.layout.dataShreds) - len(fec.data) - len(fec.coding),
+			filling: fec.fillingAt(liveNow),
 		})
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
@@ -1096,7 +1143,10 @@ func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissin
 
 	var uncovered []uint32
 	spanIdx := 0
-	for index := uint32(0); index <= missingThrough; index++ {
+	for s.repairFrom < maxDataShredsPerSlot && s.shreds[s.repairFrom] != nil {
+		s.repairFrom++
+	}
+	for index := s.repairFrom; index <= missingThrough; index++ {
 		if s.shreds[index] == nil {
 			for spanIdx < len(spans) && spans[spanIdx].end <= index {
 				spanIdx++
@@ -1114,7 +1164,7 @@ func (s *slotState) missingDataForRepairWithPrefix(maxObserved uint32, maxMissin
 
 	order := make([]int, 0, len(spans))
 	for i := range spans {
-		if len(spans[i].missing) > 0 {
+		if len(spans[i].missing) > 0 && !spans[i].filling {
 			order = append(order, i)
 		}
 	}
@@ -1386,15 +1436,32 @@ func (a *SlotAssembler) NonCanonicalBlockIDStats() (count uint64, slot uint64, g
 // peers still hold those shreds hot than at hydration time minutes later).
 // The caller allocates budget between them; scarce tokens go priority-first.
 func (a *SlotAssembler) RepairRequestsTiered(maxSlots int, maxMissingPerSlot int) (priority, edge []SlotRepairRequest) {
+	priority, edge, _ = a.repairRequestsTiered(maxSlots, maxMissingPerSlot, time.Time{}, 0)
+	return priority, edge
+}
+
+// repairRequestsTiered also reports whether replay, at frontier, is at the live
+// tip. There, sets Turbine is still filling in the newest slots are left out.
+func (a *SlotAssembler) repairRequestsTiered(maxSlots, maxMissingPerSlot int, now time.Time, frontier uint64) (priority, edge []SlotRepairRequest, live bool) {
 	if maxSlots <= 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 	if maxMissingPerSlot <= 0 {
 		maxMissingPerSlot = 1
 	}
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	locked := time.Now()
+	defer func() {
+		held := uint64(time.Since(locked))
+		a.mu.Unlock()
+		a.repairScans.Add(1)
+		a.repairScanHeld.Add(held)
+		for max := a.repairScanHeldMax.Load(); held > max && !a.repairScanHeldMax.CompareAndSwap(max, held); {
+			max = a.repairScanHeldMax.Load()
+		}
+	}()
+	live = liveTipRepair && atLiveTip(frontier, a.maxObservedSlot)
 
 	// Freshness repair deliberately trails the observed edge: broadcast/FEC
 	// should get the first chance to finish a slot before we spend repair
@@ -1446,7 +1513,11 @@ func (a *SlotAssembler) RepairRequestsTiered(maxSlots int, maxMissingPerSlot int
 				HighestDataShredIndex: 0,
 			})
 		}
-		if req, ok := state.repairRequestWithPrefix(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil); ok {
+		liveNow := time.Time{}
+		if live && slot+1 >= a.maxObservedSlot {
+			liveNow = now
+		}
+		if req, ok := state.repairRequestAt(maxMissing, priorityPin && len(dst) == 0 && a.streamSubscriber != nil, liveNow); ok {
 			seen[slot] = struct{}{}
 			return append(dst, req)
 		}
@@ -1480,7 +1551,7 @@ func (a *SlotAssembler) RepairRequestsTiered(maxSlots int, maxMissingPerSlot int
 	for slot := start; haveRepairThrough && slot <= repairThrough && len(edge) < maxSlots; slot++ {
 		edge = appendRequest(edge, slot, maxMissingPerSlot, false)
 	}
-	return priority, edge
+	return priority, edge, live
 }
 
 // RepairRequests preserves the flat view (priority first) for callers that
@@ -1810,6 +1881,9 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if footer != nil {
+		notifyFooterCert(s.slot, s.shredVer, footer)
+	}
 	effectiveParentSlot := s.parentSlot
 	if parentInfo != nil {
 		if parentInfo.FromUpdateParent && s.slot%defaultBroadcastLeaderSlots != 0 {
@@ -1819,6 +1893,9 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 			return nil, nil, nil, fmt.Errorf("slot %d alpenglow parent marker points to non-ancestor slot %d", s.slot, parentInfo.ParentSlot)
 		}
 		effectiveParentSlot = parentInfo.ParentSlot
+	}
+	if footer != nil {
+		notifyFooterVotePrecompute(s.slot, effectiveParentSlot, s.shredVer, footer)
 	}
 
 	blk := BlockFromEntries(s.slot, effectiveParentSlot, entries)
@@ -1831,11 +1908,20 @@ func (s *slotState) decodeBlock(timings *entryDecodeTimings) (*block.Block, *Alp
 	// copies (block.ExecutionCopies) and never mutate these objects, and the
 	// block is not yet published to replay, so reading them here is safe.
 	if refsHook := streamRefsHook.Load(); refsHook != nil && len(blk.Transactions) > 0 {
-		refs := SummarizeAccountRefs(blk.Transactions)
+		var refs *StreamAccountRefs
+		var reused bool
+		if timings != nil && len(timings.retained) > 0 {
+			refs, reused = mergeStreamAccountRefs(timings.retained, len(blk.Transactions))
+		}
+		if !reused {
+			refs = SummarizeAccountRefs(blk.Transactions)
+		}
 		// Retain the same immutable summary with the completed block. Decode
 		// can run farther ahead than the prefetcher's bounded live-batch map.
 		blk.SetAccountPrefetchRefs(refs)
-		(*refsHook)(s.slot, refs)
+		if !reused {
+			(*refsHook)(s.slot, refs)
+		}
 	}
 	if footer != nil {
 		blk.HasAlpenglowFooter = true

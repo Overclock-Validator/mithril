@@ -600,6 +600,13 @@ name = "mithril"
     # Use 127.0.0.1 for a private local RPC endpoint.
     bind_address = "0.0.0.0"
 
+    # The largest HTTP body or WebSocket message, in MiB, and the most calls in one HTTP
+    # batch. The defaults (0) are 16 MiB and 100 calls, far below what an
+    # unbounded server would read. Agave accepts 50 KiB; lower these on a
+    # node open to others. -1 removes a limit, for a node only you call.
+    # max_request_mb = 0
+    # max_batch_calls = 0
+
 # ============================================================================
 # [metrics] - Prometheus HTTP Server
 # ============================================================================

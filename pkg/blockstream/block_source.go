@@ -346,6 +346,7 @@ type BlockSource struct {
 	confirmedTip      atomic.Uint64
 	processedTip      atomic.Uint64 // Processed commitment tip (super tip)
 	tipAtSlot         atomic.Uint64 // What slot we had executed when tip was measured
+	durableSpoolRoot  uint64        // guarded by alpenglowMu
 	lastExecutedSlot  atomic.Uint64 // Replay's consumed frontier, including skips (set by SetLastExecutedSlot)
 	tipSafetyMargin   uint64
 	tipPollInterval   time.Duration
@@ -2348,6 +2349,16 @@ func (bs *BlockSource) RejectAlpenglowParentSwitch(event AlpenglowParentSwitch) 
 	return true
 }
 
+// SetDurableSpoolRoot updates the active receiver and any future replacement.
+func (bs *BlockSource) SetDurableSpoolRoot(root uint64) {
+	bs.alpenglowMu.Lock()
+	defer bs.alpenglowMu.Unlock()
+	bs.durableSpoolRoot = root
+	if r := bs.activeTurbineReceiver; r != nil {
+		r.SetDurableSpoolRoot(root)
+	}
+}
+
 // SetLastExecutedSlot updates replay's consumed frontier after a block or skip,
 // and restores it when replay unwinds to an earlier slot.
 // This allows accurate tip distance calculation without blocking on replay progress.
@@ -2358,6 +2369,14 @@ func (bs *BlockSource) RejectAlpenglowParentSwitch(event AlpenglowParentSwitch) 
 // - Immediately retries N+1 if it failed (don't wait for 200ms ticker)
 func (bs *BlockSource) SetLastExecutedSlot(slot uint64) {
 	bs.lastExecutedSlot.Store(slot)
+	// At tip nothing else moves the shred spool's floor. Every 32 slots is
+	// often enough: the spool keeps hundreds of slots behind replay.
+	if slot%32 == 0 && !bs.repairCatchupActive() {
+		bs.alpenglowMu.Lock()
+		receiver := bs.activeTurbineReceiver
+		bs.alpenglowMu.Unlock()
+		receiver.AdvanceSpoolBehindReplay(slot)
+	}
 
 	advancedFrontier := false
 	bs.reorderMu.Lock()

@@ -236,7 +236,14 @@ func decodeEntriesFromOrderedDataShreds(shreds []*Shred, timings *entryDecodeTim
 	if batchSize != 0 {
 		return nil, nil, nil, fmt.Errorf("slot ended with %d undecoded entry bytes", batchSize)
 	}
-	var entries []Entry
+	totalEntries := 0
+	for _, batch := range entryBatches {
+		if parentInfo != nil && parentInfo.FromUpdateParent && batch.start < parentInfo.ReplayFECSetIndex {
+			continue
+		}
+		totalEntries += len(batch.entries)
+	}
+	entries := make([]Entry, 0, totalEntries)
 	for _, batch := range entryBatches {
 		// An Alpenglow UpdateParent abandons the optimistic prefix. The producer
 		// re-injects that prefix after the marker against the selected parent, so
@@ -458,30 +465,46 @@ func mergeAlpenglowParentInfo(current *AlpenglowParentInfo, next *AlpenglowParen
 }
 
 func BlockFromEntries(slot uint64, parentSlot uint64, entries []Entry) *block.Block {
+	totalTx := 0
+	for i := range entries {
+		totalTx += len(entries[i].Txns)
+	}
 	blk := &block.Block{
 		Slot:             slot,
 		SourceParentSlot: parentSlot,
-		Transactions:     make([]*solana.Transaction, 0, len(entries)*4),
+		Transactions:     make([]*solana.Transaction, 0, totalTx),
+		Versions:         make([]uint8, 0, totalTx),
 		Entries:          make([]*block.TxEntry, len(entries)),
 		FromLiveStream:   true,
 	}
+	entrySlab := make([]block.TxEntry, len(entries))
+	hashSlab := make([]byte, len(entries)*len(solana.Hash{}))
+	indexSlab := make([]uint64, totalTx)
 
 	var txOffset uint64
-	for entryIdx, entry := range entries {
-		txEntry := &block.TxEntry{
-			NumHashes: entry.NumHashes,
-			Hash:      append([]byte(nil), entry.Hash[:]...),
-			Indices:   make([]uint64, len(entry.Txns)),
+	for entryIdx := range entries {
+		entry := &entries[entryIdx]
+		txCount := len(entry.Txns)
+		hashStart := entryIdx * len(solana.Hash{})
+		hashSlice := hashSlab[hashStart : hashStart+len(solana.Hash{}) : hashStart+len(solana.Hash{})]
+		copy(hashSlice, entry.Hash[:])
+		var indices []uint64
+		if txCount > 0 {
+			indices = indexSlab[txOffset : txOffset+uint64(txCount) : txOffset+uint64(txCount)]
 		}
+		txEntry := &entrySlab[entryIdx]
+		txEntry.NumHashes = entry.NumHashes
+		txEntry.Hash = hashSlice
+		txEntry.Indices = indices
 		for txIdx := range entry.Txns {
 			tx := &entry.Txns[txIdx]
 			blk.Transactions = append(blk.Transactions, tx)
 			blk.NumSignatures += uint64(tx.Message.Header.NumRequiredSignatures)
 			blk.Versions = append(blk.Versions, uint8(tx.Message.GetVersion()))
-			txEntry.Indices[txIdx] = txOffset + uint64(txIdx)
+			indices[txIdx] = txOffset + uint64(txIdx)
 		}
 		blk.Entries[entryIdx] = txEntry
-		txOffset += uint64(len(entry.Txns))
+		txOffset += uint64(txCount)
 	}
 	if len(entries) > 0 {
 		blk.Blockhash = entries[len(entries)-1].Hash

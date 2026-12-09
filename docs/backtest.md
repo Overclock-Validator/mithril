@@ -76,10 +76,9 @@ Both replay paths also root from the finalization certificates in block
 footers (see the differences below). The summary names the configuration file
 it ran with.
 
-The default Go interpreter loop is the recommended path. `MITHRIL_SBPF_ASM_LOOP=1`
-selects the optional amd64 assembly loop instead; it is off by default, was
-faster on a Zen 4 desktop CPU and made no measurable difference on a Zen 5
-one. The summary states which loop ran.
+On amd64 the assembly interpreter loop is the default.
+`MITHRIL_SBPF_ASM_LOOP=0` selects the Go loop instead. The summary states which
+loop ran.
 
 Exit status is 0 when every block matched the capture's bank hash and replay
 reached the last block, and 1 otherwise. A mismatch prints

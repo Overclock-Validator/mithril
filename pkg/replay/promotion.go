@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -148,7 +149,12 @@ func normalizeUnrootedState(tail unrootedState) unrootedState {
 // unrootedTail layers an in-RAM UnrootedOverlay over the durable store: reads
 // resolve overlay→durable, commits buffer until rooted slots promote out.
 type unrootedTail struct {
-	overlay      *accounts.WorkingSet
+	votePrecompute *voteRewardPrecomputeState
+	overlay        *accounts.WorkingSet
+	// Accessed with sync/atomic. Plain words, as buildRewardsCompletionFoldJob
+	// copies the tail.
+	tipSlot      uint64
+	version      uint64
 	durable      blockAccountSource // the canonical rooted store (for read fall-through)
 	committer    batchCommitter     // durable promotion of rooted slot batches
 	bankhashes   map[uint64][32]byte
@@ -193,19 +199,20 @@ func newUnrootedTail(durable blockAccountSource, committer batchCommitter, haltC
 		batchSlots = defaultFoldBatchSlots
 	}
 	return &unrootedTail{
-		overlay:      accounts.NewWorkingSet(),
-		durable:      durable,
-		committer:    committer,
-		bankhashes:   make(map[uint64][32]byte),
-		batchSlots:   batchSlots,
-		foldMaxBytes: FoldMaxBytes,
-		maxBytes:     WorkingSetMaxBytes,
-		stakeIdxDir:  stakeIdxDir,
-		contexts:     make(map[uint64]*state.ResumeContext),
-		bankSysvars:  make(map[uint64]*sealevel.BankSysvars),
-		epochCaches:  make(map[uint64]*global.EpochCacheSnapshot),
-		forkStates:   make(map[uint64]*replayForkState),
-		haltCap:      haltCap,
+		votePrecompute: new(voteRewardPrecomputeState),
+		overlay:        accounts.NewWorkingSet(),
+		durable:        durable,
+		committer:      committer,
+		bankhashes:     make(map[uint64][32]byte),
+		batchSlots:     batchSlots,
+		foldMaxBytes:   FoldMaxBytes,
+		maxBytes:       WorkingSetMaxBytes,
+		stakeIdxDir:    stakeIdxDir,
+		contexts:       make(map[uint64]*state.ResumeContext),
+		bankSysvars:    make(map[uint64]*sealevel.BankSysvars),
+		epochCaches:    make(map[uint64]*global.EpochCacheSnapshot),
+		forkStates:     make(map[uint64]*replayForkState),
+		haltCap:        haltCap,
 	}
 }
 
@@ -415,13 +422,43 @@ func (t *unrootedTail) recordStakeChange(slotCtx *sealevel.SlotCtx, modified []*
 	t.stakeTotals.recordSlot(slotCtx.Slot, slotCtx, modified, indexKeys, readStored)
 }
 
+// StateVersion returns the newest slot of the tail (0 after an unwind) and a
+// number that changes with every slot added or unwound.
+func (t *unrootedTail) StateVersion() (tip uint64, ver uint64) {
+	if t == nil {
+		return 0, 0
+	}
+	// Writers are serialized by replay. An unstable snapshot is ineligible
+	// for precompute. Returning an odd version invalidates an existing job.
+	before := atomic.LoadUint64(&t.version)
+	tip = atomic.LoadUint64(&t.tipSlot)
+	after := atomic.LoadUint64(&t.version)
+	if before != after || after&1 != 0 {
+		return 0, after | 1
+	}
+	return tip, after
+}
+
 // Add buffers a replayed slot's writes + bankhash in the overlay; it becomes
 // durable only via promote(). Resume context is attached separately (SetContext).
 func (t *unrootedTail) Add(slot uint64, delta []*accounts.Account, bankhash []byte) {
+	atomic.AddUint64(&t.version, 1)
 	t.overlay.Add(slot, delta)
 	var slotBankhash [32]byte
 	copy(slotBankhash[:], bankhash)
 	t.bankhashes[slot] = slotBankhash
+	atomic.StoreUint64(&t.tipSlot, slot)
+	atomic.AddUint64(&t.version, 1)
+}
+
+func (t *unrootedTail) AddPrepared(slot uint64, prepared *accounts.PreparedSlotLayer, bankhash []byte) {
+	atomic.AddUint64(&t.version, 1)
+	t.overlay.AddPrepared(slot, prepared)
+	var slotBankhash [32]byte
+	copy(slotBankhash[:], bankhash)
+	t.bankhashes[slot] = slotBankhash
+	atomic.StoreUint64(&t.tipSlot, slot)
+	atomic.AddUint64(&t.version, 1)
 }
 
 // SetContext attaches a held slot's end-of-slot resume context and, when
@@ -925,6 +962,8 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 			epochCaches = t.epochCaches[ctx.Slot]
 		}
 	}
+	atomic.AddUint64(&t.version, 1)
+	atomic.StoreUint64(&t.tipSlot, 0)
 	t.overlay.EvictFrom(fromSlot)
 	t.stakeTotals.dropFrom(fromSlot)
 	// Only replay-owned accepted banks enter the journal and tail. Future
@@ -945,6 +984,7 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 			delete(t.forkStates, slot)
 		}
 	}
+	atomic.AddUint64(&t.version, 1)
 	return ctx, bankSysvars
 }
 

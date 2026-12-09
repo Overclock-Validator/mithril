@@ -228,13 +228,17 @@ func (solInstr *SolInstructionC) Unmarshal(buf io.Reader) error {
 		return err
 	}
 
-	solInstr.ProgramIdAddr = binary.LittleEndian.Uint64(instrBytes[:8])
-	solInstr.AccountsAddr = binary.LittleEndian.Uint64(instrBytes[8:16])
-	solInstr.AccountsLen = binary.LittleEndian.Uint64(instrBytes[16:24])
-	solInstr.DataAddr = binary.LittleEndian.Uint64(instrBytes[24:32])
-	solInstr.DataLen = binary.LittleEndian.Uint64(instrBytes[32:40])
-
+	solInstr.decode(instrBytes[:])
 	return nil
+}
+
+func (solInstr *SolInstructionC) decode(b []byte) {
+	_ = b[SolInstructionCStructSize-1]
+	solInstr.ProgramIdAddr = binary.LittleEndian.Uint64(b[:8])
+	solInstr.AccountsAddr = binary.LittleEndian.Uint64(b[8:16])
+	solInstr.AccountsLen = binary.LittleEndian.Uint64(b[16:24])
+	solInstr.DataAddr = binary.LittleEndian.Uint64(b[24:32])
+	solInstr.DataLen = binary.LittleEndian.Uint64(b[32:40])
 }
 
 // just for testing
@@ -269,6 +273,13 @@ func (solInstr *SolInstructionC) Marshal() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func (solInstr *SolInstructionRust) decode(b []byte) {
+	_ = b[SolInstructionRustStructSize-1]
+	solInstr.Accounts.decode(b[:24])
+	solInstr.Data.decode(b[24:48])
+	copy(solInstr.Pubkey[:], b[48:80])
+}
+
 func (solInstr *SolInstructionRust) Unmarshal(buf io.Reader) error {
 	err := solInstr.Accounts.Unmarshal(buf)
 	if err != nil {
@@ -291,10 +302,14 @@ func (vectorDescr *VectorDescrC) Unmarshal(buf io.Reader) error {
 		return err
 	}
 
-	vectorDescr.Addr = binary.LittleEndian.Uint64(vectorBytes[:8])
-	vectorDescr.Len = binary.LittleEndian.Uint64(vectorBytes[8:16])
-
+	vectorDescr.decode(vectorBytes[:])
 	return nil
+}
+
+func (vectorDescr *VectorDescrC) decode(b []byte) {
+	_ = b[15]
+	vectorDescr.Addr = binary.LittleEndian.Uint64(b[:8])
+	vectorDescr.Len = binary.LittleEndian.Uint64(b[8:16])
 }
 
 // just for testing
@@ -321,11 +336,15 @@ func (vectorDescr *VectorDescrRust) Unmarshal(buf io.Reader) error {
 		return err
 	}
 
-	vectorDescr.Addr = binary.LittleEndian.Uint64(vectorBytes[:8])
-	vectorDescr.Cap = binary.LittleEndian.Uint64(vectorBytes[8:16])
-	vectorDescr.Len = binary.LittleEndian.Uint64(vectorBytes[16:24])
-
+	vectorDescr.decode(vectorBytes[:])
 	return nil
+}
+
+func (vectorDescr *VectorDescrRust) decode(b []byte) {
+	_ = b[23]
+	vectorDescr.Addr = binary.LittleEndian.Uint64(b[:8])
+	vectorDescr.Cap = binary.LittleEndian.Uint64(b[8:16])
+	vectorDescr.Len = binary.LittleEndian.Uint64(b[16:24])
 }
 
 func (accountInfo *SolAccountInfoC) Unmarshal(buf io.Reader) error {

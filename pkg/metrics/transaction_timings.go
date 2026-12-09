@@ -43,6 +43,12 @@ const (
 	TransactionExecIxNativeProgramZkElgamalProof
 	TransactionExecIxNativeProgramEd25519Precompile
 	TransactionExecIxNativeProgramSecp256kPrecompile
+	TransactionSbpfInterpreterNew
+	TransactionSbpfInterpreterRun
+	TransactionGetProgramAccount
+	TransactionGetProgramDataUncachedAccountsDb
+	TransactionGetProgramDataUncachedAccounts
+	TransactionGetProgramDataUncachedMarshal
 	transactionPhaseCount
 )
 
@@ -88,6 +94,12 @@ var transactionTimingTargets = [transactionPhaseCount]*Timing{
 	&GlobalBlockReplay.ExecIxNativeProgramZkElgamalProof,
 	&GlobalBlockReplay.ExecIxNativeProgramEd25519Precompile,
 	&GlobalBlockReplay.ExecIxNativeProgramSecp256kPrecompile,
+	&GlobalBlockReplay.SbpfInterpreterNew,
+	&GlobalBlockReplay.SbpfInterpreterRun,
+	&GlobalBlockReplay.GetProgramAccount,
+	&GlobalBlockReplay.GetProgramDataUncachedAccountsDb,
+	&GlobalBlockReplay.GetProgramDataUncachedAccounts,
+	&GlobalBlockReplay.GetProgramDataUncachedMarshal,
 }
 
 // A nil recorder preserves the shared atomic path for independent callers.

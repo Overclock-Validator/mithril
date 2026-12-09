@@ -64,6 +64,7 @@ type blockExecution struct {
 	executionPlan     blockTransactionExecutionPlan
 	statusPreparation *transactionStatusPreparation
 	statusValidation  transactionStatusValidation
+	streamPrehash     *streamingPrehash
 
 	// Incremental transaction bookkeeping in block order, maintained by
 	// executeTransactionGroup. ProcessBlock does not use it.
@@ -212,6 +213,7 @@ func (exec *blockExecution) close() {
 		return
 	}
 	exec.closed = true
+	exec.streamPrehash.discard()
 	sigverifyJoinStart := time.Now()
 	exec.sigverifyWg.Wait()
 	metrics.GlobalBlockReplay.SignatureVerificationJoin.AddTimingSince(sigverifyJoinStart)
@@ -450,7 +452,7 @@ func (exec *blockExecution) loadTransactionAccounts(view *b.Block) error {
 	if exec.parentAccts.Map != nil {
 		filtered := dedupedAccts[:0]
 		for _, key := range dedupedAccts {
-			if _, loaded := exec.parentAccts.Map[key]; !loaded {
+			if !exec.parentAccts.Has(key) {
 				filtered = append(filtered, key)
 			}
 		}
@@ -476,7 +478,7 @@ func (exec *blockExecution) loadTransactionAccounts(view *b.Block) error {
 		if acct == nil {
 			continue
 		}
-		if _, loaded := exec.parentAccts.Map[acct.Key]; loaded {
+		if exec.parentAccts.Has(acct.Key) {
 			continue
 		}
 		key := [32]byte(acct.Key)
@@ -705,10 +707,11 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 		}
 		metrics.GlobalBlockReplay.AlpenglowFooterClock.AddTimingSince(footerClockStart)
 		voteRewardsStart := time.Now()
+		var voteVersionsPtr *votePublicationVersions
 		if slotCtx.Replay {
-			voteVersions = make(votePublicationVersions)
+			voteVersionsPtr = &voteVersions
 		}
-		voteRewardsErr := applyVoteRewardsWithVersions(slotCtx, block, bankEpochSchedule, block.SkipRewardCert, block.NotarRewardCert, block.BlockFinalCert, block.AlpenglowShredVersion, voteVersions)
+		voteRewardsErr := applyVoteRewardsWithVersions(slotCtx, block, bankEpochSchedule, block.SkipRewardCert, block.NotarRewardCert, block.BlockFinalCert, block.AlpenglowShredVersion, voteVersionsPtr)
 		metrics.GlobalBlockReplay.AlpenglowVoteRewards.AddTimingSince(voteRewardsStart)
 		if voteRewardsErr != nil {
 			return nil, voteRewardsErr
@@ -720,7 +723,7 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 
 	setReplayStage("compile_accounts")
 	start = time.Now()
-	writableAccts, modifiedAccts := compileAccountsWithVoteVersions(slotCtx, block, rentAccts, voteVersions)
+	writableAccts, modifiedAccts, matchedPrehash := compileAccountsWithPrehash(slotCtx, block, rentAccts, voteVersions, exec.streamPrehash)
 	metrics.GlobalBlockReplay.CompileWritableAndModifiedAccts.AddTimingSince(start)
 	start = time.Now()
 	ensureParentsErr := ensureParentAccountsForModified(slotCtx, modifiedAccts)
@@ -729,9 +732,27 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 		return nil, ensureParentsErr
 	}
 
+	// Pre-build the WorkingSet's per-slot write map in parallel with BankHash:
+	// modifiedAccts is immutable from here on, and the buffered channel avoids
+	// leaking the worker if verification fails below.
+	var preparedLayerCh chan *accounts.PreparedSlotLayer
+	if _, isConcreteTail := tail.(*unrootedTail); isConcreteTail && len(modifiedAccts) >= 64 {
+		preparedLayerCh = make(chan *accounts.PreparedSlotLayer, 1)
+		go func() {
+			preparedLayerCh <- accounts.PrepareSlotLayer(modifiedAccts)
+		}()
+	}
+
 	start = time.Now()
 	setReplayStage("bankhash")
+	if exec.streamPrehash != nil && len(matchedPrehash) > 0 {
+		slotCtx.PrehashedLtDeltas = exec.streamPrehash.populateDeltas(matchedPrehash, slotCtx.PrehashedLtDeltas)
+	}
 	slotCtx.FinalBankhash = bankhash.CalculateBankHash(slotCtx, writableAccts, modifiedAccts, block.ParentBankhash, slotCtx.NumSignatures, block.Blockhash)
+	slotCtx.PrehashedLtDeltas = nil
+	slotCtx.PrehashedBaseDelta = nil
+	slotCtx.PrehashedSkip = nil
+	slotCtx.PrehashedVotePublished = nil
 	metrics.GlobalBlockReplay.BankHash.AddTimingSince(start)
 	if alpenglowClock {
 		footerVerificationStart := time.Now()
@@ -763,24 +784,48 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	// because forkchoice is fed after ProcessBlock returns — checking here would
 	// never see votes from recently submitted blocks and could deadlock.
 
-	blockUpdateStart := time.Now()
 	setReplayStage("store_accounts")
+	// TransactionStatusCommit touches only transactionStatuses + block/plan,
+	// disjoint from tail/slotCtx/persistedHashes, so run it concurrently with
+	// the tail account publication.
+	type statusCommitResult struct {
+		waitDur   time.Duration
+		commitDur time.Duration
+		err       error
+	}
+	statusCh := make(chan statusCommitResult, 1)
+	go func() {
+		commitStart := time.Now()
+		waitStart := commitStart
+		preparedStatuses := exec.statusPreparation.wait()
+		waitDur := time.Since(waitStart)
+		commitErr := transactionStatuses.commitBlockWithValidation(block, executionPlan, preparedStatuses, exec.statusValidation)
+		statusCh <- statusCommitResult{
+			waitDur:   waitDur,
+			commitDur: time.Since(commitStart),
+			err:       commitErr,
+		}
+	}()
+
+	blockUpdateStart := time.Now()
 	persistedBankhash := append([]byte(nil), slotCtx.FinalBankhash...)
 	// Buffer this slot's writes + bankhash in the unrooted tail (always, even
 	// when empty, so the bankhash is recorded). Nothing reaches disk here: rooted
 	// slots become durable only when promotion folds them.
 	recordSlotStakeChange(tail, slotCtx, modifiedAccts)
-	tail.Add(slotCtx.Slot, modifiedAccts, persistedBankhash)
+	if preparedLayerCh != nil {
+		tail.(*unrootedTail).AddPrepared(slotCtx.Slot, <-preparedLayerCh, persistedBankhash)
+	} else {
+		tail.Add(slotCtx.Slot, modifiedAccts, persistedBankhash)
+	}
 	persistedHashes.Set(block.Slot, persistedBankhash)
 	metrics.GlobalBlockReplay.BlockUpdateAccounts.AddTimingSince(blockUpdateStart)
-	statusCommitStart := time.Now()
-	statusWaitStart := time.Now()
-	preparedStatuses := exec.statusPreparation.wait()
-	metrics.GlobalBlockReplay.TransactionStatusPreparationWait.AddTimingSince(statusWaitStart)
-	statusErr := transactionStatuses.commitBlockWithValidation(block, executionPlan, preparedStatuses, exec.statusValidation)
-	metrics.GlobalBlockReplay.TransactionStatusCommit.AddTimingSince(statusCommitStart)
-	if statusErr != nil {
-		return nil, fmt.Errorf("commit transaction statuses for slot %d after bank state commit: %w", block.Slot, statusErr)
+
+	statusRes := <-statusCh
+	metrics.GlobalBlockReplay.TransactionStatusPreparationWait.AddTiming(statusRes.waitDur)
+	metrics.GlobalBlockReplay.TransactionStatusCommit.AddTiming(statusRes.commitDur)
+	if statusRes.err != nil {
+		return nil, fmt.Errorf("commit transaction statuses for slot %d after bank state commit: %w", block.Slot, statusRes.err)
 	}
 
 	global.IncrTransactionCount(executionPlan.processedTxCount)

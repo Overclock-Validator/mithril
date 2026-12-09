@@ -12,6 +12,7 @@ import (
 type tipPathInput struct {
 	slot, parentSlot uint64
 	receivedNanos    int64 // kernel receive time of the shred that completed the block
+	firstNanos       int64 // the slot's first shred was accepted
 	fullNanos        int64 // the block was assembled full
 	fullToReady      time.Duration
 	haveReady        bool
@@ -30,6 +31,7 @@ func newTipPathInput(block *b.Block, ingress *b.TurbineIngressTimings, parent st
 		slot:          block.Slot,
 		parentSlot:    block.ParentSlot,
 		receivedNanos: block.ShredFullReceivedNanos,
+		firstNanos:    block.ShredFirstNanos,
 		fullNanos:     block.ShredFullNanos,
 		parent:        parent,
 		admittedAt:    admittedAt,
@@ -73,6 +75,9 @@ func recordTipPath(rec *metrics.TipPath, in tipPathInput) {
 		}
 	}
 	rec.LastShredToReplayed.AddTiming(time.Duration(handedOff - lastShred))
+	if in.firstNanos > 0 && in.firstNanos <= full {
+		rec.FirstShredToReplayed.AddTiming(time.Duration(handedOff - in.firstNanos))
+	}
 
 	// Walk forward from full to the hand-off, taking each interval from the
 	// cursor to its end instant (clamped so the intervals never overlap).

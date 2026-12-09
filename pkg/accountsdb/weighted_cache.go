@@ -1,6 +1,8 @@
 package accountsdb
 
 import (
+	"sync/atomic"
+
 	"github.com/maypok86/otter/v2"
 )
 
@@ -12,8 +14,11 @@ import (
 //     refresh never leaves a stale value behind (the per-entry ceiling Otter v1
 //     applied through its small-queue budget).
 //   - Has does not count as an access for the eviction policy.
+//   - Clear may run beside the other operations, which Otter's own clearing may
+//     not: it starts an empty cache. An operation that began before it applies
+//     to the old one.
 type WeightedCache[K comparable, V any] struct {
-	cache     *otter.Cache[K, V]
+	cache     atomic.Pointer[otter.Cache[K, V]]
 	weigh     func(K, V) uint32
 	maxWeight uint64
 }
@@ -23,35 +28,34 @@ func NewWeightedCache[K comparable, V any](maxWeight uint64, weigh func(K, V) ui
 	if maxWeight == 0 {
 		maxWeight = 1
 	}
-	return &WeightedCache[K, V]{
-		cache:     otter.Must(&otter.Options[K, V]{MaximumWeight: maxWeight, Weigher: weigh}),
-		weigh:     weigh,
-		maxWeight: maxWeight,
-	}
+	c := &WeightedCache[K, V]{weigh: weigh, maxWeight: maxWeight}
+	c.Clear()
+	return c
 }
 
 func (c *WeightedCache[K, V]) Get(key K) (V, bool) {
-	return c.cache.GetIfPresent(key)
+	return c.cache.Load().GetIfPresent(key)
 }
 
 func (c *WeightedCache[K, V]) Set(key K, value V) bool {
+	cache := c.cache.Load()
 	if w := uint64(c.weigh(key, value)); w > c.maxWeight/10 && w > 1 {
-		c.cache.Invalidate(key)
+		cache.Invalidate(key)
 		return false
 	}
-	c.cache.Set(key, value)
+	cache.Set(key, value)
 	return true
 }
 
 func (c *WeightedCache[K, V]) Has(key K) bool {
-	_, ok := c.cache.GetEntryQuietly(key)
+	_, ok := c.cache.Load().GetEntryQuietly(key)
 	return ok
 }
 
 func (c *WeightedCache[K, V]) Delete(key K) {
-	c.cache.Invalidate(key)
+	c.cache.Load().Invalidate(key)
 }
 
 func (c *WeightedCache[K, V]) Clear() {
-	c.cache.InvalidateAll()
+	c.cache.Store(otter.Must(&otter.Options[K, V]{MaximumWeight: c.maxWeight, Weigher: c.weigh}))
 }

@@ -83,3 +83,20 @@ func TestReadSpoolFileIntactSkipsATornTail(t *testing.T) {
 	_, err = ReadSpoolFile(path)
 	require.Error(t, err, "the strict reader still refuses it")
 }
+
+func TestClosedSpoolCannotPruneReplacement(t *testing.T) {
+	dir := t.TempDir()
+	old, err := OpenShredSpool(dir, 0)
+	require.NoError(t, err)
+	old.Append(100, []byte("first"))
+	old.Close()
+	next, err := OpenShredSpool(dir, 0)
+	require.NoError(t, err)
+	defer next.Close()
+	next.Append(100, []byte("second"))
+	old.SetFloor(101)
+	next.Close() // flush the replacement writer before inspecting the file
+	got, err := ReadSpoolFile(filepath.Join(dir, SpoolFileName(100)))
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("first"), []byte("second")}, got)
+}

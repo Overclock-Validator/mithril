@@ -37,12 +37,25 @@ var finalCertPrefetchRunning atomic.Bool
 
 func startFinalCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpochSchedule, shredVersion uint16) {
 	if block == nil || len(block.BlockFinalCert) == 0 || epochSchedule == nil {
-		pendingFinalCert.Store(nil)
+		// A block without a certificate has no work to offer. An earlier
+		// block can still consume its pending validation.
 		return
 	}
-	fc, err := rewardcerts.DecodeFinalCertificate(block.BlockFinalCert)
+	startFinalCertPrefetchRaw(block.Slot, block.BlockFinalCert, epochSchedule, shredVersion, true)
+}
+
+func startFinalCertPrefetchRaw(slot uint64, raw []byte, epochSchedule *sealevel.SysvarEpochSchedule, shredVersion uint16, clearOnDecodeErr bool) {
+	if len(raw) == 0 || epochSchedule == nil {
+		return
+	}
+	if cur := pendingFinalCert.Load(); cur != nil && cur.slot == slot && bytes.Equal(cur.raw, raw) {
+		return
+	}
+	fc, err := rewardcerts.DecodeFinalCertificate(raw)
 	if err != nil {
-		pendingFinalCert.Store(nil) // the reward step reports decode errors itself
+		if clearOnDecodeErr {
+			pendingFinalCert.Store(nil) // the reward step reports decode errors itself
+		}
 		return
 	}
 	if !finalCertPrefetchRunning.CompareAndSwap(false, true) {
@@ -51,8 +64,8 @@ func startFinalCertPrefetch(block *b.Block, epochSchedule *sealevel.SysvarEpochS
 		return
 	}
 	p := &finalCertPrefetch{
-		slot:  block.Slot,
-		raw:   bytes.Clone(block.BlockFinalCert),
+		slot:  slot,
+		raw:   bytes.Clone(raw),
 		epoch: epochSchedule.GetEpoch(fc.Slot),
 		done:  make(chan struct{}),
 	}
@@ -83,3 +96,14 @@ func takeFinalCertPrefetch(slot uint64, raw []byte, epoch uint64, material *vote
 	}
 	return p.validated, true
 }
+
+// nearReplay reports whether slot is close enough to the replay frontier for
+// its footer's certificates to be checked as the footer decodes. During
+// catch-up blocks decode hundreds of slots ahead of replay; their footers would
+// displace the few prefetches kept, the one final certificate first, so those
+// blocks wait for the replay queue's own offer.
+func nearReplay(slot, frontier uint64) bool {
+	return slot > frontier && slot-frontier <= footerPrefetchAhead
+}
+
+const footerPrefetchAhead = 2

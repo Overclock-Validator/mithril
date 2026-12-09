@@ -25,6 +25,20 @@ func New[T any](capacity uint64) *Arena[T] {
 	}
 }
 
+// AllocLocal allocates a single item from an arena owned exclusively by one
+// goroutine (no atomic CAS). Falls back to heap when full.
+func (a *Arena[T]) AllocLocal() (*T, bool) {
+	current := a.index
+	if current >= a.capacity {
+		a.overflowElements.Add(1)
+		a.overflowAllocs.Add(1)
+		var item T
+		return &item, false
+	}
+	a.index = current + 1
+	return &a.pool[current], true
+}
+
 // Alloc allocates a single item from the arena.
 // Returns a pointer to the item and true if allocated from arena,
 // or a pointer to a heap-allocated item and false if arena is full.

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,32 @@ func TestAppendModifiedAccountCopies(t *testing.T) {
 				acct.Data[0] ^= 0xff
 				require.NotEqual(t, orig.Data[0], acct.Data[0], "copy shares data with the bank")
 			}
+		}
+	}
+}
+
+// With direct mapping the copies share the bank's data, except data that was
+// cut short: that would keep a buffer the retained bytes do not count.
+func TestAppendModifiedAccountCopiesDropsCutBuffers(t *testing.T) {
+	slotCtx, stored := modifiedAccountsBank(t, 2)
+	slotCtx.Replay = true
+	slotCtx.Features = features.NewFeaturesDefault()
+	slotCtx.Features.EnableFeature(features.VirtualAddressSpaceAdjustments, 0)
+	slotCtx.Features.EnableFeature(features.AccountDataDirectMapping, 0)
+	keys := make([]solana.PublicKey, 0, 2)
+	for key := range stored {
+		keys = append(keys, key)
+	}
+	whole, cut := stored[keys[0]], stored[keys[1]]
+	whole.Data = bytes.Repeat([]byte{7}, 1000)
+	cut.Data = bytes.Repeat([]byte{9}, 1<<20)[:100]
+	for _, acct := range appendModifiedAccountCopies(nil, slotCtx) {
+		require.Equal(t, len(acct.Data), cap(acct.Data))
+		if acct.Key == whole.Key {
+			require.Same(t, &whole.Data[0], &acct.Data[0])
+		} else {
+			require.Equal(t, cut.Data, acct.Data)
+			require.NotSame(t, &cut.Data[0], &acct.Data[0])
 		}
 	}
 }
