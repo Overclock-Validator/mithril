@@ -2,16 +2,134 @@ package replay
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/fixtures"
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
+	const slot = uint64(479520000)
+	const capitalization = uint64(1_000_000_000)
+	for _, test := range []struct {
+		name         string
+		parentRate   uint64
+		parentFunds  uint64
+		previousGate features.FeatureGate
+		pending      []features.FeatureGate
+		wantRate     uint64
+		wantFunds    uint64
+	}{
+		{
+			name: "mainnet step three", parentRate: 5080, parentFunds: 1009200,
+			previousGate: features.SetLamportsPerByteTo5080,
+			pending:      []features.FeatureGate{features.SetLamportsPerByteTo2575},
+			wantRate:     2575, wantFunds: 1009200,
+		},
+		{
+			name: "simultaneous steps", parentRate: 6960, parentFunds: 1,
+			pending: []features.FeatureGate{
+				features.SetLamportsPerByteTo696, features.SetLamportsPerByteTo1322, features.SetLamportsPerByteTo6333,
+			},
+			wantRate: 696, wantFunds: 918285,
+		},
+		{
+			name: "out of order step", parentRate: 696, parentFunds: 100920,
+			previousGate: features.SetLamportsPerByteTo696,
+			pending:      []features.FeatureGate{features.SetLamportsPerByteTo1322},
+			wantRate:     1322, wantFunds: 191690,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldRent := sealevel.SysvarCache.Rent
+			t.Cleanup(func() { sealevel.SysvarCache.Rent = oldRent })
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+			db, err := accountsdb.OpenDb(dir)
+			require.NoError(t, err)
+			db.InitCaches()
+			t.Cleanup(db.CloseDb)
+
+			rent := sealevel.SysvarRent{LamportsPerUint8Year: test.parentRate, ExemptionThreshold: 1, BurnPercent: 50}
+			rentAccount := &accounts.Account{Key: sealevel.SysvarRentAddr, Owner: a.SysvarOwnerAddr, Lamports: test.parentFunds, Data: rent.MustMarshal(), RentEpoch: math.MaxUint64}
+			initialAccounts := []*accounts.Account{rentAccount}
+			for _, gate := range test.pending {
+				initialAccounts = append(initialAccounts, &accounts.Account{Key: gate.Address, Owner: a.FeatureAddr, Lamports: 1, Data: make([]byte, 9)})
+			}
+			if test.previousGate.Address != (solana.PublicKey{}) {
+				previousSlot := slot - 432000
+				data, err := features.MarshalFeatureAcct(&features.FeatureAcct{ActivatedAt: &previousSlot})
+				require.NoError(t, err)
+				initialAccounts = append(initialAccounts, &accounts.Account{Key: test.previousGate.Address, Owner: a.FeatureAddr, Lamports: 1, Data: data})
+			}
+			seedDurableAccounts(t, db, initialAccounts, slot-1)
+			parent, err := sealevel.NewBankSysvars(slot-1, rentAccount)
+			require.NoError(t, err)
+			ctx := &ReplayCtx{}
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, parent, db))
+
+			inactive, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+			require.Empty(t, writes)
+			require.Empty(t, parents)
+			for _, gate := range test.pending {
+				require.False(t, inactive.IsActive(gate))
+			}
+
+			enabled, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+			require.Len(t, writes, len(test.pending)+1)
+			require.Len(t, parents, len(test.pending)+1)
+			for _, gate := range test.pending {
+				activatedAt, ok := enabled.ActivationSlot(gate)
+				require.True(t, ok)
+				require.Equal(t, slot, activatedAt)
+			}
+			oldRentIndex := slices.IndexFunc(parents, func(acct *accounts.Account) bool { return acct.Key == sealevel.SysvarRentAddr })
+			require.NotEqual(t, -1, oldRentIndex)
+			require.Equal(t, rentAccount.Data, parents[oldRentIndex].Data)
+			require.Equal(t, test.parentFunds, parents[oldRentIndex].Lamports)
+			rentIndex := slices.IndexFunc(writes, func(acct *accounts.Account) bool { return acct.Key == sealevel.SysvarRentAddr })
+			require.NotEqual(t, -1, rentIndex)
+			rentWrite := writes[rentIndex]
+			require.Equal(t, test.wantFunds, rentWrite.Lamports)
+			require.Equal(t, rentAccount.Owner, rentWrite.Owner)
+			require.Equal(t, rentAccount.RentEpoch, rentWrite.RentEpoch)
+			require.Equal(t, capitalization+test.wantFunds-test.parentFunds, ctx.Capitalization)
+			rent.LamportsPerUint8Year = test.wantRate
+			require.Equal(t, rent.MustMarshal(), rentWrite.Data)
+			require.Equal(t, rent, *sealevel.SysvarCache.Rent.Sysvar)
+			stored, err := db.GetAccount(slot-1, sealevel.SysvarRentAddr)
+			require.NoError(t, err)
+			require.Equal(t, rentAccount.Data, stored.Data)
+
+			child, err := parent.Derive(slot, rentWrite)
+			require.NoError(t, err)
+			childRent, ok := child.Rent()
+			require.True(t, ok)
+			require.Equal(t, rent, childRent)
+			parentRent, ok := parent.Rent()
+			require.True(t, ok)
+			require.Equal(t, test.parentRate, parentRent.LamportsPerUint8Year)
+
+			seedDurableAccounts(t, db, writes, slot)
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, ctx.Capitalization, slot, nil, db))
+			_, writes, parents = scanAndEnableFeatures(db, ctx, slot+1, false)
+			require.Empty(t, writes)
+			require.Empty(t, parents)
+			require.Equal(t, rent, *sealevel.SysvarCache.Rent.Sysvar)
+		})
+	}
+}
 
 func testPubkey(seed byte) solana.PublicKey {
 	var raw [32]byte
