@@ -29,8 +29,7 @@ var (
 )
 
 const (
-	tipAccounts              = 8
-	mainnetJitoCommissionPct = 3
+	tipAccounts = 8
 	// tipPaymentConfigSize is the discriminator, tip receiver, block builder,
 	// commission and nine bumps.
 	tipPaymentConfigSize = 8 + 32 + 32 + 8 + 9
@@ -143,10 +142,9 @@ func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Tr
 	if fee.Pubkey.IsZero() {
 		return nil, errNoFeeInfo
 	}
-	// Pin the Jito Block Engine fee for the mainnet tip payment program
-	// independently of the fee Harmonic reports.
+	// Use Jito's mainnet block builder address and retain Harmonic's commission.
 	if c.cfg.TipPaymentProgram == mainnetTipPayment {
-		fee = FeeInfo{Pubkey: mainnetJitoBlockBuilder, Commission: mainnetJitoCommissionPct}
+		fee.Pubkey = mainnetJitoBlockBuilder
 	}
 	configAcct, ok := state.ReadAccount(c.config)
 	if !ok || solana.PublicKeyFromBytes(configAcct.Owner[:]) != c.cfg.TipPaymentProgram {

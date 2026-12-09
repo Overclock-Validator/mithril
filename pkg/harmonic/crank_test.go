@@ -206,18 +206,19 @@ func TestTipCrankAgainstHarmonicMajorFixture(t *testing.T) {
 
 func TestTipCrankIsEmptyWhenTipsAlreadyRouteHere(t *testing.T) {
 	crank, state := majorCrank(t, newIdentity(t))
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, mainnetJitoBlockBuilder, 3))
-	txs, err := crank.Build(state, otherBuilder, "FBA")
+	fee := FeeInfo{Pubkey: majorOldBuilder, Commission: 5}
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, mainnetJitoBlockBuilder, fee.Commission))
+	txs, err := crank.Build(state, fee, "FBA")
 	require.NoError(t, err)
 	assert.Empty(t, txs)
 
 	for name, config := range map[string]TipPaymentConfig{
-		"wrong block builder": {TipReceiver: majorTDA, BlockBuilder: majorOldBuilder, CommissionPct: 3},
-		"wrong commission":    {TipReceiver: majorTDA, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: 4},
-		"wrong tip receiver":  {TipReceiver: majorOldReceiver, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: 3},
+		"wrong block builder": {TipReceiver: majorTDA, BlockBuilder: majorOldBuilder, CommissionPct: fee.Commission},
+		"wrong commission":    {TipReceiver: majorTDA, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: fee.Commission + 1},
+		"wrong tip receiver":  {TipReceiver: majorOldReceiver, BlockBuilder: mainnetJitoBlockBuilder, CommissionPct: fee.Commission},
 	} {
 		state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(config.TipReceiver, config.BlockBuilder, config.CommissionPct))
-		txs, err := crank.Build(state, otherBuilder, "FBA")
+		txs, err := crank.Build(state, fee, "FBA")
 		require.NoError(t, err)
 		assert.Lenf(t, txs, 1, "%s needs a change", name)
 	}
@@ -254,10 +255,10 @@ func TestTipCrankReplacesValidatorIdentityWithJito(t *testing.T) {
 	key := newIdentity(t)
 	identity := key.PublicKey()
 	crank, state := majorCrank(t, key)
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, identity, 5))
 
 	// The engine still reports the fee already configured on-chain.
 	fee := FeeInfo{Pubkey: identity, Commission: 5}
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, identity, fee.Commission))
 	txs, err := crank.Build(state, fee, "FBA")
 	require.NoError(t, err)
 	require.Len(t, txs, 1)
@@ -271,9 +272,9 @@ func TestTipCrankReplacesValidatorIdentityWithJito(t *testing.T) {
 	assert.Equal(t, uint16(0), changeBuilder.Accounts[12], "the validator still signs")
 	jitoBuilder := solana.MustPublicKeyFromBase58(wantJitoBlockBuilder)
 	assert.Equal(t, jitoBuilder, instructionKeys(tx, changeBuilder)[3])
-	assert.Equal(t, uint64(3), binary.LittleEndian.Uint64(changeBuilder.Data[8:]))
+	assert.Equal(t, fee.Commission, binary.LittleEndian.Uint64(changeBuilder.Data[8:]))
 
-	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, jitoBuilder, 3))
+	state.accounts[crank.TipPaymentConfigAddress()] = owned(mainnetTipPayment, tipConfigData(majorTDA, jitoBuilder, fee.Commission))
 	txs, err = crank.Build(state, fee, "FBA")
 	require.NoError(t, err)
 	assert.Empty(t, txs, "a later crank keeps the corrected fee")

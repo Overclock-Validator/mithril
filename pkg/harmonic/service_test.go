@@ -121,13 +121,13 @@ func startService(t *testing.T) *serviceHarness {
 	return h
 }
 
-// routeTipsHere seeds the validator's tip account and Jito's mainnet fee so
-// the slot needs no crank.
+// routeTipsHere seeds the validator's tip account, Jito's builder address,
+// and the mock engine's commission so the slot needs no crank.
 func (h *serviceHarness) routeTipsHere(t *testing.T, env *blockprod.TestEnv) {
 	t.Helper()
 	tda, _, err := h.crank.TipDistributionAccount(env.Bank.Epoch())
 	require.NoError(t, err)
-	require.NoError(t, env.SlotCtx.SetAccount(h.crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(tda, mainnetJitoBlockBuilder, 3))))
+	require.NoError(t, env.SlotCtx.SetAccount(h.crank.TipPaymentConfigAddress(), owned(mainnetTipPayment, tipConfigData(tda, mainnetJitoBlockBuilder, h.be.feeInfo.GetCommission()))))
 	require.NoError(t, env.SlotCtx.SetAccount(tda, owned(mainnetTipDistribution, nil)))
 }
 
