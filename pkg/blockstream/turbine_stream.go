@@ -221,6 +221,9 @@ func (bs *BlockSource) attachAlpenglowBlockIDHintsToReceiver(receiver *turbine.U
 	// would then make its slot permanently unfetchable.
 	bs.alpenglowMu.Lock()
 	bs.activeTurbineReceiver = receiver
+	if receiver != nil {
+		receiver.SetDurableSpoolRoot(bs.durableSpoolRoot)
+	}
 	if bs.streamEvents != nil {
 		receiver.SubscribeStream(bs.streamEvents)
 	}

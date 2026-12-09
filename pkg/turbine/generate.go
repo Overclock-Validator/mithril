@@ -486,10 +486,3 @@ func (s *Shred) merkleLeaf() (solana.Hash, error) {
 	}
 	return merkleHashLeaf(s.Payload[shredSignatureSize:end]), nil
 }
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}

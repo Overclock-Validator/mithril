@@ -47,11 +47,12 @@ type UDPReceiver struct {
 	once            sync.Once
 	readyOnce       sync.Once
 
-	spool       *ShredSpool
-	hydrLo      atomic.Uint64
-	hydrHi      atomic.Uint64
-	hydrateKick chan struct{}
-	hydrateRead SpoolReadBuffer // Owned by the sole hydrator goroutine.
+	spool            *ShredSpool
+	durableSpoolRoot atomic.Uint64
+	hydrLo           atomic.Uint64
+	hydrHi           atomic.Uint64
+	hydrateKick      chan struct{}
+	hydrateRead      SpoolReadBuffer // Owned by the sole hydrator goroutine.
 
 	// Hydration outcomes: whether spooled slots complete purely from disk
 	// (their own data + spooled coding via recovery) or hand holes to network
@@ -462,6 +463,11 @@ func (r *UDPReceiver) SetShredSpool(spool *ShredSpool) {
 	r.assembler.SetOnComplete(spool.MarkComplete)
 }
 
+// SetDurableSpoolRoot bounds floor-based pruning to replay's durable state.
+func (r *UDPReceiver) SetDurableSpoolRoot(root uint64) {
+	r.durableSpoolRoot.Store(root)
+}
+
 // SetHydrationWindow bounds in-RAM assembly during catchup: verified shreds
 // for slots beyond hi (and outside the live edge / priority pins) go to the
 // on-disk spool only, and the hydrator streams slots in [lo, hi] back into
@@ -471,7 +477,7 @@ func (r *UDPReceiver) SetHydrationWindow(lo, hi uint64) {
 	r.hydrLo.Store(lo)
 	r.hydrHi.Store(hi)
 	if r.spool != nil && lo > 8 {
-		r.spool.SetFloor(lo - 8)
+		r.spool.SetFloor(min(lo-8, r.durableSpoolRoot.Load()))
 	}
 	// Keep the freshness-repair scan aligned with the RAM policy: with the
 	// window ON, only the last spoolLiveAssemblyLag slots assemble in RAM,
@@ -501,7 +507,7 @@ func (r *UDPReceiver) AdvanceSpoolBehindReplay(executed uint64) {
 	if r == nil || r.spool == nil || executed <= SpoolTipKeepSlots {
 		return
 	}
-	r.spool.SetFloor(executed - SpoolTipKeepSlots)
+	r.spool.SetFloor(min(executed-SpoolTipKeepSlots, r.durableSpoolRoot.Load()))
 }
 
 // SetRetentionFloor pins the assembler's age cutoff for repair catchup: slots

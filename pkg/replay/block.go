@@ -2452,8 +2452,12 @@ func ReplayBlocks(
 	// per-slot structure bounded by it. Shared by async fold application, the
 	// shutdown flush, and nothing else — it is the ONLY place LastRootedSlot
 	// advances during replay.
+	var blockStream *blockstream.BlockSource
 	applyPromotionBookkeeping := func(promotedThrough uint64, rootedCtx *state.ResumeContext) {
 		mithrilState.LastRootedSlot = promotedThrough
+		if blockStream != nil {
+			blockStream.SetDurableSpoolRoot(promotedThrough)
+		}
 		mithrilState.LastRootedBankhash = rootedCtx.Bankhash
 		mithrilState.LastRootedContext = rootedCtx
 		if useTurbine {
@@ -2898,7 +2902,6 @@ func ReplayBlocks(
 		return policy.EnforceFixedFECSet || policy.EnforceCorrectProofSize
 	})
 
-	var blockStream *blockstream.BlockSource
 	var reception *blockstream.ReplaySession
 	if blockFetchOpts != nil {
 		reception = blockFetchOpts.Reception
@@ -2917,6 +2920,7 @@ func ReplayBlocks(
 	} else {
 		blockStream = blockstream.NewBlockSource(opts)
 	}
+	blockStream.SetDurableSpoolRoot(mithrilState.LastRootedSlot)
 	// Every state save records the repair peers that served this run well, so
 	// the next start can repair before gossip rediscovers peers.
 	state.SetRepairPeerHintsProvider(func() []state.RepairPeerHint {
@@ -4130,7 +4134,8 @@ func ReplayBlocks(
 		// may call for a fork switch, which the sweep at the next block (or the
 		// wait for it) makes. Folding first would meet the contradiction in the
 		// promotion gate and halt instead, so the fold waits for the sweep.
-		if switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier) == nil && foldRootedPrefix(false) {
+		foldFrontier := max(replayFrontier, block.Slot)
+		if switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, foldFrontier) == nil && foldRootedPrefix(false) {
 			break
 		}
 
@@ -4143,7 +4148,7 @@ func ReplayBlocks(
 		// contradiction in the promotion gate and halt, so capacity waits for
 		// that sweep too; the switch itself releases retained state.
 		capSwitchPending := false
-		if unrootedTailState.OverCap() && switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, replayFrontier) != nil {
+		if unrootedTailState.OverCap() && switchSweeper.peek(alpenglowExecutedBlockIDs, mithrilState.LastRootedSlot, foldFrontier) != nil {
 			capSwitchPending = true
 			mlog.Log.Infof("rooted-durable: at capacity at slot %d with a fork switch pending; folding after the switch", block.Slot)
 		}

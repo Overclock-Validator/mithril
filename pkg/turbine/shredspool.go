@@ -705,7 +705,7 @@ func (s *ShredSpool) readParentLocked(slot uint64) (uint64, bool) {
 func (s *ShredSpool) SetFloor(slot uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slot <= s.floor {
+	if s.closed || slot <= s.floor {
 		return
 	}
 	s.floor = slot

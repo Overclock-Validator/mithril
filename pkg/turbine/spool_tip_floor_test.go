@@ -12,11 +12,17 @@ func TestAdvanceSpoolBehindReplay(t *testing.T) {
 	spool, err := OpenShredSpool(t.TempDir(), 1<<20)
 	require.NoError(t, err)
 	defer spool.Close()
-	receiver := &UDPReceiver{spool: spool}
+	receiver := NewUDPReceiver("127.0.0.1:0")
+	receiver.SetShredSpool(spool)
 	const first = uint64(10_000)
 	for slot := first; slot < first+600; slot++ {
 		spool.Append(slot, []byte{1})
 	}
+	receiver.SetDurableSpoolRoot(first + 1)
+	receiver.AdvanceSpoolBehindReplay(first + 599)
+	receiver.SetHydrationWindow(first+599, first+650)
+	require.True(t, spool.HasSlot(first+1))
+	receiver.SetDurableSpoolRoot(first + 599)
 	receiver.AdvanceSpoolBehindReplay(first + 599)
 	floor := first + 599 - SpoolTipKeepSlots
 	require.False(t, spool.HasSlot(floor-1))

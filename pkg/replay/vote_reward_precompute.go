@@ -314,6 +314,10 @@ func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, e
 		}
 	}
 
+	precomputeVoteAccounts(job, tail, rewardValidators, finalSigners, rewardEpochStakes)
+}
+
+func precomputeVoteAccounts(job *voteRewardPrecomputeJob, tail *unrootedTail, rewardValidators, finalSigners map[solana.PublicKey]struct{}, rewardEpochStakes map[solana.PublicKey]uint64) {
 	if len(rewardValidators) == 0 && len(finalSigners) == 0 {
 		return
 	}
@@ -353,7 +357,7 @@ func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, e
 	}
 	fuseLtHash := voteFusedLtHashMode != voteLtHashModeOff
 	var claimed atomic.Int64
-	var readFailed atomic.Bool
+	var jobFailed atomic.Bool
 
 	runWorker := func(w int) {
 		ch := &chunks[w]
@@ -373,7 +377,7 @@ func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, e
 				if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
 					// Not a missing account: leave the block to the normal path,
 					// which reads again.
-					readFailed.Store(true)
+					jobFailed.Store(true)
 					return
 				}
 				if err != nil || shared == nil || !isLiveVoteAccount(shared) {
@@ -402,7 +406,13 @@ func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, e
 					err = applyFinalCertToAccount(acct, job.finalSlot, job.finalSlotTimestampNs)
 					applied = err == nil
 				}
-				if err != nil || !applied {
+				if err != nil {
+					// Foreground mutation can accumulate a leader reward before a
+					// serialization error. Let it handle the entire job.
+					jobFailed.Store(true)
+					return
+				}
+				if !applied {
 					items[i] = precomputedVoteItem{key: pk, skipped: true}
 					continue
 				}
@@ -456,7 +466,7 @@ func runVoteRewardPrecompute(job *voteRewardPrecomputeJob, tail *unrootedTail, e
 		wg.Wait()
 	}
 
-	if readFailed.Load() {
+	if jobFailed.Load() {
 		return
 	}
 	if _, curVer := tail.StateVersion(); curVer != job.tailVersion {

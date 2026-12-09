@@ -428,12 +428,21 @@ func (t *unrootedTail) StateVersion() (tip uint64, ver uint64) {
 	if t == nil {
 		return 0, 0
 	}
-	return atomic.LoadUint64(&t.tipSlot), atomic.LoadUint64(&t.version)
+	// Writers are serialized by replay. An unstable snapshot is ineligible
+	// for precompute. Returning an odd version invalidates an existing job.
+	before := atomic.LoadUint64(&t.version)
+	tip = atomic.LoadUint64(&t.tipSlot)
+	after := atomic.LoadUint64(&t.version)
+	if before != after || after&1 != 0 {
+		return 0, after | 1
+	}
+	return tip, after
 }
 
 // Add buffers a replayed slot's writes + bankhash in the overlay; it becomes
 // durable only via promote(). Resume context is attached separately (SetContext).
 func (t *unrootedTail) Add(slot uint64, delta []*accounts.Account, bankhash []byte) {
+	atomic.AddUint64(&t.version, 1)
 	t.overlay.Add(slot, delta)
 	var slotBankhash [32]byte
 	copy(slotBankhash[:], bankhash)
@@ -443,6 +452,7 @@ func (t *unrootedTail) Add(slot uint64, delta []*accounts.Account, bankhash []by
 }
 
 func (t *unrootedTail) AddPrepared(slot uint64, prepared *accounts.PreparedSlotLayer, bankhash []byte) {
+	atomic.AddUint64(&t.version, 1)
 	t.overlay.AddPrepared(slot, prepared)
 	var slotBankhash [32]byte
 	copy(slotBankhash[:], bankhash)
@@ -952,8 +962,8 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 			epochCaches = t.epochCaches[ctx.Slot]
 		}
 	}
-	atomic.StoreUint64(&t.tipSlot, 0)
 	atomic.AddUint64(&t.version, 1)
+	atomic.StoreUint64(&t.tipSlot, 0)
 	t.overlay.EvictFrom(fromSlot)
 	t.stakeTotals.dropFrom(fromSlot)
 	// Only replay-owned accepted banks enter the journal and tail. Future
@@ -974,6 +984,7 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 			delete(t.forkStates, slot)
 		}
 	}
+	atomic.AddUint64(&t.version, 1)
 	return ctx, bankSysvars
 }
 

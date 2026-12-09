@@ -346,6 +346,7 @@ type BlockSource struct {
 	confirmedTip      atomic.Uint64
 	processedTip      atomic.Uint64 // Processed commitment tip (super tip)
 	tipAtSlot         atomic.Uint64 // What slot we had executed when tip was measured
+	durableSpoolRoot  uint64        // guarded by alpenglowMu
 	lastExecutedSlot  atomic.Uint64 // Replay's consumed frontier, including skips (set by SetLastExecutedSlot)
 	tipSafetyMargin   uint64
 	tipPollInterval   time.Duration
@@ -2346,6 +2347,16 @@ func (bs *BlockSource) RejectAlpenglowParentSwitch(event AlpenglowParentSwitch) 
 	bs.discardTurbineSlotState(event.ChildSlot)
 	bs.lastProgress.Store(time.Now().Unix())
 	return true
+}
+
+// SetDurableSpoolRoot updates the active receiver and any future replacement.
+func (bs *BlockSource) SetDurableSpoolRoot(root uint64) {
+	bs.alpenglowMu.Lock()
+	defer bs.alpenglowMu.Unlock()
+	bs.durableSpoolRoot = root
+	if r := bs.activeTurbineReceiver; r != nil {
+		r.SetDurableSpoolRoot(root)
+	}
 }
 
 // SetLastExecutedSlot updates replay's consumed frontier after a block or skip,

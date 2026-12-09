@@ -73,6 +73,8 @@ func TestSweepSiblingMismatch(t *testing.T) {
 	}
 	s := newTestSweeper(q)
 	executed := map[uint64]solana.Hash{101: swHash(1)}
+	require.Nil(t, s.peek(executed, 100, 100))
+	require.NotNil(t, s.peek(executed, 100, 101))
 	sw := s.sweep(executed, 100, 101)
 	require.NotNil(t, sw)
 	assert.Equal(t, uint64(101), sw.Slot)

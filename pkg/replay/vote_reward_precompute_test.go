@@ -59,7 +59,7 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 	f.EnableFeature(features.AccountsLtHash, 0)
 	f.EnableFeature(features.RemoveAccountsDeltaHash, 0)
 
-	runCase := func(t *testing.T, touchDirtyVote bool) {
+	runCase := func(t *testing.T, touchDirtyVote, shortAccount bool) {
 		wsPre := accounts.NewWorkingSet()
 		wsRef := accounts.NewWorkingSet()
 		deltaPre := make([]*accounts.Account, nVotes)
@@ -67,6 +67,13 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 		for i := range initAccts {
 			deltaPre[i] = initAccts[i].Clone()
 			deltaRef[i] = initAccts[i].Clone()
+		}
+		if shortAccount {
+			// A new epoch needs another 24-byte EpochCredits entry.
+			data, err := sealevel.MarshalVersionedVoteState(combinedVoteFixture(16))
+			require.NoError(t, err)
+			deltaRef[1].Data = deltaRef[1].Data[:len(data)]
+			deltaPre[1].Data = deltaPre[1].Data[:len(data)]
 		}
 		tailPre := &unrootedTail{overlay: wsPre, bankhashes: make(map[uint64][32]byte)}
 		tailRef := &unrootedTail{overlay: wsRef, bankhashes: make(map[uint64][32]byte)}
@@ -79,42 +86,6 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 
 		// Build a precomputed job matching slot 20 on tailPre.
 		_, tailVer := tailPre.StateVersion()
-		items := make([]precomputedVoteItem, 0, nVotes-1)
-		var baseDelta lthash.LtHash
-		var preLeaderAccum uint64
-		var hasher lthash.AccountHasher
-		for i := 1; i < nVotes; i++ {
-			pk := voteKeys[i]
-			shared, err := tailPre.GetAccountShared(20, pk)
-			require.NoError(t, err)
-			acct := shared.Clone()
-			parentHeader := *shared
-			var itemLeader uint64
-			applied, err := applyVoteRewardAndFinalCertToAccount(
-				acct, 19, 19*400_000_000, 18, 18*400_000_000,
-				100, 99, infl, totalStake, stakes[pk], &itemLeader,
-			)
-			require.NoError(t, err)
-			require.True(t, applied)
-			acct.Data = acct.Data[:len(acct.Data):len(acct.Data)]
-			pubHeader := *acct
-			pub := &pubHeader
-			var oldH, newH lthash.LtHash
-			hasher.HashInto(&oldH, shared)
-			hasher.HashInto(&newH, pub)
-			baseDelta.Add(&newH)
-			baseDelta.Sub(&oldH)
-			preLeaderAccum += itemLeader
-			items = append(items, precomputedVoteItem{
-				key:          pk,
-				acct:         acct,
-				published:    pub,
-				parent:       &parentHeader,
-				leaderReward: itemLeader,
-				written:      true,
-				hasLtDelta:   true,
-			})
-		}
 		job := &voteRewardPrecomputeJob{
 			slot:                  20,
 			parentSlot:            19,
@@ -131,16 +102,10 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 			finalSlot:             18,
 			finalSlotTimestampNs:  18 * 400_000_000,
 			leaderVote:            leaderVote,
-			rewardValidatorCount:  len(rewardSet),
-			finalSignerCount:      len(finalSet),
-			leaderInUnion:         true,
 			done:                  make(chan struct{}),
-			ok:                    true,
-			items:                 items,
-			leaderRewardAccum:     preLeaderAccum,
-			baseLtDelta:           baseDelta,
-			hasBaseLtDelta:        true,
 		}
+		precomputeVoteAccounts(job, tailPre, rewardSet, finalSet, stakes)
+		require.Equal(t, !shortAccount, job.ok)
 		close(job.done)
 
 		execSlot := func(tail *unrootedTail, preJob *voteRewardPrecomputeJob) (uint64, []byte, *lthash.LtHash) {
@@ -196,7 +161,11 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 				leaderVote:            leaderVote,
 			})
 			require.NoError(t, err)
-			require.Equal(t, nVotes, cnt)
+			if shortAccount {
+				require.Equal(t, nVotes-1, cnt)
+			} else {
+				require.Equal(t, nVotes, cnt)
+			}
 			require.True(t, leaderHit)
 			modified := appendModifiedAccountCopiesWithVotes(nil, slotCtx, versions)
 			bh := bankhash.CalculateBankHash(slotCtx, nil, modified, [32]byte{7}, 42, [32]byte{8})
@@ -214,8 +183,9 @@ func TestTryApplyPrecomputedVoteAccountUpdatesParityAndDirtyFallback(t *testing.
 		require.True(t, ltRef.Equals(ltPre))
 	}
 
-	t.Run("all_clean", func(t *testing.T) { runCase(t, false) })
-	t.Run("same_slot_tx_dirty_vote", func(t *testing.T) { runCase(t, true) })
+	t.Run("serialization_error", func(t *testing.T) { runCase(t, false, true) })
+	t.Run("all_clean", func(t *testing.T) { runCase(t, false, false) })
+	t.Run("same_slot_tx_dirty_vote", func(t *testing.T) { runCase(t, true, false) })
 }
 
 func TestVotePrecomputeBoundsWorkAfterTakeAndClose(t *testing.T) {
@@ -293,4 +263,12 @@ func TestVotePrecomputeMigrationEpochInputs(t *testing.T) {
 			require.Equal(t, tc.wantEpoch, job.migrationEpoch)
 		})
 	}
+}
+
+func TestVotePrecomputeDeclinesUnstableTail(t *testing.T) {
+	tail := &unrootedTail{tipSlot: 101, version: 3}
+	tip, generation := tail.StateVersion()
+	require.Zero(t, tip)
+	require.NotEqual(t, uint64(2), generation)
+	require.NotEqual(t, uint64(4), generation)
 }
