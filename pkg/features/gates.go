@@ -56,6 +56,7 @@ var EnableLoaderV4 = newGate("EnableLoaderV4", "2aQJYqER2aKyb3cZw22v4SL2xMX7vwXB
 var EnableSbpfV1DeploymentAndExecution = newGate("EnableSbpfV1DeploymentAndExecution", "JE86WkYvTrzW8HgNmrHY7dFYpCmSptUpKupbo2AdQ9cG")
 var EnableSbpfV2DeploymentAndExecution = newGate("EnableSbpfV2DeploymentAndExecution", "F6UVKh1ujTEFK3en2SyAL3cdVnqko1FVEXWhmdLRu6WP")
 var EnableSbpfV3DeploymentAndExecution = newGate("EnableSbpfV3DeploymentAndExecution", "5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC")
+var DisableSbpfV0V1V2Deployment = newGate("DisableSbpfV0V1V2Deployment", "B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g")
 var DisableSbpfV0Execution = newGate("DisableSbpfV0Execution", "TestFeature11111111111111111111111111111111")
 var ReenableSbpfV0Execution = newGate("ReenableSbpfV0Execution", "TestFeature21111111111111111111111111111111")
 var FormalizeLoadedTransactionDataSize = newGate("FormalizeLoadedTransactionDataSize", "DeS7sR48ZcFTUmt5FFEVDr1v1bh73aAbZiZq3SYr8Eh8")
@@ -133,7 +134,7 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	FullInflationVote, FullInflationEnable, FullInflationDevnetAndTestnet, PicoInflation, DisableAccountLoaderSpecialCase, EnableGetEpochStakeSyscall,
 	ReserveMinimalCUsForBuiltinInstructions, RelaxIntraBatchAccountLocks, MaskOutRentEpochInVmSerialization, RemoveAccountsExecutableFlagChecks,
 	AccountsLtHash, RemoveAccountsDeltaHash, EnableLoaderV4, EnableSbpfV1DeploymentAndExecution, EnableSbpfV2DeploymentAndExecution,
-	EnableSbpfV3DeploymentAndExecution, DisableSbpfV0Execution, ReenableSbpfV0Execution, FormalizeLoadedTransactionDataSize,
+	EnableSbpfV3DeploymentAndExecution, DisableSbpfV0V1V2Deployment, DisableSbpfV0Execution, ReenableSbpfV0Execution, FormalizeLoadedTransactionDataSize,
 	EnableTxV1, DefineLtdsFeeOnlySemantics, RelaxPostExecMinBalanceCheck, RelaxFeePayerConstraint, RaiseBlockLimitsTo100m, Alpenglow, AlpenglowDevContext,
 	ValidatorAdmissionTicket, ReduceSlotTimeTo350ms, ReduceSlotTimeTo300ms, ReduceSlotTimeTo250ms, ReduceSlotTimeTo200ms, IncreaseCpiAccountInfoLimit,
 	StaticInstructionLimit, PoseidonEnforcePadding, FixAltBn128PairingLengthCheck, DeprecateRentExemptionThreshold,

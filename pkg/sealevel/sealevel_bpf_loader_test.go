@@ -2994,6 +2994,9 @@ func TestExecute_Tx_BpfLoader_Invoke_Bpf_Program_Success(t *testing.T) {
 
 	txCtx := NewTransactionCtx(*transactionAccts, 5, 64)
 	execCtx := ExecutionCtx{TransactionContext: txCtx, ComputeMeter: cu.NewComputeMeter(10000000000)}
+	execCtx.Features = *features.NewFeaturesDefault()
+	// Legacy programs already deployed remain executable after SIMD-0500.
+	execCtx.Features.EnableFeature(features.DisableSbpfV0V1V2Deployment, 0)
 
 	execCtx.Accounts = accounts.NewMemAccounts()
 	var clock SysvarClock

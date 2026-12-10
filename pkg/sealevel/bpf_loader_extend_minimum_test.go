@@ -70,6 +70,8 @@ func TestExtendProgramMinimumSize(t *testing.T) {
 			txAccounts := NewTransactionAccounts([]accounts.Account{loader, programData, program})
 			txCtx := NewTransactionCtx(*txAccounts, 5, 64)
 			execCtx := ExecutionCtx{TransactionContext: txCtx, ComputeMeter: cu.NewComputeMeterDefault(), Features: *features.NewFeaturesDefault(), Accounts: accounts.NewMemAccounts()}
+			// SIMD-0500 still allows extending an existing legacy program.
+			execCtx.Features.EnableFeature(features.DisableSbpfV0V1V2Deployment, 0)
 			if tt.enabled {
 				execCtx.Features.EnableFeature(features.LoaderV3MinimumExtendProgramSize, 0)
 			}

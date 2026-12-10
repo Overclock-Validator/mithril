@@ -54,6 +54,20 @@ const (
 )
 
 const (
+	elf64FlagsOffset = 48
+	elf64FlagsEnd    = elf64FlagsOffset + 4
+)
+
+// ReadSbpfVersion reads ELF64 e_flags without validating the ELF. The
+// upgradeable loader uses this field alone when removing an authority.
+func ReadSbpfVersion(program []byte) (uint32, bool) {
+	if len(program) < elf64FlagsEnd {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(program[elf64FlagsOffset:elf64FlagsEnd]), true
+}
+
+const (
 	maxSectionNameLen = 16
 	maxSymbolNameLen  = 64
 )
@@ -172,7 +186,7 @@ func (l *Loader) readHeader() error {
 	l.eh.Entry = binary.LittleEndian.Uint64(hdrBuf[24:32])
 	l.eh.Phoff = binary.LittleEndian.Uint64(hdrBuf[32:40])
 	l.eh.Shoff = binary.LittleEndian.Uint64(hdrBuf[40:48])
-	l.eh.Flags = binary.LittleEndian.Uint32(hdrBuf[48:52])
+	l.eh.Flags = binary.LittleEndian.Uint32(hdrBuf[elf64FlagsOffset:elf64FlagsEnd])
 	l.eh.Ehsize = binary.LittleEndian.Uint16(hdrBuf[52:54])
 	l.eh.Phentsize = binary.LittleEndian.Uint16(hdrBuf[54:56])
 	l.eh.Phnum = binary.LittleEndian.Uint16(hdrBuf[56:58])
