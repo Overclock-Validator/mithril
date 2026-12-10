@@ -8,10 +8,9 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
-// compactionLiveRecords requires foldMu: the index cannot change between
-// liveness classification and publication/removal. Return source-order indices,
-// even though large batches visit index keys in increasing order.
-func (db *AccountsDb) compactionLiveRecords(c compactCandidate, keys []solana.PublicKey, entries []AccountIndexEntry) (live []int, retErr error) {
+// compactionLiveRecords classifies records against a stable index view and
+// returns source-order indices, even when it visits keys in increasing order.
+func compactionLiveRecords(index pebble.Reader, c compactCandidate, keys []solana.PublicKey, entries []AccountIndexEntry) (live []int, retErr error) {
 	live = make([]int, 0, len(entries))
 	matches := func(i int, value []byte) (bool, error) {
 		current, err := UnmarshalAcctIdxEntryValue(value)
@@ -19,7 +18,7 @@ func (db *AccountsDb) compactionLiveRecords(c compactCandidate, keys []solana.Pu
 	}
 	if len(keys) < batchIndexIteratorThreshold {
 		for i := range keys {
-			value, closer, err := db.Index.Get(keys[i][:])
+			value, closer, err := index.Get(keys[i][:])
 			if err == pebble.ErrNotFound {
 				continue
 			}
@@ -50,7 +49,7 @@ func (db *AccountsDb) compactionLiveRecords(c compactCandidate, keys []solana.Pu
 	if nextPubkey(keys[order[len(order)-1]], &upper) {
 		opts.UpperBound = upper[:]
 	}
-	iter, err := db.Index.NewIter(&opts)
+	iter, err := index.NewIter(&opts)
 	if err != nil {
 		return nil, err
 	}

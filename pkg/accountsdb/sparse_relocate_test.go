@@ -148,14 +148,15 @@ func TestSparseRelocationKeepsCurrentRecordsAlsoReferencedByUndo(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	c := compactCandidate{name: filepath.Base(source), path: source, slot: 110, fileId: m.FileId, size: int64(m.DataLen), manifestPath: source + segManifestSuffix}
-	db.foldMu.Lock()
-	defer db.foldMu.Unlock()
+	cycle := compactionCycle{db: db, stats: &RewindScanStats{}}
+	cycle.lock()
+	defer cycle.unlock()
 	var cache sparseIndexCache
-	moved, err := db.compactSparseLive(c, keep, &cache, defaultMinDeadFraction, 1<<20)
+	moved, err := cycle.compactSparseLive(c, keep, &cache, defaultMinDeadFraction, 1<<20)
 	require.NoError(t, err)
 	require.Greater(t, moved.moved, int64(0))
 	cache = sparseIndexCache{}
-	_, _, _, err = db.sparsifyFile(c, keep, &cache)
+	_, _, _, err = cycle.sparsifyFile(c, keep, &cache)
 	require.NoError(t, err)
 	marker, err := ReadSegmentManifest(source + segManifestSuffix)
 	require.NoError(t, err)
@@ -167,7 +168,7 @@ func TestSparseRelocationKeepsCurrentRecordsAlsoReferencedByUndo(t *testing.T) {
 	_, err = f.ReadAt(after, int64(shared.Offset))
 	require.NoError(t, err)
 	require.Equal(t, before, after, "copying a current record must preserve its pinned source bytes")
-	entry, found, err := cache.lookup(db, shared.Pubkey)
+	entry, found, err := cache.lookup(db.Index, shared.Pubkey)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NotEqual(t, m.FileId, entry.FileId)

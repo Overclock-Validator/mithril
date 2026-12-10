@@ -11,19 +11,18 @@ type sparseIndexValue struct {
 	found bool
 }
 
-// sparseIndexCache is valid only while foldMu is held and no index mutation has
-// occurred. CompactOnce owns it, discards it before relocation, and never shares
-// it with replay or retains it across cycles (including folds and rewinds).
+// sparseIndexCache is private to one compaction cycle. It may be reused across
+// candidate snapshots only while the generation and index are unchanged.
 type sparseIndexCache struct{ values map[[32]byte]sparseIndexValue }
 
-func (cache *sparseIndexCache) lookup(db *AccountsDb, key [32]byte) (AccountIndexEntry, bool, error) {
+func (cache *sparseIndexCache) lookup(index pebble.Reader, key [32]byte) (AccountIndexEntry, bool, error) {
 	if cache != nil {
 		if v, ok := cache.values[key]; ok {
 			return v.entry, v.found, nil
 		}
 	}
 	var v sparseIndexValue
-	raw, closer, err := db.Index.Get(key[:])
+	raw, closer, err := index.Get(key[:])
 	if err != nil && err != pebble.ErrNotFound {
 		return v.entry, false, err
 	}
