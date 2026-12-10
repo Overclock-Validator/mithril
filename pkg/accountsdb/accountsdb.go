@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/trace"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,15 +65,22 @@ type AccountsDb struct {
 	IndexWALDisabled bool
 
 	// Batch-fold state (segment.go/fold.go/recovery.go). foldMu serializes
-	// CommitBatch, recovery, rewind, and compaction.
-	foldMu           metrics.TimedMutex
-	lastBatchSeq     uint64        // guarded by foldMu; seeded by RecoverFoldState
-	durableThrough   atomic.Uint64 // observability: highest durably folded slot
-	foldHooks        foldTestHooks // test-only crash injection
-	foldPhase        foldPhase     // what CommitBatch is doing now, for slow-load attribution
-	compactCursor    string        // guarded by foldMu; scan resume point across CompactOnce cycles
-	sparseCursor     string        // independent cursor so bootstrap scanning cannot starve large segments
-	resparseNext     bool          // alternate new and previously sparse segments, even with one-file cycles
+	// CommitBatch, recovery, rewind, and compaction publication.
+	foldMu         metrics.TimedMutex
+	lastBatchSeq   uint64        // guarded by foldMu; seeded by RecoverFoldState
+	durableThrough atomic.Uint64 // observability: highest durably folded slot
+	foldHooks      foldTestHooks // test-only crash injection
+	foldPhase      foldPhase     // what CommitBatch is doing now, for slow-load attribution
+
+	// Keep compaction cycles serialized across unlocked scans. foldMu guards
+	// the inventory generation and the active candidate's validity.
+	compactMu         sync.Mutex
+	compactGeneration uint64
+	compactScan       *compactionView
+
+	compactCursor    string // guarded by foldMu; scan resume point across CompactOnce cycles
+	sparseCursor     string // independent cursor so bootstrap scanning cannot starve large segments
+	resparseNext     bool   // alternate new and previously sparse segments, even with one-file cycles
 	compactScanSeq   uint64
 	compactScanned   map[uint64]struct{} // successful sparse scans at compactScanSeq; reset when the head changes
 	compactScanClock uint64

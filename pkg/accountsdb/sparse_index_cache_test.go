@@ -36,9 +36,9 @@ func TestSparseIndexCacheMatchesCurrentIndex(t *testing.T) {
 		var cache sparseIndexCache
 		for pass := 0; pass < 3; pass++ {
 			for _, i := range rng.Perm(len(keys)) {
-				got, found, err := cache.lookup(db, keys[i])
+				got, found, err := cache.lookup(db.Index, keys[i])
 				require.NoError(t, err)
-				want, exists, err := (*sparseIndexCache)(nil).lookup(db, keys[i])
+				want, exists, err := (*sparseIndexCache)(nil).lookup(db.Index, keys[i])
 				require.NoError(t, err)
 				require.Equal(t, exists, found)
 				require.Equal(t, want, got)
@@ -56,18 +56,18 @@ func TestSparseIndexCacheBoundAndMalformedValue(t *testing.T) {
 	for i := 0; i < sparseIndexCacheLimit+10; i++ {
 		var key [32]byte
 		binary.LittleEndian.PutUint64(key[:8], uint64(i))
-		_, found, err := cache.lookup(db, key)
+		_, found, err := cache.lookup(db.Index, key)
 		require.NoError(t, err)
 		require.False(t, found)
 	}
 	require.Len(t, cache.values, sparseIndexCacheLimit)
 	key := [32]byte{255, 255, 255}
 	require.NoError(t, db.Index.Set(key[:], []byte{1}, pebble.NoSync))
-	_, _, err := cache.lookup(db, key)
+	_, _, err := cache.lookup(db.Index, key)
 	require.Error(t, err)
 	// Errors are not cached, even with space available.
 	cache = sparseIndexCache{}
-	_, _, err = cache.lookup(db, key)
+	_, _, err = cache.lookup(db.Index, key)
 	require.Error(t, err)
 	require.Empty(t, cache.values)
 }

@@ -114,7 +114,7 @@ func TestCompactionLiveRecordsMatchesPointLookups(t *testing.T) {
 		}
 		want, err := pointLookupLiveRecords(db, c, keys, entries)
 		require.NoError(t, err)
-		got, err := db.compactionLiveRecords(c, keys, entries)
+		got, err := compactionLiveRecords(db.Index, c, keys, entries)
 		require.NoError(t, err)
 		require.Equal(t, want, got, "round %d, %d records", round, n)
 		if n >= batchIndexIteratorThreshold {

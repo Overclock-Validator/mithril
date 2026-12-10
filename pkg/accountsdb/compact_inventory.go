@@ -252,9 +252,13 @@ func (db *AccountsDb) FoldAndParkedManifests() ([]ManifestHeader, []string, erro
 	}
 }
 
-// invalidateCompactionInventoryLocked drops the directory view and, with it,
-// the cached rewind pins.
+// invalidateCompactionInventoryLocked drops the directory view and cached
+// rewind pins, and prevents an in-progress scan from applying its plan.
 func (db *AccountsDb) invalidateCompactionInventoryLocked() {
+	db.compactGeneration++
+	if db.compactScan != nil {
+		db.compactScan.stale = true
+	}
 	db.compactInventory = nil
 	db.compactPinCache = nil
 }

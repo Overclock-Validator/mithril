@@ -2,6 +2,7 @@ package accountsdb
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
@@ -33,9 +34,10 @@ import (
 // its pubkey to this exact (fileId, offset). FileIds are never reused (I7), so
 // the check cannot alias across files.
 //
-// Concurrency: runs under foldMu, so it is serialized against CommitBatch,
-// recovery, and rewind, which are the only index writers. Concurrent READERS
-// are safe: the source file is unlinked only
+// Concurrency: candidate scans use an index snapshot without foldMu. Before
+// applying a plan, compaction reacquires foldMu and checks that no writer
+// invalidated the candidate's view. Concurrent readers are safe because the
+// source file is unlinked only
 // after the moved index entries are durable, and a reader that loses the race
 // (fetched the old entry, then the file vanished) retries once with a fresh
 // index entry (getStoredAccount).
@@ -74,6 +76,7 @@ type CompactionConfig struct {
 type CompactStats struct {
 	RewindScan        RewindScanStats
 	CandidatesScanned int
+	StalePlans        int // candidate scans discarded after the index or rewind view changed
 	FilesCompacted    int
 	FilesDeleted      int // fully-dead fast path (no bytes moved)
 	FilesSparsified   int // dead payload pages released without moving live/undo records
@@ -106,10 +109,66 @@ type RewindScanStats struct {
 	Path                             string
 	DecodedManifests, DecodedRecords int64
 	PinsNS, LockNS, AcquiredNS       int64
+	CandidateScanNS                  int64
+}
+
+var errCompactionPlanStale = errors.New("compaction view changed during candidate scan")
+
+type compactionView struct {
+	fileID uint64
+	stale  bool
+}
+
+type compactionCycle struct {
+	db       *AccountsDb
+	stats    *RewindScanStats
+	lockedAt time.Time
+}
+
+func (c *compactionCycle) lock() {
+	c.db.foldMu.LockAs("compaction")
+	c.lockedAt = time.Now()
+}
+
+func (c *compactionCycle) unlock() {
+	c.stats.LockNS += time.Since(c.lockedAt).Nanoseconds()
+	c.db.foldMu.Unlock()
+}
+
+// readCompactionPlan returns with foldMu held, including on panic. Only
+// the serialized compactor owns the selected pin map and scan cache. Forward
+// folds append new files. A fold can only affect this candidate's liveness or
+// add an undo pin to it if an overwritten index entry points into it. Rewind,
+// recovery, and a failed fold invalidate the view through the inventory.
+func readCompactionPlan[T any](c *compactionCycle, fileID uint64, prepare func(pebble.Reader) (T, error)) (T, error) {
+	snapshot := c.db.Index.NewSnapshot()
+	view := compactionView{fileID: fileID}
+	c.db.compactScan = &view
+	c.unlock()
+	var plan T
+	var scanErr error
+	func() {
+		defer func() {
+			c.lock()
+			c.db.compactScan = nil
+		}()
+		started := time.Now()
+		defer func() { c.stats.CandidateScanNS += time.Since(started).Nanoseconds() }()
+		defer func() { scanErr = errors.Join(scanErr, snapshot.Close()) }()
+		fire(c.db.compactHooks.beforeCandidateScan)
+		plan, scanErr = prepare(snapshot)
+	}()
+	if view.stale {
+		var zero T
+		return zero, errCompactionPlanStale
+	}
+	return plan, scanErr
 }
 
 // CompactOnce runs one bounded compaction cycle and returns what it did.
 func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err error) {
+	db.compactMu.Lock()
+	defer db.compactMu.Unlock()
 	if cfg.RewindHorizonBatches == 0 {
 		cfg.RewindHorizonBatches = 1
 	}
@@ -126,13 +185,10 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 		cfg.MaxFilesPerCycle = 16
 	}
 
-	db.foldMu.LockAs("compaction")
-	acquired := time.Now()
-	stats.RewindScan.AcquiredNS = acquired.UnixNano()
-	defer func() {
-		stats.RewindScan.LockNS = time.Since(acquired).Nanoseconds()
-		db.foldMu.Unlock()
-	}()
+	cycle := compactionCycle{db: db, stats: &stats.RewindScan}
+	cycle.lock()
+	stats.RewindScan.AcquiredNS = cycle.lockedAt.UnixNano()
+	defer cycle.unlock()
 	// A cycle that stops early (error or panic) after it started reclaiming
 	// files may have changed some the inventory has not recorded yet; the next
 	// cycle rescans the directory. Failures before that point (pin setup, the
@@ -238,14 +294,16 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 	db.compactCycles++
 	queue := newCompactCandidateQueue(candidates, db.sparseCursor, db.compactCursor, db.resparseNext, db.compactCycles%8 == 0)
 
-	// This cache is private to the foldMu-protected cycle. Sparse reclamation
-	// never changes index locations; relocation below invalidates it.
+	// Do not pick a second candidate from an older inventory/pin view. Within
+	// the same candidate, any intervening fold that leaves the plan valid also
+	// leaves that source's liveness unchanged.
+	generation := db.compactGeneration
 	var indexCache sparseIndexCache
 	var scannedBytes int64
 	started := time.Now()
 	touchedFiles = true
 	for {
-		if stats.LiveBytesMoved >= cfg.MaxMoveBytesPerCycle || scannedBytes >= cfg.MaxScanBytesPerCycle || stats.CandidatesScanned >= cfg.MaxFilesPerCycle ||
+		if db.compactGeneration != generation || stats.LiveBytesMoved >= cfg.MaxMoveBytesPerCycle || scannedBytes >= cfg.MaxScanBytesPerCycle || stats.CandidatesScanned >= cfg.MaxFilesPerCycle ||
 			(cfg.MaxDuration > 0 && stats.CandidatesScanned > 0 && time.Since(started) >= cfg.MaxDuration) {
 			break
 		}
@@ -273,8 +331,12 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 		if sparseRecords || (c.manifestPath != "" && c.size >= sparseCompactionMinSize && sparseCompactionSupported) {
 			var relocated sparseRelocation
 			if sparseRecords {
-				relocated, err = db.compactSparseLive(c, pinned.records[c.fileId], &indexCache, cfg.MinDeadFraction, cfg.MaxMoveBytesPerCycle-stats.LiveBytesMoved)
+				relocated, err = cycle.compactSparseLive(c, pinned.records[c.fileId], &indexCache, cfg.MinDeadFraction, cfg.MaxMoveBytesPerCycle-stats.LiveBytesMoved)
 				scannedBytes += relocated.scanned
+				if err == errCompactionPlanStale {
+					stats.StalePlans++
+					break
+				}
 				if err != nil {
 					return stats, fmt.Errorf("accountsdb: pack sparse %s: %w", c.name, err)
 				}
@@ -284,8 +346,12 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 					indexCache = sparseIndexCache{}
 				}
 			}
-			reclaimed, scanned, deleted, err := db.sparsifyFile(c, pinned.records[c.fileId], &indexCache)
+			reclaimed, scanned, deleted, err := cycle.sparsifyFile(c, pinned.records[c.fileId], &indexCache)
 			scannedBytes += scanned
+			if err == errCompactionPlanStale {
+				stats.StalePlans++
+				break
+			}
 			if err != nil {
 				return stats, fmt.Errorf("accountsdb: sparsify %s: %w", c.name, err)
 			}
@@ -307,7 +373,11 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 
 		// compactFile may publish new index locations. Never reuse values across it.
 		indexCache = sparseIndexCache{}
-		acted, moved, err := db.compactFile(c, cfg.MinDeadFraction)
+		acted, moved, err := cycle.compactFile(c, cfg.MinDeadFraction)
+		if err == errCompactionPlanStale {
+			stats.StalePlans++
+			break
+		}
 		if err != nil {
 			return stats, fmt.Errorf("accountsdb: compact %s: %w", c.name, err)
 		}
@@ -519,29 +589,60 @@ type compactionPinCache struct {
 // to a fresh output file and unlinks the source. Returns (acted, liveBytesMoved).
 // acted=false means the file was left alone (too live). liveBytesMoved==0 with
 // acted=true means the fully-dead fast path (source deleted, nothing written).
-func (db *AccountsDb) compactFile(c compactCandidate, minDeadFraction float64) (bool, int64, error) {
-	srcPath := c.path
-	data, err := os.ReadFile(srcPath)
+func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction float64) (bool, int64, error) {
+	db := cycle.db
+	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (packedCompaction, error) {
+		return scanCompactFile(index, c, minDeadFraction)
+	})
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			db.invalidateCompactionInventoryLocked()
 			return false, 0, nil // raced an external cleanup; nothing to do
 		}
 		return false, 0, err
 	}
+	if plan.removeSource {
+		// Fully dead (or an empty segment past the horizon).
+		db.appendVecReadMu.LockAs("compaction")
+		err := removeSourceFiles(c.path, c.manifestPath)
+		db.appendVecReadMu.Unlock()
+		if err != nil {
+			return false, 0, err
+		}
+		db.trackRemovedLocked(c.path, c.manifestPath)
+		return true, 0, nil
+	}
+	if len(plan.records) == 0 {
+		return false, 0, nil
+	}
+	_, err = db.publishCompactOutput(c, plan.data, plan.records, false)
+	return err == nil, int64(len(plan.data)), err
+}
+
+type packedCompaction struct {
+	data         []byte
+	records      []ManifestRecord
+	removeSource bool
+}
+
+func scanCompactFile(index pebble.Reader, c compactCandidate, minDeadFraction float64) (packedCompaction, error) {
+	data, err := os.ReadFile(c.path)
+	if err != nil {
+		return packedCompaction{}, err
+	}
 
 	pubkeys, idxEntries, _, err := BuildIndexEntriesFromAppendVecs(data, uint64(len(data)), c.slot, c.fileId)
 	if err != nil {
-		return false, 0, err
+		return packedCompaction{}, err
 	}
 
 	// Exact liveness: the index still names this (fileId, offset). The entry's
 	// slot must also equal the filename slot — the read path builds the file
 	// name from the entry's slot, so a mismatched entry could not be served
 	// from the output file and is safest left untouched.
-	liveIdx, err := db.compactionLiveRecords(c, pubkeys, idxEntries)
+	liveIdx, err := compactionLiveRecords(index, c, pubkeys, idxEntries)
 	if err != nil {
-		return false, 0, err
+		return packedCompaction{}, err
 	}
 	var liveBytes int64
 	for _, i := range liveIdx {
@@ -549,21 +650,12 @@ func (db *AccountsDb) compactFile(c compactCandidate, minDeadFraction float64) (
 	}
 
 	if len(data) == 0 || len(liveIdx) == 0 {
-		// Fully dead (or empty bankhash-only segment past the horizon): no
-		// index state references it; drop source + its manifest.
-		db.appendVecReadMu.LockAs("compaction")
-		err := removeSourceFiles(srcPath, c.manifestPath)
-		db.appendVecReadMu.Unlock()
-		if err != nil {
-			return false, 0, err
-		}
-		db.trackRemovedLocked(srcPath, c.manifestPath)
-		return true, 0, nil
+		return packedCompaction{removeSource: true}, nil
 	}
 
 	deadFraction := 1.0 - float64(liveBytes)/float64(len(data))
 	if deadFraction < minDeadFraction {
-		return false, 0, nil
+		return packedCompaction{}, nil
 	}
 
 	// Raw-copy each live record span (header + data + alignment padding) so the
@@ -582,8 +674,7 @@ func (db *AccountsDb) compactFile(c compactCandidate, minDeadFraction float64) (
 		buf.Write(data[off : int64(off)+recLen])
 	}
 
-	_, err = db.publishCompactOutput(c, buf.Bytes(), records, false)
-	return err == nil, int64(buf.Len()), err
+	return packedCompaction{data: buf.Bytes(), records: records}, nil
 }
 
 // publishCompactOutput durably installs packed records before retiring their

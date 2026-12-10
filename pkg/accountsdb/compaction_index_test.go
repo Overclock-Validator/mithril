@@ -45,14 +45,14 @@ func TestCompactionLiveRecords(t *testing.T) {
 			}
 			// Check the exact expected live records before and after SST flush.
 			for pass := 0; pass < 2; pass++ {
-				got, err := db.compactionLiveRecords(c, keys, entries)
+				got, err := compactionLiveRecords(db.Index, c, keys, entries)
 				require.NoError(t, err)
 				require.Equal(t, want, got)
 				require.NoError(t, db.Index.Flush())
 			}
 			if n > 0 {
 				require.NoError(t, db.Index.Set(keys[0][:], []byte{1}, pebble.NoSync))
-				_, err := db.compactionLiveRecords(c, keys, entries)
+				_, err := compactionLiveRecords(db.Index, c, keys, entries)
 				require.Error(t, err)
 			}
 		})
@@ -72,7 +72,7 @@ func TestCompactionLiveRecordsDuplicateKey(t *testing.T) {
 	var value [24]byte
 	entries[7].Marshal(&value)
 	require.NoError(t, db.Index.Set(keys[0][:], value[:], pebble.NoSync))
-	got, err := db.compactionLiveRecords(compactCandidate{slot: 100, fileId: 42}, keys, entries)
+	got, err := compactionLiveRecords(db.Index, compactCandidate{slot: 100, fileId: 42}, keys, entries)
 	require.NoError(t, err)
 	require.Equal(t, []int{7}, got)
 }

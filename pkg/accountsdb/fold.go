@@ -124,6 +124,8 @@ func (db *AccountsDb) CommitBatch(
 	timings.LockRequestedNS = clock.last.UnixNano()
 	db.foldMu.LockAs("fold")
 	defer db.foldMu.Unlock()
+	// Other candidates need a new view of the inventory and rewind pins.
+	db.compactGeneration++
 	clock.step(&timings.LockWait)
 	timings.LockAcquiredNS = clock.last.UnixNano()
 	db.foldPhase.set(foldPhasePrepare)
@@ -285,6 +287,12 @@ func (db *AccountsDb) CommitBatch(
 	copy(prevs, records)
 	for i := range prevs {
 		if undo[i].valid {
+			// A forward fold only changes references to existing files through
+			// these overwrites. An undo pointer into the candidate can also
+			// keep a record that the old compaction plan would have moved.
+			if scan := db.compactScan; scan != nil && undo[i].entry.FileId == scan.fileID {
+				scan.stale = true
+			}
 			prevs[i].PrevValid = true
 			prevs[i].Prev = undo[i].entry
 		}
