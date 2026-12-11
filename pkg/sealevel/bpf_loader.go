@@ -20,6 +20,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf/loader"
+	"github.com/Overclock-Validator/mithril/pkg/sbpf/sbpfver"
 	"github.com/Overclock-Validator/mithril/pkg/util"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
@@ -445,6 +446,24 @@ func ValidateUpgradeableLoaderProgram(programData []byte, f *features.Features) 
 
 func deployProgram(execCtx *ExecutionCtx, programData []byte) (*sbpf.Program, error) {
 	return validateUpgradeableLoaderProgram(programData, &execCtx.Features)
+}
+
+func checkUpgradeableLoaderDeploymentVersion(program []byte, f *features.Features) error {
+	if f.IsActive(features.DisableSbpfV0V1V2Deployment) {
+		if version, ok := loader.ReadSbpfVersion(program); ok && version < sbpfver.SbpfVersionV3 {
+			return InstrErrInvalidAccountData
+		}
+	}
+	return nil
+}
+
+// The version floor applies to Loader V3 deploys and upgrades. Extend and
+// core migrations use the ordinary deployment verifier for existing programs.
+func deployUpgradeableLoaderProgram(execCtx *ExecutionCtx, program []byte) (*sbpf.Program, error) {
+	if err := checkUpgradeableLoaderDeploymentVersion(program, &execCtx.Features); err != nil {
+		return nil, err
+	}
+	return deployProgram(execCtx, program)
 }
 
 const (
@@ -2337,7 +2356,7 @@ func UpgradeableLoaderDeployWithMaxDataLen(execCtx *ExecutionCtx, txCtx *Transac
 		return err
 	}
 
-	loadedProgram, err := deployProgram(execCtx, bufferData[bufferDataOffset:])
+	loadedProgram, err := deployUpgradeableLoaderProgram(execCtx, bufferData[bufferDataOffset:])
 	if err != nil {
 		return InstrErrInvalidAccountData
 	}
@@ -2600,7 +2619,7 @@ func UpgradeableLoaderUpgrade(execCtx *ExecutionCtx, txCtx *TransactionCtx, inst
 	if uint64(len(bufferData)) < bufferDataOffset {
 		return InstrErrAccountDataTooSmall
 	}
-	loadedProgram, err := deployProgram(execCtx, bufferData[bufferDataOffset:])
+	loadedProgram, err := deployUpgradeableLoaderProgram(execCtx, bufferData[bufferDataOffset:])
 	if err != nil {
 		return InstrErrInvalidAccountData
 	}
@@ -2772,6 +2791,11 @@ func UpgradeableLoaderSetAuthority(execCtx *ExecutionCtx, txCtx *TransactionCtx,
 				return InstrErrMissingRequiredSignature
 			}
 
+			if data := account.Data(); newAuthority == nil && len(data) >= upgradeableLoaderSizeOfProgramDataMetaData {
+				if err := checkUpgradeableLoaderDeploymentVersion(data[upgradeableLoaderSizeOfProgramDataMetaData:], &execCtx.Features); err != nil {
+					return err
+				}
+			}
 			accountState.ProgramData.UpgradeAuthorityAddress = newAuthority
 			err = setUpgradeableLoaderAccountState(account, accountState, execCtx.Features)
 			if err != nil {

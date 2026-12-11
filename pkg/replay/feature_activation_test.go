@@ -18,6 +18,49 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSIMD0500ActivatesInBoundaryBank(t *testing.T) {
+	const slot = uint64(479952000)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+	db, err := accountsdb.OpenDb(dir)
+	require.NoError(t, err)
+	t.Cleanup(db.CloseDb)
+	db.InitCaches()
+
+	// Seed the on-chain address independently of the registered gate.
+	address := solana.MustPublicKeyFromBase58("B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g")
+	pending := &accounts.Account{Key: address, Owner: a.FeatureAddr, Lamports: 1, Data: make([]byte, 9)}
+	seedDurableAccounts(t, db, []*accounts.Account{pending}, slot-1)
+	ctx := &ReplayCtx{}
+	gate := features.DisableSbpfV0V1V2Deployment
+
+	inactive, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+	require.False(t, inactive.IsActive(gate))
+	require.Empty(t, writes)
+	require.Empty(t, parents)
+
+	enabled, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+	activatedAt, ok := enabled.ActivationSlot(gate)
+	require.True(t, ok)
+	require.Equal(t, slot, activatedAt)
+	require.Len(t, writes, 1)
+	require.Len(t, parents, 1)
+	require.Equal(t, pending.Data, parents[0].Data)
+	require.Equal(t, address, writes[0].Key)
+	require.Equal(t, a.FeatureAddr, writes[0].Owner)
+	require.Equal(t, pending.Lamports, writes[0].Lamports)
+	state := features.UnmarshalFeatureAcct(writes[0].Data)
+	require.NotNil(t, state.ActivatedAt)
+	require.Equal(t, slot, *state.ActivatedAt)
+
+	seedDurableAccounts(t, db, writes, slot)
+	resumed, writes, parents := scanAndEnableFeatures(db, ctx, slot+1, false)
+	require.True(t, resumed.IsActive(gate))
+	require.Empty(t, writes)
+	require.Empty(t, parents)
+}
+
 func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 	const slot = uint64(479520000)
 	const capitalization = uint64(1_000_000_000)
