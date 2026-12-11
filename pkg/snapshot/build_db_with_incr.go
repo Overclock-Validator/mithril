@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,13 +16,26 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/progress"
-	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
 	"github.com/Overclock-Validator/mithril/pkg/snapshotdl"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/panjf2000/ants/v2"
 )
 
-// fmtDuration formats a duration to 3 decimal places in the most appropriate unit
+func snapshotArchiveBaseName(source string) string {
+	var base string
+	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		if u, err := url.Parse(source); err == nil && u.Path != "" {
+			base = path.Base(u.Path)
+		}
+	}
+	if base == "" {
+		base = filepath.Base(source)
+	}
+	if base == "" || base == "." || base == ".." || base == "/" || strings.ContainsAny(base, `/\`) {
+		return fmt.Sprintf("snapshot-%d.tar.zst", time.Now().UnixNano())
+	}
+	return base
+}
 func fmtDuration(d time.Duration) string {
 	if d < time.Second {
 		return fmt.Sprintf("%.3fms", float64(d.Microseconds())/1000)
@@ -58,6 +74,22 @@ func BuildAccountsDbAuto(
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading snapshot manifest: %v", err)
 	}
+	if manifest.Bank == nil {
+		return nil, nil, fmt.Errorf("full snapshot %s missing Bank section", fullSnapshotFile)
+	}
+	if manifest.BankIncrementalSnapshotPersistence != nil {
+		return nil, nil, fmt.Errorf("full snapshot %s unexpectedly contains BankIncrementalSnapshotPersistence (base slot %d)",
+			fullSnapshotFile, manifest.BankIncrementalSnapshotPersistence.FullSlot)
+	}
+	if fullSnapshotSlot > 1 && manifest.Bank.Slot != uint64(fullSnapshotSlot) {
+		return nil, nil, fmt.Errorf("full snapshot manifest slot %d does not match expected slot %d", manifest.Bank.Slot, fullSnapshotSlot)
+	}
+	if fullSnapshotSlot <= 1 {
+		if manifest.Bank.Slot > uint64(math.MaxInt) {
+			return nil, nil, fmt.Errorf("full snapshot manifest slot %d out of range", manifest.Bank.Slot)
+		}
+		fullSnapshotSlot = int(manifest.Bank.Slot)
+	}
 	mlog.Log.Infof("Parsed full snapshot manifest")
 	if OnFullSnapshotManifestParsed != nil {
 		OnFullSnapshotManifestParsed(manifest)
@@ -84,6 +116,7 @@ func BuildAccountsDbAuto(
 	}
 	defer cleanupIndexWorkDir()
 	sl := NewShardLogger(numShards, logsDir)
+	defer sl.Abort()
 
 	// Create stake pubkey collector for building stake index during appendvec processing
 	stakeCollector := &stakeIndexCollector{
@@ -94,7 +127,10 @@ func BuildAccountsDbAuto(
 	if err != nil {
 		return nil, nil, fmt.Errorf("initializing worker pools: %w", err)
 	}
-	defer pools.Release()
+	defer func() {
+		wg.Wait()
+		pools.Release()
+	}()
 
 	// Determine save path for full snapshot if streaming from HTTP
 	var fullSavePath string
@@ -104,9 +140,7 @@ func BuildAccountsDbAuto(
 			if err := os.MkdirAll(snapshotDownloadPath, 0o755); err != nil {
 				return nil, nil, fmt.Errorf("failed to create snapshot download directory %s: %w", snapshotDownloadPath, err)
 			}
-			// Extract filename from URL and create save path
-			urlParts := strings.Split(fullSnapshotFile, "/")
-			filename := urlParts[len(urlParts)-1]
+			filename := snapshotArchiveBaseName(fullSnapshotFile)
 			fullSavePath = filepath.Join(snapshotDownloadPath, filename)
 			mlog.Log.Infof("Will save full snapshot to %s while streaming", fullSavePath)
 		}
@@ -126,6 +160,7 @@ func BuildAccountsDbAuto(
 		savePath:        fullSavePath,
 		progress:        dp,
 		statusCachePath: retainedStatusCachePath(accountsDbDir),
+		manifest:        manifest,
 	})
 	// A successful archive read is not a successful build until all three
 	// worker stages have drained without error.
@@ -169,7 +204,7 @@ func BuildAccountsDbAuto(
 	// Get incremental snapshot URL (tries same source first, then searches if needed)
 	mlog.Log.Infof("finding incremental snapshot matching full slot %d...", fullSnapshotSlot)
 	incrSnapshotDlStart := time.Now()
-	incrementalSnapshotPath, _, incrSlot, err := snapshotdl.GetIncrementalSnapshotURL(fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
+	incrementalSnapshotPath, _, incrSlot, err := snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
 	if err != nil {
 		// Return error instead of fatal exit so caller can handle gracefully
 		errMsg := fmt.Sprintf("failed to find incremental snapshot: %v", err)
@@ -195,7 +230,7 @@ func BuildAccountsDbAuto(
 		if incrAttempt > 0 {
 			// Re-discover incremental snapshot URL (sources may have changed)
 			mlog.Log.Infof("Incremental download failed, re-discovering sources (attempt %d/%d)...", incrAttempt+1, maxIncrRetries)
-			incrementalSnapshotPath, _, incrSlot, err = snapshotdl.GetIncrementalSnapshotURL(fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
+			incrementalSnapshotPath, _, incrSlot, err = snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
 			if err != nil {
 				mlog.Log.Errorf("Failed to re-discover incremental snapshot: %v", err)
 				continue
@@ -204,9 +239,27 @@ func BuildAccountsDbAuto(
 		}
 
 		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
-		incrementalManifestCopy, err := UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
+		var incrementalManifestCopy *SnapshotManifest
+		incrementalManifestCopy, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
 		if err != nil {
 			mlog.Log.Errorf("reading incremental snapshot manifest: %v", err)
+			continue
+		}
+		if incrementalManifestCopy.Bank == nil {
+			err = fmt.Errorf("incremental snapshot %s has invalid manifest (nil Bank)", incrementalSnapshotPath)
+			mlog.Log.Errorf("%v", err)
+			continue
+		}
+		if incrementalManifestCopy.Bank.Slot <= manifest.Bank.Slot {
+			err = fmt.Errorf("incremental snapshot slot %d must exceed full snapshot slot %d", incrementalManifestCopy.Bank.Slot, manifest.Bank.Slot)
+			mlog.Log.Errorf("%v", err)
+			continue
+		}
+		if incrementalManifestCopy.BankIncrementalSnapshotPersistence != nil &&
+			incrementalManifestCopy.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
+			err = fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
+				incrementalManifestCopy.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
+			mlog.Log.Errorf("%v", err)
 			continue
 		}
 		// Copy the manifest so the worker pool's pointer has the value.
@@ -224,29 +277,29 @@ func BuildAccountsDbAuto(
 				if err := os.MkdirAll(snapshotDownloadPath, 0o755); err != nil {
 					return nil, nil, fmt.Errorf("failed to create snapshot download directory %s: %w", snapshotDownloadPath, err)
 				}
-				// Extract filename from URL and create save path
-				urlParts := strings.Split(incrementalSnapshotPath, "/")
-				filename := urlParts[len(urlParts)-1]
+				filename := snapshotArchiveBaseName(incrementalSnapshotPath)
 				incrSavePath = filepath.Join(snapshotDownloadPath, filename)
 				mlog.Log.FileOnlyf("Will save incremental snapshot to %s while streaming", incrSavePath)
 			}
 		}
 
 		err = readTar(ctx, wg, incrementalSnapshotPath, pools, readTarOptions{
-			savePath:        incrSavePath,
-			isIncremental:   true,
-			statusCachePath: retainedStatusCachePath(accountsDbDir),
+			savePath:         incrSavePath,
+			isIncremental:    true,
+			statusCachePath:  retainedStatusCachePath(accountsDbDir),
+			manifest:         incrementalManifest,
+			fallbackManifest: manifest,
 		})
 		workerErr = waitForSnapshotWorkers(wg, pools)
 		if workerErr != nil {
 			return nil, nil, fmt.Errorf("processing incremental snapshot workers: %w", workerErr)
 		}
-		// Check if we should retry
-		if err == nil {
-			break // Success
+		// Do not retry a second incremental into already-dirty ShardLogger / appendVecDirs;
+		// fail out cleanly so caller resets AccountsDB dirs if falling back to another source.
+		if err != nil {
+			return nil, nil, fmt.Errorf("streaming incremental snapshot %s: %w", incrementalSnapshotPath, err)
 		}
-		// Download failed mid-way, will retry with re-discovery
-		mlog.Log.Errorf("Incremental download failed: %v", err)
+		break
 	}
 	if err != nil {
 		return nil, nil, err
@@ -262,15 +315,19 @@ func BuildAccountsDbAuto(
 	// Show indexing progress for shard flush
 	indexProgress := progress.NewIndexingProgress("Flush (shard logs)")
 	indexProgress.Start(numShards)
-	sl.CloseWithProgress(ctx, func(completed, total int) {
+	if err := sl.CloseWithProgress(ctx, func(completed, total int) {
 		indexProgress.Update(completed, total)
-	})
+	}); err != nil {
+		return nil, nil, fmt.Errorf("closing shard logger: %w", err)
+	}
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	index, err := ingestSSTFiles(indexDir, logsDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("initializing pebble from SST files: %w", err)
 	}
-	index.Close()
+	if err := index.Close(); err != nil {
+		return nil, nil, fmt.Errorf("closing pebble index: %w", err)
+	}
 
 	if err := waitAppendVecsSynced(); err != nil {
 		return nil, nil, err
@@ -294,9 +351,14 @@ func BuildAccountsDbAuto(
 		return nil, nil, err
 	}
 
+	if incrementalManifest.BankIncrementalSnapshotPersistence != nil &&
+		incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
+		return nil, nil, fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
+			incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
+	}
 	bankHashOutputFileName := filepath.Join(accountsDbDir, "bank_hash")
-	if err := os.WriteFile(bankHashOutputFileName, manifest.Bank.Hash[:], 0644); err != nil {
-		mlog.Log.Errorf("error writing bank hash=%x to file=%s: %s", manifest.Bank.Hash, bankHashOutputFileName, err)
+	if err := os.WriteFile(bankHashOutputFileName, incrementalManifest.Bank.Hash[:], 0644); err != nil {
+		mlog.Log.Errorf("error writing bank hash=%x to file=%s: %s", incrementalManifest.Bank.Hash, bankHashOutputFileName, err)
 		return nil, nil, err
 	}
 
@@ -321,9 +383,13 @@ func BuildAccountsDbAuto(
 		return nil, nil, err
 	}
 
-	rpcClient := rpcclient.NewRpcClient(rpcEndpoints[0])
-	latestSlot, err := rpcClient.GetSlot()
-	_, incrSlot = snapshotdl.ExtractIncrementalSnapshotSlots(incrementalSnapshotPath)
+	var latestSlot uint64
+	if refSlot, rerr := snapshotdl.GetReferenceSlot(snapCfg); rerr == nil && refSlot > 0 {
+		latestSlot = uint64(refSlot)
+	} else {
+		err = rerr
+	}
+	incrSlot = int(incrementalManifest.Bank.Slot)
 
 	if err != nil || latestSlot == 0 {
 		mlog.Log.Infof("Node currently at slot %d (unable to fetch chain tip)", incrSlot)
@@ -333,5 +399,9 @@ func BuildAccountsDbAuto(
 		mlog.Log.Infof("Node currently at slot %d, chain tip at slot %d", incrSlot, latestSlot)
 	}
 
+	if incrementalSnapshotPath != "" {
+		incrementalManifest.BootstrapFullSlot = manifest.Bank.Slot
+		incrementalManifest.BootstrapIncrementalPath = incrementalSnapshotPath
+	}
 	return accountsDb, incrementalManifest, nil
 }

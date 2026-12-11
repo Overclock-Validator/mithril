@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/pflag"
 )
@@ -126,6 +128,20 @@ func validateBacktestOptions() error {
 	}
 	if bt.txpar < 1 {
 		return fmt.Errorf("exec_workers / --txpar must be at least 1, got %d", bt.txpar)
+	}
+	mode := strings.ToLower(strings.TrimSpace(bt.snapshotEmitMode))
+	switch mode {
+	case "", "incr", "full", "both":
+	default:
+		return fmt.Errorf("invalid --snapshot-emit-mode %q (expected incr, full, or both)", bt.snapshotEmitMode)
+	}
+	switch strings.TrimSpace(bt.snapshotTiming) {
+	case "", replay.SnapshotTimingTandem, replay.SnapshotTimingStaggered, replay.SnapshotTimingUnthrottled:
+	default:
+		return fmt.Errorf("invalid --snapshot-timing %q (expected tandem, staggered, or unthrottled)", bt.snapshotTiming)
+	}
+	if bt.snapshotFullEveryFolds < 0 || bt.snapshotIncrEveryFolds < 0 || bt.snapshotThrottleMBps < 0 || bt.snapshotZstdConc < 0 || bt.snapshotReadWorkers < 0 {
+		return fmt.Errorf("snapshot export numeric flags must be non-negative")
 	}
 	return nil
 }

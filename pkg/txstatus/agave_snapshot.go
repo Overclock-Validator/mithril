@@ -3,8 +3,11 @@
 package txstatus
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
+	"sort"
 
 	"github.com/Overclock-Validator/mithril/pkg/wincode"
 )
@@ -203,4 +206,57 @@ func skipInstructionError(r *wincode.Reader) error {
 		}
 		return fmt.Errorf("unknown instruction error tag %d", tag)
 	}
+}
+
+// EncodeAgaveSnapshot encodes rooted status-cache deltas into Agave's wincode
+// SerdeBankSlotDelta format (snapshots/status_cache archive member).
+func EncodeAgaveSnapshot(deltas []SnapshotSlotDelta) ([]byte, error) {
+	sorted := make([]SnapshotSlotDelta, len(deltas))
+	copy(sorted, deltas)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Slot < sorted[j].Slot
+	})
+
+	estSize := 8
+	for _, d := range sorted {
+		estSize += 8 + 1 + 8
+		for _, s := range d.Statuses {
+			if s.KeyIndex > MaxCachedKeyIndex {
+				return nil, fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, s.KeyIndex, MaxCachedKeyIndex)
+			}
+			estSize += 32 + 8 + 8 + len(s.Keys)*(CachedKeySize+4)
+		}
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(estSize)
+	var b8 [8]byte
+	var b4 [4]byte
+
+	binary.LittleEndian.PutUint64(b8[:], uint64(len(sorted)))
+	buf.Write(b8[:])
+	for _, d := range sorted {
+		binary.LittleEndian.PutUint64(b8[:], d.Slot)
+		buf.Write(b8[:])
+		if d.IsRoot {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+		binary.LittleEndian.PutUint64(b8[:], uint64(len(d.Statuses)))
+		buf.Write(b8[:])
+		for _, s := range d.Statuses {
+			buf.Write(s.RecentBlockhash[:])
+			binary.LittleEndian.PutUint64(b8[:], s.KeyIndex)
+			buf.Write(b8[:])
+			binary.LittleEndian.PutUint64(b8[:], uint64(len(s.Keys)))
+			buf.Write(b8[:])
+			// b4 is reused as constant 0 = wincode Result::Ok(()) tag.
+			for i := range s.Keys {
+				buf.Write(s.Keys[i][:])
+				buf.Write(b4[:])
+			}
+		}
+	}
+	return buf.Bytes(), nil
 }

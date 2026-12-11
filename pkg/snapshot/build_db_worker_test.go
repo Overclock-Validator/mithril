@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
@@ -173,4 +174,63 @@ func testAppendVecDirs(t *testing.T, accountsDbDir string) *appendVecDirs {
 	require.NoError(t, err)
 	t.Cleanup(dirs.close)
 	return dirs
+}
+
+func TestTarBufPoolByteBudgetAndCancel(t *testing.T) {
+	pool := newTarBufPool(1024)
+	r1, err := pool.acquire(context.Background(), 600)
+	require.NoError(t, err)
+	r2, err := pool.acquire(context.Background(), 400)
+	require.NoError(t, err)
+
+	// Next 200 bytes exceeds 1024 cap and must block until r1/r2 releases or ctx cancels.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = pool.acquire(cancelCtx, 200)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	got := make(chan *tarBufRef, 1)
+	go func() {
+		r3, aerr := pool.acquire(context.Background(), 500)
+		require.NoError(t, aerr)
+		got <- r3
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	select {
+	case <-got:
+		t.Fatal("acquire exceeded pool byte budget")
+	default:
+	}
+
+	pool.put(r1)
+	r3 := <-got
+	pool.put(r2)
+	pool.put(r3)
+
+	pool.mu.Lock()
+	require.Zero(t, pool.inFlight)
+	pool.mu.Unlock()
+}
+
+func TestShardLoggerAbortReleasesWorkersAndFiles(t *testing.T) {
+	dir := t.TempDir()
+	sl := NewShardLogger(8, dir)
+	sl.EnqueueRequest(solana.PublicKey{1}, accountsdb.AccountIndexEntry{Slot: 1, FileId: 1, Offset: 0})
+	sl.Abort()
+	// Idempotent second Abort and verify every shard file handle was closed.
+	sl.Abort()
+	for _, s := range sl.shards {
+		require.True(t, s.fileClosed.Load())
+		require.Error(t, s.file.Close(), "shard FD should already be closed after Abort")
+	}
+
+	// Abort after CloseWithProgress must also remain an idempotent no-op.
+	sl2 := NewShardLogger(4, t.TempDir())
+	sl2.EnqueueRequest(solana.PublicKey{2}, accountsdb.AccountIndexEntry{Slot: 2, FileId: 2, Offset: 0})
+	require.NoError(t, sl2.CloseWithProgress(context.Background(), nil))
+	sl2.Abort()
+	for _, s := range sl2.shards {
+		require.True(t, s.fileClosed.Load())
+	}
 }

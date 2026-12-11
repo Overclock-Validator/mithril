@@ -2358,8 +2358,13 @@ func ReplayBlocks(
 	trackedStakeTotals = unrootedTailState.durableStakeTotals
 	defer func() { trackedStakeTotals = nil }()
 	var checkpointAfterCommit func(*state.TransactionStatusCheckpointRef) error
+	var onRootedFoldCommitted func(FoldCommitEvent)
 	if consensusOpts != nil {
 		checkpointAfterCommit = consensusOpts.TransactionStatusCheckpointAfterCommit
+		onRootedFoldCommitted = consensusOpts.OnRootedFoldCommitted
+	}
+	if onRootedFoldCommitted != nil {
+		unrootedTailState.retainSnapshotStatus = true
 	}
 	if hookErr := unrootedTailState.SetTransactionStatusCheckpointHooks(TransactionStatusCheckpointHooks{
 		// Pin the exact immutable view on replay. Sorting and encoding run
@@ -2504,6 +2509,18 @@ func ReplayBlocks(
 				delete(alpenglowForced, slot)
 				clearAlpenglowEvidence(mithrilState, slot)
 			}
+		}
+		if onRootedFoldCommitted != nil {
+			epochSnaps, statusSnap := unrootedTailState.takeSnapshotFoldMeta()
+			if statusSnap == nil && transactionStatuses != nil {
+				statusSnap, _ = transactionStatuses.CaptureSnapshotThrough(promotedThrough)
+			}
+			onRootedFoldCommitted(FoldCommitEvent{
+				ThroughSlot:    promotedThrough,
+				Context:        rootedCtx,
+				EpochStakes:    epochSnaps,
+				StatusSnapshot: statusSnap,
+			})
 		}
 	}
 

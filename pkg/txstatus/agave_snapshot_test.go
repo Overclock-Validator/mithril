@@ -214,3 +214,51 @@ func encU32(v uint32) []byte {
 func encU64(v uint64) []byte {
 	return binary.LittleEndian.AppendUint64(nil, v)
 }
+
+func TestEncodeAgaveSnapshotRoundTrip(t *testing.T) {
+	var bh1, bh2 [32]byte
+	bh1[0], bh2[31] = 0x11, 0x22
+	var k1, k2 [CachedKeySize]byte
+	k1[0], k2[CachedKeySize-1] = 0xaa, 0xbb
+
+	in := []SnapshotSlotDelta{
+		{
+			Slot:   200,
+			IsRoot: true,
+			Statuses: []SnapshotStatus{
+				{RecentBlockhash: bh2, KeyIndex: 5, Keys: [][CachedKeySize]byte{k2}},
+			},
+		},
+		{
+			Slot:   100,
+			IsRoot: true,
+			Statuses: []SnapshotStatus{
+				{RecentBlockhash: bh1, KeyIndex: 0, Keys: [][CachedKeySize]byte{k1, k2}},
+			},
+		},
+	}
+	raw, err := EncodeAgaveSnapshot(in)
+	if err != nil {
+		t.Fatalf("EncodeAgaveSnapshot: %v", err)
+	}
+	got, err := DecodeAgaveSnapshot(raw)
+	if err != nil {
+		t.Fatalf("DecodeAgaveSnapshot: %v", err)
+	}
+	if len(got) != 2 || got[0].Slot != 100 || got[1].Slot != 200 {
+		t.Fatalf("unexpected sorted round-trip deltas: %+v", got)
+	}
+	if len(got[0].Statuses) != 1 || got[0].Statuses[0].RecentBlockhash != bh1 || got[0].Statuses[0].KeyIndex != 0 || len(got[0].Statuses[0].Keys) != 2 {
+		t.Fatalf("unexpected slot 100 status: %+v", got[0].Statuses)
+	}
+	if got[0].Statuses[0].Keys[0] != k1 || got[0].Statuses[0].Keys[1] != k2 {
+		t.Fatalf("keys mismatch: %+v", got[0].Statuses[0].Keys)
+	}
+
+	if _, err := EncodeAgaveSnapshot([]SnapshotSlotDelta{{
+		Slot:     1,
+		Statuses: []SnapshotStatus{{KeyIndex: MaxCachedKeyIndex + 1}},
+	}}); err == nil {
+		t.Fatal("expected error for KeyIndex > MaxCachedKeyIndex")
+	}
+}

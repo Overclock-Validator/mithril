@@ -3,6 +3,7 @@ package configcmd
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/config"
 	"github.com/Overclock-Validator/mithril/pkg/tui"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
 var (
@@ -207,9 +209,9 @@ accounts = %q             # AccountsDB — put on the fastest NVMe
 shredstore = %q           # Received-shred storage
 snapshots = %q            # Downloaded full + incremental snapshots
 logs = %q                 # Log files (created if missing)
-fold_batch_slots = 128    # Rooted slots folded to disk per segment (32..512; larger = less NVMe wear, more RAM tail)
+fold_batch_slots = 125    # Rooted slots folded to disk per segment (32..512; 125 aligns 8 folds = 1,000-slot incremental cadence)
 index_wal = true          # Account-index Pebble WAL (keep true until soaked)
-rewind_horizon_batches = 64 # Fold batches of undo pointers kept actionable (~55 min of chain at K=128)
+rewind_horizon_batches = 64 # Fold batches of undo pointers kept actionable (~53 min of chain at K=125)
 
 # ── Network ──────────────────────────────────────────────────────────────
 [network]
@@ -257,6 +259,13 @@ min_incremental_speed_mbs = 2.0
 max_rtt_ms = 200               # Skip snapshot sources slower than this RTT (0 = disabled)
 verbose = false                # Verbose source-probe reporting
 # min_node_version = "0.3.0"   # Filter snapshot sources by node version (empty = no filter)
+
+# [snapshot.export]            # Fold-tandem full/incremental snapshot builder (or pass --snapshot-export)
+# enabled = false
+# full_interval_slots = 25000
+# incr_interval_slots = 1000
+# timing = "tandem"            # tandem | staggered | unthrottled
+# throttle_mbps = 400          # Raw payload cap (0 = unthrottled)
 
 # ── Execution verification ───────────────────────────────────────────────
 [verifier]
@@ -306,14 +315,12 @@ func runConfigSet(key, value string) {
 		os.Exit(1)
 	}
 
-	// Parse key into section and field (e.g., "storage.accounts" -> "storage", "accounts")
-	parts := strings.SplitN(key, ".", 2)
-	if len(parts) != 2 {
-		fmt.Printf("Error: Invalid key format. Use 'section.field' (e.g., 'storage.accounts')\n")
+	// Parse key into section and field (splitting at the last dot supports dotted subsections like "snapshot.export.enabled")
+	section, field, kerr := parseConfigKey(key)
+	if kerr != nil {
+		fmt.Printf("Error: %v\n", kerr)
 		os.Exit(1)
 	}
-	section := parts[0]
-	field := parts[1]
 
 	// Read the config file
 	content, err := os.ReadFile(configFile)
@@ -332,16 +339,14 @@ func runConfigSet(key, value string) {
 	quotedValue := formatTOMLValue(value)
 
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		// Check for section headers
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		// Check for section headers (ignoring inline # comments)
+		if hdr, isHdr := parseTOMLSectionHeader(line); isHdr {
 			// If we were in the target section and didn't find the key, add it
 			if inSection && !found {
 				result = append(result, fmt.Sprintf("%s = %s", field, quotedValue))
 				found = true
 			}
-			currentSection = strings.Trim(trimmed, "[]")
+			currentSection = hdr
 			inSection = (currentSection == section)
 		}
 
@@ -375,8 +380,7 @@ func runConfigSet(key, value string) {
 		// Check if we need to add the section
 		sectionExists := false
 		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == fmt.Sprintf("[%s]", section) {
+			if hdr, isHdr := parseTOMLSectionHeader(line); isHdr && hdr == section {
 				sectionExists = true
 				break
 			}
@@ -393,8 +397,7 @@ func runConfigSet(key, value string) {
 			var newResult []string
 			for _, line := range result {
 				newResult = append(newResult, line)
-				trimmed := strings.TrimSpace(line)
-				if trimmed == fmt.Sprintf("[%s]", section) {
+				if hdr, isHdr := parseTOMLSectionHeader(line); isHdr && hdr == section {
 					newResult = append(newResult, fmt.Sprintf("%s = %s", field, quotedValue))
 				}
 			}
@@ -412,32 +415,76 @@ func runConfigSet(key, value string) {
 	fmt.Printf("Set %s = %s\n", key, quotedValue)
 }
 
+var (
+	tomlBareKeySegRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	tomlDecimalIntRe = regexp.MustCompile(`^[+-]?(0|[1-9][0-9]*)$`)
+	tomlDecimalFltRe = regexp.MustCompile(`^[+-]?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+)
+
+func parseConfigKey(key string) (section, field string, err error) {
+	idx := strings.LastIndex(key, ".")
+	if idx <= 0 || idx >= len(key)-1 || strings.ContainsAny(key, "\n\r") {
+		return "", "", fmt.Errorf("Invalid key format %q. Use 'section.field' (e.g., 'storage.accounts' or 'snapshot.export.enabled')", key)
+	}
+	section = key[:idx]
+	field = key[idx+1:]
+	if !tomlBareKeySegRe.MatchString(field) {
+		return "", "", fmt.Errorf("Invalid TOML field %q", field)
+	}
+	for _, seg := range strings.Split(section, ".") {
+		if !tomlBareKeySegRe.MatchString(seg) {
+			return "", "", fmt.Errorf("Invalid TOML section segment %q in %q", seg, section)
+		}
+	}
+	return section, field, nil
+}
+
+func parseTOMLSectionHeader(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "[[") {
+		return "", false
+	}
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	if !strings.HasSuffix(trimmed, "]") {
+		return "", false
+	}
+	sec := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if sec == "" {
+		return "", false
+	}
+	return sec, true
+}
+
 // formatTOMLValue formats a value appropriately for TOML.
 // Returns the canonical form of the parsed value to prevent injection
 // via newlines or other control characters in the raw input.
 func formatTOMLValue(value string) string {
-	// Check if it's an integer — return the parsed number, not raw input
-	var n int
-	if _, err := fmt.Sscanf(value, "%d", &n); err == nil && fmt.Sprintf("%d", n) == strings.TrimSpace(value) {
-		return fmt.Sprintf("%d", n)
+	trimmed := strings.TrimSpace(value)
+	if strings.ContainsAny(value, "\n\r") {
+		return fmt.Sprintf("%q", value)
 	}
-	// Check if it's a float — return the parsed number, not raw input
-	var f float64
-	if _, err := fmt.Sscanf(value, "%f", &f); err == nil && !strings.ContainsAny(value, "\n\r") {
-		return strconv.FormatFloat(f, 'f', -1, 64)
+	if tomlDecimalIntRe.MatchString(trimmed) {
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return strconv.FormatInt(n, 10)
+		}
 	}
-
-	// Check if it's a boolean
-	if value == "true" || value == "false" {
-		return value
+	if tomlDecimalFltRe.MatchString(trimmed) {
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return trimmed
+		}
 	}
-
-	// Check if it's already an array (no newlines allowed)
-	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") && !strings.ContainsAny(value, "\n\r") {
-		return value
+	if trimmed == "true" || trimmed == "false" {
+		return trimmed
 	}
-
-	// Otherwise, quote it as a string (safe — %q escapes all control chars)
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		v := viper.New()
+		v.SetConfigType("toml")
+		if err := v.ReadConfig(strings.NewReader("k = " + trimmed)); err == nil && v.IsSet("k") {
+			return trimmed
+		}
+	}
 	return fmt.Sprintf("%q", value)
 }
 
@@ -449,14 +496,12 @@ func runConfigGet(key string) {
 		os.Exit(1)
 	}
 
-	// Parse key into section and field
-	parts := strings.SplitN(key, ".", 2)
-	if len(parts) != 2 {
-		fmt.Printf("Error: Invalid key format. Use 'section.field' (e.g., 'storage.accounts')\n")
+	// Parse key into section and field (splitting at the last dot supports dotted subsections)
+	section, field, kerr := parseConfigKey(key)
+	if kerr != nil {
+		fmt.Printf("Error: %v\n", kerr)
 		os.Exit(1)
 	}
-	section := parts[0]
-	field := parts[1]
 
 	// Read and scan the file
 	file, err := os.Open(configFile)
@@ -472,11 +517,10 @@ func runConfigGet(key string) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		trimmed := strings.TrimSpace(line)
 
-		// Check for section headers
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			currentSection = strings.Trim(trimmed, "[]")
+		// Check for section headers (ignoring inline # comments)
+		if hdr, isHdr := parseTOMLSectionHeader(line); isHdr {
+			currentSection = hdr
 			inSection = (currentSection == section)
 			continue
 		}

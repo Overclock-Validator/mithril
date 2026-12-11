@@ -117,16 +117,19 @@ func (parser *appendVecParser) parseNextAcct(pk *solana.PublicKey, a *AccountInd
 	return nil
 }
 
+const maxAppendVecAccountDataLen = 128 << 20
+
 func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
-	var err error
 	var hdrBytes [hdrLen]byte
-	_, err = buf.Read(hdrBytes[:])
-	if err != nil {
+	if _, err := io.ReadFull(buf, hdrBytes[:]); err != nil {
 		return err
 	}
 
 	acct.WriteVersion = binary.LittleEndian.Uint64(hdrBytes[:8])
 	acct.DataLen = binary.LittleEndian.Uint64(hdrBytes[8:16])
+	if acct.DataLen > maxAppendVecAccountDataLen {
+		return fmt.Errorf("appendvec account data length %d exceeds limit %d", acct.DataLen, maxAppendVecAccountDataLen)
+	}
 	copy(acct.Pubkey[:], hdrBytes[16:48])
 	acct.Lamports = binary.LittleEndian.Uint64(hdrBytes[48:56])
 	acct.RentEpoch = binary.LittleEndian.Uint64(hdrBytes[56:64])
@@ -136,8 +139,7 @@ func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
 	copy(acct.Hash[:], hdrBytes[104:136])
 
 	acct.Data = make([]byte, acct.DataLen)
-	_, err = buf.Read(acct.Data)
-
+	_, err := io.ReadFull(buf, acct.Data)
 	return err
 }
 

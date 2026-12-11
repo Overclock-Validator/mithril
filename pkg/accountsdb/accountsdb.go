@@ -93,12 +93,15 @@ type AccountsDb struct {
 	// compactInventory is the in-memory view of the accounts directory that
 	// compaction scans (nil = rebuild from the directory); compactPinCache holds
 	// pins computed from unchanged retained manifests. Both guarded by foldMu.
-	compactInventory      *compactionInventory
-	compactInventoryDrift uint64
-	compactPinCache       *compactionPinCache
-	compactCRCBuf         []byte // reused to stream retained manifests through their CRC
-	rewindPending         bool   // guarded by foldMu until lowered state is saved
-	rewindHooks           rewindTestHooks
+	compactInventory        *compactionInventory
+	compactInventoryDrift   uint64
+	compactPinCache         *compactionPinCache
+	compactCRCBuf           []byte         // reused to stream retained manifests through their CRC
+	snapshotPinnedFiles     map[uint64]int // refcounted fileIds pinned by active snapshot exports (guarded by foldMu)
+	snapshotPinnedFullSlots map[uint64]int // refcounted full-snapshot ThroughSlot pins blocking compaction on slot <= pinSlot (guarded by foldMu)
+	snapshotPinnedIncrBases map[uint64]int // refcounted incremental base slots protecting fold segments >= baseSlot from sparsification (guarded by foldMu)
+	rewindPending           bool           // guarded by foldMu until lowered state is saved
+	rewindHooks             rewindTestHooks
 }
 
 // silentLogger suppresses informational messages while retaining errors and fatal failures.

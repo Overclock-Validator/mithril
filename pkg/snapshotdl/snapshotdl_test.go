@@ -139,14 +139,19 @@ func TestNormalizeGenesisFullSnapshotsForRankingUsesSyntheticSlot(t *testing.T) 
 			HasInc:   true,
 			IncBase:  0,
 		},
+		{
+			RPC:      "http://split-mirror.example.com:8899",
+			FullURL:  "http://split-mirror.example.com:8899/snapshot-0-hash2.tar.zst",
+			FullSlot: 0,
+		},
 	}
 
 	normalized := normalizeGenesisFullSnapshotsForRanking(results)
-	if results[0].FullSlot != 0 {
-		t.Fatalf("original FullSlot mutated to %d", results[0].FullSlot)
+	if results[0].FullSlot != 0 || results[1].FullSlot != 0 {
+		t.Fatalf("original FullSlot mutated")
 	}
-	if normalized[0].FullSlot != 1 {
-		t.Fatalf("normalized FullSlot = %d, want synthetic slot 1", normalized[0].FullSlot)
+	if normalized[0].FullSlot != 1 || normalized[1].FullSlot != 1 {
+		t.Fatalf("normalized FullSlots = (%d, %d), want (1, 1)", normalized[0].FullSlot, normalized[1].FullSlot)
 	}
 }
 

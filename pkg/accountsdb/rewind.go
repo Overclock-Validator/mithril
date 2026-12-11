@@ -261,6 +261,10 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		if bySeq[seq] == nil {
 			return res, fmt.Errorf("accountsdb: rewind: fold manifest seq %d missing — cannot unwind past it (horizon GC'd?)", seq)
 		}
+		sm := bySeq[seq].manifest
+		if db.snapshotPinnedFiles[sm.FileId] > 0 || db.isSlotFullSnapshotPinnedLocked(sm.ThroughSlot) {
+			return res, fmt.Errorf("accountsdb: rewind: fold segment slot=%d fileId=%d is pinned by an active snapshot export", sm.ThroughSlot, sm.FileId)
+		}
 	}
 
 	// Step 1: park suffix manifests (ascending) so recovery treats the

@@ -112,7 +112,7 @@ name = "mithril"
     # fewer, larger writes (less NVMe wear: hot accounts written once per K
     # slots instead of once per slot) but more RAM for the unrooted tail and a
     # longer bounded re-execution window after a hard crash. Range 32..512.
-    fold_batch_slots = 128
+    fold_batch_slots = 125
 
     # Fold sooner when retained account versions reach this byte target (MiB).
     # Slot versions are indivisible, so the final slot may overshoot the target.
@@ -136,7 +136,7 @@ name = "mithril"
     # Within the horizon, --rewind-to-slot (or the automatic late-divergence
     # recovery) can restore durable state to any retained fold boundary without
     # re-bootstrapping from a snapshot. Also pins those batches' files against
-    # compaction. At K=128 slots/batch, 64 batches =~ 55 minutes of chain.
+    # compaction. At K=125 slots/batch, 64 batches =~ 53 minutes of chain.
     rewind_horizon_batches = 64
     # Byte-triggered smaller folds shorten the corresponding slot/time span.
 
@@ -919,7 +919,7 @@ name = "mithril"
     max_rtt_ms = 200
 
     # TCP connection timeout for pre-check (milliseconds)
-    tcp_timeout_ms = 1000
+    tcp_timeout_ms = 800
 
     # Minimum Solana version required (e.g., "0.3.0", empty = no filter).
     # Defaults to "0.3.0": the Alpenglow test cluster advertises Agave/Votor
@@ -951,7 +951,7 @@ name = "mithril"
     # -------------------------------------------------------------------------
 
     # Number of concurrent workers for node evaluation
-    worker_count = 100
+    worker_count = 256
 
     # -------------------------------------------------------------------------
     # Fallback Resilience
@@ -972,6 +972,36 @@ name = "mithril"
     # At 2 MB/s: ~8 minutes for 1GB (acceptable)
     # Set to 0 to disable speed filtering.
     min_incremental_speed_mbs = 2.0
+
+[snapshot.export]
+    # -------------------------------------------------------------------------
+    # Fold-Tandem Snapshot Export (Full & Incremental Archives)
+    # -------------------------------------------------------------------------
+    # Enable background Agave-compatible .tar.zst snapshot emission synchronized
+    # with AccountsDB fold commits. Aligns cleanly with 1,000-slot incrementals
+    # at fold_batch_slots = 125 (8 folds = 1,000 slots).
+    enabled = false
+
+    # Directory where generated snapshots are written (default: [storage].snapshots)
+    # output_dir = "/mnt/mithril-ledger/snapshots"
+
+    # Slot-interval schedule (recommended; resilient to early FoldMaxBytes folds)
+    full_interval_slots = 25000
+    incr_interval_slots = 1000
+
+    # Fold-count schedule (used if > 0; 0 disables fold-count trigger)
+    # full_every_folds = 0
+    # incr_every_folds = 0
+
+    # Timing strategy relative to folds: "tandem" (default), "staggered", or "unthrottled"
+    timing = "tandem"
+
+    # Max raw write throughput in MiB/s during export (0 = unthrottled)
+    throttle_mbps = 400
+
+    # Encoder/reader concurrency (0 = mode defaults: tandem c=2/rw=2 full, c=1 incr; unthrottled c=4/rw=4)
+    zstd_concurrency = 0
+    read_workers = 0
 
 # ============================================================================
 # [log] - Logging Configuration
