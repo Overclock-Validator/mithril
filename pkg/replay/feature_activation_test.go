@@ -19,7 +19,15 @@ import (
 )
 
 func TestSIMD0500ActivatesInBoundaryBank(t *testing.T) {
-	const slot = uint64(479952000)
+	testFeatureActivatesInBoundaryBank(t, features.DisableSbpfV0V1V2Deployment, "B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g", 479952000)
+}
+
+func TestSIMD0433ActivatesInBoundaryBank(t *testing.T) {
+	testFeatureActivatesInBoundaryBank(t, features.LoaderV3SetProgramDataToELFLength, "EhisBfVtGvEA8bVCVN5VMaYEaX6iTfoUrmcDi8LY7Kxy", 480384000)
+}
+
+func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate, featureKey string, slot uint64) {
+	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
@@ -29,11 +37,10 @@ func TestSIMD0500ActivatesInBoundaryBank(t *testing.T) {
 	db.InitCaches()
 
 	// Seed the on-chain address independently of the registered gate.
-	address := solana.MustPublicKeyFromBase58("B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g")
+	address := solana.MustPublicKeyFromBase58(featureKey)
 	pending := &accounts.Account{Key: address, Owner: a.FeatureAddr, Lamports: 1, Data: make([]byte, 9)}
 	seedDurableAccounts(t, db, []*accounts.Account{pending}, slot-1)
 	ctx := &ReplayCtx{}
-	gate := features.DisableSbpfV0V1V2Deployment
 
 	inactive, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
 	require.False(t, inactive.IsActive(gate))

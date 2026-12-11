@@ -2571,14 +2571,19 @@ func UpgradeableLoaderUpgrade(execCtx *ExecutionCtx, txCtx *TransactionCtx, inst
 	}
 	defer programData.Drop()
 
-	var programDataBalanceRequired uint64
-	minBalance := rent.MinimumBalance(uint64(len(programData.Data())))
-	programDataBalanceRequired = max(minBalance, 1)
-
-	if len(programData.Data()) < int(upgradeableLoaderSizeOfProgramData(bufferDataLen)) {
+	resizeProgramData := execCtx.Features.IsActive(features.LoaderV3SetProgramDataToELFLength)
+	programDataLen := uint64(len(programData.Data()))
+	dstEnd := upgradeableLoaderSizeOfProgramData(bufferDataLen)
+	if resizeProgramData {
+		programDataLen = dstEnd
+		if programDataLen > MaxPermittedDataLength {
+			return InstrErrInvalidAccountData
+		}
+	} else if programDataLen < dstEnd {
 		return InstrErrAccountDataTooSmall
 	}
 
+	programDataBalanceRequired := max(rent.MinimumBalance(programDataLen), 1)
 	if safemath.SaturatingAddU64(programData.Lamports(), bufferLamports) < programDataBalanceRequired {
 		return InstrErrInsufficientFunds
 	}
@@ -2630,6 +2635,12 @@ func UpgradeableLoaderUpgrade(execCtx *ExecutionCtx, txCtx *TransactionCtx, inst
 		return err
 	}
 
+	if resizeProgramData {
+		if err := programData.SetDataLength(programDataLen, execCtx.Features); err != nil {
+			return err
+		}
+	}
+
 	programDataNewState := &UpgradeableLoaderState{Type: UpgradeableLoaderStateTypeProgramData, ProgramData: UpgradeableLoaderStateProgramData{Slot: clock.Slot, UpgradeAuthorityAddress: &authorityKey}}
 	err = setUpgradeableLoaderAccountState(programData, programDataNewState, execCtx.Features)
 	if err != nil {
@@ -2637,7 +2648,6 @@ func UpgradeableLoaderUpgrade(execCtx *ExecutionCtx, txCtx *TransactionCtx, inst
 	}
 
 	programDataDataOffset := uint64(upgradeableLoaderSizeOfProgramDataMetaData)
-	dstEnd := safemath.SaturatingAddU64(programDataDataOffset, bufferDataLen)
 	if uint64(len(programData.Data())) < dstEnd {
 		return InstrErrAccountDataTooSmall
 	}

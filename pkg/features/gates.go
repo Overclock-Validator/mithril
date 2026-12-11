@@ -114,6 +114,7 @@ var ValidateChainedBlockId = newGate("ValidateChainedBlockId", "vcmrbYbiMVKaq1sn
 var DiscardUnexpectedDataCompleteShreds = newGate("DiscardUnexpectedDataCompleteShreds", "dcomRRWHXP1FVWPqi9Mm4oxJhF4ehC795SvAtUdA9os")
 var LoaderV3MinimumExtendProgramSize = newGate("LoaderV3MinimumExtendProgramSize", "YbbRLkvenrocjGPGyoQE4wjnvYzTgfsk38NFmcYK7a5")
 var LoaderV3ProgramDataSizeFloor = newGate("LoaderV3ProgramDataSizeFloor", "8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1")
+var LoaderV3SetProgramDataToELFLength = newGate("LoaderV3SetProgramDataToELFLength", "EhisBfVtGvEA8bVCVN5VMaYEaX6iTfoUrmcDi8LY7Kxy")
 var EnableSha512Syscall = newGate("EnableSha512Syscall", "s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh")
 
 var EnforceFixedFECSet = newGate("EnforceFixedFECSet", "fixfecLZYMfkGzwq6NJA11Yw6KYztzXiK9QcL3K78in")
@@ -145,4 +146,4 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	RelaxProgramdataAccountCheckMigration, ReplaceSplTokenWithPToken, CreateAccountAllowPrefund,
 	RemoveSimpleVoteFromCostModel, DisableZkElgamalProofProgram, ReenableZkElgamalProofProgram, AltBn128LittleEndian, EnableAltBn128G2Syscalls,
 	EnableBls12_381Syscall, UpgradeBpfStakeProgramToV5, DelayCommissionUpdates, ValidateChainedBlockId, DiscardUnexpectedDataCompleteShreds, LoaderV3MinimumExtendProgramSize,
-	LoaderV3ProgramDataSizeFloor, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize, RemoveInactiveStakes, RequireStaticNonceAccount}
+	LoaderV3ProgramDataSizeFloor, LoaderV3SetProgramDataToELFLength, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize, RemoveInactiveStakes, RequireStaticNonceAccount}
