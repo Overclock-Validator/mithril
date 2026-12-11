@@ -10,7 +10,6 @@ import (
 	"github.com/Overclock-Validator/solana-snapshot-finder-go/pkg/config"
 	"github.com/Overclock-Validator/solana-snapshot-finder-go/pkg/rpc"
 	"github.com/gagliardetto/solana-go"
-	solrpc "github.com/gagliardetto/solana-go/rpc"
 )
 
 // ValidateKnownValidators rejects an unusable source restriction before bootstrap.
@@ -25,7 +24,7 @@ func (sc SnapshotConfig) knownValidatorSet() (map[solana.PublicKey]struct{}, err
 	}
 	known := make(map[solana.PublicKey]struct{}, len(sc.KnownValidators))
 	for _, identity := range sc.KnownValidators {
-		pubkey, err := solana.PublicKeyFromBase58(identity)
+		pubkey, err := solana.PublicKeyFromBase58(strings.TrimSpace(identity))
 		if err != nil {
 			return nil, fmt.Errorf("invalid snapshot.known_validators identity %q: %w", identity, err)
 		}
@@ -45,77 +44,50 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 	if err != nil {
 		return nil, err
 	}
+	endpoints := uniqueRPCEndpoints(append([]string{preferredRPC}, cfg.RPCAddresses...)...)
 	if !sc.OnlyKnownRPC {
-		nodes := rpc.FetchClusterNodes(cfg, preferredRPC)
-		if len(nodes) == 0 {
-			return nil, fmt.Errorf("no rpc nodes available from cluster")
+		nodes, err := fetchClusterSnapshotNodes(ctx, endpoints, nil, false)
+		if err != nil {
+			mlog.Log.Warnf("Snapshot cluster discovery failed (%v); falling back to configured RPC endpoints", err)
 		}
 		nodes, added := addConfiguredSnapshotRPCNodes(nodes, preferredRPC, cfg.RPCAddresses)
 		if added > 0 {
 			mlog.Log.Infof("Added %d configured RPC endpoint(s) to snapshot probe candidates", added)
 		}
+		if len(nodes) == 0 {
+			if err != nil {
+				return nil, fmt.Errorf("no rpc nodes available from cluster: %w", err)
+			}
+			return nil, fmt.Errorf("no rpc nodes available from cluster")
+		}
 		return nodes, nil
 	}
 
-	endpoints := make([]string, 0, len(cfg.RPCAddresses)+1)
-	seen := make(map[string]bool)
-	for _, endpoint := range append([]string{preferredRPC}, cfg.RPCAddresses...) {
-		if endpoint != "" && !seen[endpoint] {
-			endpoints = append(endpoints, endpoint)
-			seen[endpoint] = true
-		}
+	nodes, lastErr := fetchClusterSnapshotNodes(ctx, endpoints, known, true)
+	seenAddr := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		seenAddr[n.Address] = struct{}{}
 	}
-	var lastErr error
-	for _, endpoint := range endpoints {
-		requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		client := solrpc.New(endpoint)
-		clusterNodes, err := client.GetClusterNodes(requestCtx)
-		cancel()
-		_ = client.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var nodes []rpc.RPCNode
-		for _, node := range clusterNodes {
-			if node == nil || node.RPC == nil || strings.TrimSpace(*node.RPC) == "" {
-				continue
-			}
-			if _, allowed := known[node.Pubkey]; !allowed {
-				continue
-			}
-			candidate := rpc.RPCNode{Address: *node.RPC}
-			if node.Version != nil {
-				candidate.Version = *node.Version
-			}
-			nodes = append(nodes, candidate)
-		}
-		if len(nodes) > 0 {
-			mlog.Log.Infof("Restricted snapshot discovery to %d known-validator RPC node(s)", len(nodes))
-			return nodes, nil
-		}
-	}
-	// Validators with minimal RPC expose getIdentity/getVersion but may omit
-	// getClusterNodes. Verify their configured endpoints directly before probing
-	// snapshots, retaining the exact URL (including scheme and path). Do not use
-	// addConfiguredSnapshotRPCNodes here: configuration alone is not membership
-	// in the known-validator allowlist, and its synthetic version bypasses the
-	// actual version filter.
-	var configuredNodes []rpc.RPCNode
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		node, err := configuredKnownValidatorRPCNode(ctx, endpoint, known)
-		if err != nil {
-			lastErr = err
+		if _, exists := seenAddr[endpoint]; exists {
 			continue
 		}
-		configuredNodes = append(configuredNodes, node)
+		node, err := configuredKnownValidatorRPCNode(ctx, endpoint, known)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			continue
+		}
+		nodes = append(nodes, node)
+		seenAddr[node.Address] = struct{}{}
 	}
-	if len(configuredNodes) > 0 {
-		mlog.Log.Infof("Restricted snapshot discovery to %d configured RPC node(s) with known-validator identities", len(configuredNodes))
-		return configuredNodes, nil
+	if len(nodes) > 0 {
+		mlog.Log.Infof("Restricted snapshot discovery to %d known-validator RPC node(s)", len(nodes))
+		return nodes, nil
 	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("no known-validator snapshot RPC nodes available: %w", lastErr)
@@ -126,24 +98,31 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 func configuredKnownValidatorRPCNode(ctx context.Context, endpoint string, known map[solana.PublicKey]struct{}) (rpc.RPCNode, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	client := solrpc.New(endpoint)
-	defer client.Close()
-	identity, err := client.GetIdentity(requestCtx)
-	if err != nil {
+	var identity struct {
+		Identity string `json:"identity"`
+	}
+	if err := callSolanaJSONRPC(requestCtx, endpoint, "getIdentity", &identity); err != nil {
 		return rpc.RPCNode{}, fmt.Errorf("verify configured snapshot RPC identity: %w", err)
 	}
-	if identity == nil {
+	idStr := strings.TrimSpace(identity.Identity)
+	if idStr == "" {
 		return rpc.RPCNode{}, fmt.Errorf("configured snapshot RPC returned no identity")
 	}
-	if _, allowed := known[identity.Identity]; !allowed {
-		return rpc.RPCNode{}, fmt.Errorf("configured snapshot RPC identity %s is not a known validator", identity.Identity)
-	}
-	version, err := client.GetVersion(requestCtx)
+	idPubkey, err := solana.PublicKeyFromBase58(idStr)
 	if err != nil {
+		return rpc.RPCNode{}, fmt.Errorf("invalid configured snapshot RPC identity %q: %w", idStr, err)
+	}
+	if _, allowed := known[idPubkey]; !allowed {
+		return rpc.RPCNode{}, fmt.Errorf("configured snapshot RPC identity %s is not a known validator", idPubkey)
+	}
+	var version struct {
+		SolanaCore string `json:"solana-core"`
+	}
+	if err := callSolanaJSONRPC(requestCtx, endpoint, "getVersion", &version); err != nil {
 		return rpc.RPCNode{}, fmt.Errorf("get known-validator snapshot RPC version: %w", err)
 	}
-	if version == nil || strings.TrimSpace(version.SolanaCore) == "" {
+	if strings.TrimSpace(version.SolanaCore) == "" {
 		return rpc.RPCNode{}, fmt.Errorf("known-validator snapshot RPC returned no version")
 	}
-	return rpc.RPCNode{Address: endpoint, Version: version.SolanaCore}, nil
+	return rpc.RPCNode{Address: endpoint, Version: strings.TrimSpace(version.SolanaCore)}, nil
 }

@@ -83,6 +83,7 @@ func (w *mlogLineWriter) logLine(line []byte) {
 // This is returned by GetSnapshotURLWithInfo for display purposes.
 type SnapshotInfo struct {
 	URL           string  // HTTP URL for streaming
+	SourceRPC     string  // Full source RPC URL preserving http:// or https:// scheme
 	Slot          int     // Full snapshot slot
 	ReferenceSlot int     // Current network slot (for calculating age)
 	NodeIP        string  // IP:port of the selected node
@@ -146,6 +147,10 @@ type SnapshotConfig struct {
 	// Download path (only used when MaxFullSnapshots > 0)
 	DownloadPath string
 
+	// PreferredFullSourceRPC overrides the RPC URL inferred from fullSnapshotURL
+	// when probing the full snapshot source first for a matching incremental.
+	PreferredFullSourceRPC string
+
 	// Fallback resilience
 	MaxSnapshotURLAttempts int // Number of ranked nodes to try when getting snapshot URLs (0 = try all)
 
@@ -174,7 +179,7 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		Stage1Concurrency: 0,    // Auto (number of CPU cores)
 
 		// Stage 2: Sustained speed test for top candidates
-		Stage2TopK:       8,   // Test top 8 from stage 1
+		Stage2TopK:       8,   // Test top 8 from stage 1 (2 full waves at conc=4)
 		Stage2WarmSec:    3,   // 3 second warmup (recommended for home internet, 1-2 for datacenter)
 		Stage2MeasureSec: 3,   // 3 second measurement (recommended for home internet, 1-2 for datacenter)
 		Stage2MinRatio:   0.6, // Collapse if speed drops below 60%
@@ -182,7 +187,7 @@ func DefaultSnapshotConfig() SnapshotConfig {
 
 		// Node filtering
 		MaxRTTMs:            200,     // 200ms max RTT
-		TCPTimeoutMs:        1000,    // 1 second TCP precheck
+		TCPTimeoutMs:        800,     // 800ms TCP precheck
 		MinNodeVersion:      "3.0.0", // Minimum Agave 3.0.0
 		AllowedNodeVersions: nil,     // Accept all versions >= minimum
 
@@ -198,7 +203,7 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		SafetyMarginSlots: 5000, // Warn if <5000 slots until expiration
 
 		// Workers
-		WorkerCount: 100, // Concurrent node evaluation workers
+		WorkerCount: 256, // Concurrent node evaluation workers
 
 		// Output
 		Verbose: false, // Quiet by default
@@ -428,17 +433,35 @@ func addConfiguredSnapshotRPCNodes(nodes []rpc.RPCNode, preferredRPC string, rpc
 	return nodes, added
 }
 
-func filterSnapshotNodeResults(results []rpc.NodeResult, blacklist snapshotNodeBlacklist) ([]rpc.NodeResult, int) {
-	if blacklist.empty() {
+func sameSnapshotHost(rpcAddr, rawURL string) bool {
+	if rawURL == "" {
+		return true
+	}
+	u1, err1 := url.Parse(normalizeHTTPBase(rpcAddr))
+	u2, err2 := url.Parse(rawURL)
+	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(u1.Hostname(), u2.Hostname())
+}
+
+func filterSnapshotNodeResults(results []rpc.NodeResult, blacklist snapshotNodeBlacklist, onlyKnownRPC bool) ([]rpc.NodeResult, int) {
+	if blacklist.empty() && !onlyKnownRPC {
 		return results, 0
 	}
 
 	filtered := make([]rpc.NodeResult, 0, len(results))
 	skipped := 0
 	for _, result := range results {
-		if blacklist.contains(result.RPC) {
+		if !blacklist.empty() && (blacklist.contains(result.RPC) || blacklist.contains(result.FullURL) || blacklist.contains(result.IncURL)) {
 			skipped++
 			continue
+		}
+		if onlyKnownRPC {
+			if !sameSnapshotHost(result.RPC, result.FullURL) || !sameSnapshotHost(result.RPC, result.IncURL) {
+				skipped++
+				continue
+			}
 		}
 		filtered = append(filtered, result)
 	}
@@ -672,11 +695,8 @@ func normalizeGenesisFullSnapshotsForRanking(results []rpc.NodeResult) []rpc.Nod
 	copy(normalized, results)
 	for i := range normalized {
 		r := &normalized[i]
-		if r.FullURL != "" && r.FullSlot == 0 && r.HasInc && r.IncBase == 0 {
-			// solana-snapshot-finder treats FullSlot <= 0 as "no full snapshot".
-			// Fresh test clusters can legitimately expose snapshot-0 plus a
-			// base-0 incremental. Use slot 1 only for ranking/freshness checks;
-			// the final URL probe still returns the real slot 0 to the builder.
+		if r.FullURL != "" && r.FullSlot == 0 {
+			// Normalize slot-0 full snapshots for legacy rankers that treat slot <= 0 as missing.
 			r.FullSlot = 1
 		}
 	}
@@ -697,174 +717,44 @@ func DownloadSnapshot(ctx context.Context, rpcEndpoints []string, path string) (
 	return DownloadSnapshotWithConfig(ctx, path, cfg)
 }
 
-// GetSnapshotURL discovers the best RPC node and returns the HTTP URL for streaming.
-// Returns: (httpURL, referenceSlot, snapshotSlot, error)
-//
-// This function:
-// 1. Gets the reference slot from the network
-// 2. Discovers available RPC nodes from the cluster
-// 3. Evaluates nodes for snapshot availability and download speed
-// 4. Returns HTTP URL from the fastest node (for streaming)
-//
-// The returned URL can be passed directly to snapshot processing functions
-// which will stream the data from HTTP (no disk download required).
-func GetSnapshotURL(ctx context.Context, snapCfg SnapshotConfig) (string, int, int, error) {
-	defer suppressStdlogOutput()()
-	cfg := snapCfg.toInternalConfig("")
-	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-
-	// Step 1: Get reference slot from multiple RPCs for reliability
+// selectFullSnapshotCandidates runs shared full-snapshot cluster discovery,
+// fast parallel probing, incremental-base freshness gating, and Stage 1+2 speed
+// ranking with automatic relaxed fallback.
+func selectFullSnapshotCandidates(
+	ctx context.Context,
+	snapCfg SnapshotConfig,
+	cfg config.Config,
+	blacklist snapshotNodeBlacklist,
+) (referenceSlot int, bestNodes []string, rankedNodes []rpc.RankedNode, stats *rpc.ProbeStats, sizeHints map[string]int64, err error) {
 	mlog.Log.Infof("Getting reference slot from RPC(s)...")
-	referenceSlot, preferredRPC, err := rpc.GetReferenceSlotFromMultiple(cfg.RPCAddresses)
+	var preferredRPC string
+	referenceSlot, preferredRPC, err = fetchClusterReferenceSlot(ctx, cfg.RPCAddresses)
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("error getting reference slot: %w", err)
-	}
-	mlog.Log.Infof("Reference slot: %d (from %s)", referenceSlot, preferredRPC)
-
-	// Step 2: Fetch cluster nodes
-	mlog.Log.Infof("Discovering RPC nodes from cluster...")
-	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
-	if err != nil {
-		return "", 0, 0, err
-	}
-	var skipped int
-	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)
-	logSnapshotBlacklist("discovered", skipped, len(nodes))
-	if len(nodes) == 0 {
-		return "", 0, 0, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
-	}
-	mlog.Log.Infof("Found %d potential snapshot sources", len(nodes))
-
-	// Step 3: Evaluate nodes with version tracking and statistics
-	mlog.Log.Infof("Evaluating nodes for snapshot availability and speed...")
-	results, stats := rpc.EvaluateNodesWithVersionsAndStats(nodes, cfg, referenceSlot)
-	results, skipped = filterSnapshotNodeResults(results, blacklist)
-	logSnapshotBlacklist("evaluated", skipped, len(results))
-
-	// Step 3.5: Filter to only full snapshots that have matching incrementals somewhere
-	results, _ = filterByIncrementalBaseMatch(results, referenceSlot, cfg.IncrementalThreshold)
-	rankingResults := normalizeGenesisFullSnapshotsForRanking(results)
-
-	// Step 4: Sort and select best nodes by download speed
-	// Note: This also populates filter pipeline stats in ProbeStats
-	bestNodes, _ := rpc.SortBestNodesWithStats(rankingResults, cfg, stats, referenceSlot)
-	if len(bestNodes) == 0 {
-		return "", 0, 0, fmt.Errorf("no suitable nodes found with snapshots")
-	}
-
-	// Print statistics if verbose mode (after filtering is complete)
-	if snapCfg.Verbose && stats != nil {
-		filterCfg := rpc.FilterConfig{
-			MaxRTTMs:        cfg.MaxRTTMs,
-			FullThreshold:   cfg.FullThreshold,
-			IncThreshold:    cfg.IncrementalThreshold,
-			MinVersion:      cfg.MinNodeVersion,
-			AllowedVersions: cfg.AllowedNodeVersions,
-		}
-		logProbeReport(stats, filterCfg)
-	}
-
-	// Step 5: Get snapshot URL from best nodes (with configurable fallback)
-	// NOTE: This fallback pattern is useful for resilience - if the #1 ranked node's
-	// HTTP endpoint is down or snapshot was deleted, we try the next best nodes.
-	// This pattern could be extracted to snapshot-finder library for reuse.
-	var snapshotURL string
-	var snapshotSlot int
-	var urlErr error
-
-	maxAttempts := snapCfg.MaxSnapshotURLAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = len(bestNodes) // 0 means try all available nodes
-	}
-
-	for i, nodeRPC := range bestNodes {
-		// Check for cancellation
-		if ctx.Err() != nil {
-			return "", 0, 0, ctx.Err()
-		}
-
-		if i >= maxAttempts {
-			break
-		}
-
-		if i > 0 {
-			// We're on a fallback attempt
-			mlog.Log.Infof("Trying fallback source #%d: %s", i+1, nodeRPC)
-		}
-
-		if snapCfg.Verbose {
-			mlog.Log.Infof("Getting snapshot URL from: %s (rank #%d)", nodeRPC, i+1)
-		}
-		urlInfo, err := snapshot.GetSnapshotURL(ctx, nodeRPC, "full")
-
-		if err == nil && urlInfo != nil {
-			snapshotURL = urlInfo.URL
-			snapshotSlot = urlInfo.Slot
-			break
-		}
-
-		if err != nil {
-			if snapCfg.Verbose {
-				mlog.Log.Infof("Failed to get snapshot URL from %s: %v. Trying next...", nodeRPC, err)
-			}
-			urlErr = err
-		} else {
-			if snapCfg.Verbose {
-				mlog.Log.Infof("GetSnapshotURL from %s returned nil. Trying next...", nodeRPC)
-			}
-		}
-	}
-
-	if snapshotURL == "" {
-		return "", 0, 0, fmt.Errorf("failed to get snapshot URL from any RPC node (tried %d nodes, last error: %v)", maxAttempts, urlErr)
-	}
-
-	return snapshotURL, referenceSlot, snapshotSlot, nil
-}
-
-// GetSnapshotURLWithInfo discovers the best RPC node and returns detailed info about the source.
-// Returns: (*SnapshotInfo, error)
-//
-// This is like GetSnapshotURL but returns a SnapshotInfo struct with additional
-// details useful for display (node IP, version, speed, age).
-func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*SnapshotInfo, error) {
-	defer suppressStdlogOutput()()
-	cfg := snapCfg.toInternalConfig("")
-	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-
-	// Step 1: Get reference slot from multiple RPCs for reliability
-	referenceSlot, preferredRPC, err := rpc.GetReferenceSlotFromMultiple(cfg.RPCAddresses)
-	if err != nil {
-		return nil, fmt.Errorf("error getting reference slot: %w", err)
+		return 0, nil, nil, nil, nil, fmt.Errorf("error getting reference slot: %w", err)
 	}
 	if snapCfg.Verbose {
 		mlog.Log.Infof("Reference slot: %d (from %s)", referenceSlot, preferredRPC)
 	}
 
-	// Step 2: Fetch cluster nodes
 	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, nil, nil, err
 	}
 	var skipped int
 	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)
 	logSnapshotBlacklist("discovered", skipped, len(nodes))
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
+		return 0, nil, nil, nil, nil, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
 	}
 
-	// Step 3: Evaluate nodes with version tracking and statistics
 	mlog.Log.Infof("Probing %d nodes for snapshot availability...", len(nodes))
-	results, stats := rpc.EvaluateNodesWithVersionsAndStats(nodes, cfg, referenceSlot)
-	results, skipped = filterSnapshotNodeResults(results, blacklist)
+	results, stats, sizeHints, unversionedStaticFull := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
+	results, skipped = filterSnapshotNodeResults(results, blacklist, snapCfg.OnlyKnownRPC)
 	logSnapshotBlacklist("evaluated", skipped, len(results))
+	rememberSnapshotPeers(snapCfg, results, 0)
 
-	// Step 3.5: Filter to only full snapshots that have matching incrementals somewhere
-	// This prevents selecting a fast full snapshot that has no compatible incrementals
 	results, incBaseStats := filterByIncrementalBaseMatch(results, referenceSlot, cfg.IncrementalThreshold)
-	rankingResults := normalizeGenesisFullSnapshotsForRanking(results)
 
-	// Print incremental base match stats
 	if incBaseStats.totalWithFull > 0 {
 		mlog.Log.Infof("Incremental base matching: %d/%d full snapshots have compatible incrementals (%d unique base slots)",
 			incBaseStats.afterIncBaseMatch, incBaseStats.totalWithFull, incBaseStats.matchingFullSlots)
@@ -874,10 +764,8 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 		}
 	}
 
-	// Step 4: Sort and select best nodes by download speed
-	// Note: This also populates filter pipeline stats in ProbeStats
 	mlog.Log.Infof("Testing download speeds (Stage 1 + Stage 2)...")
-	bestNodes, rankedNodes := rpc.SortBestNodesWithStats(rankingResults, cfg, stats, referenceSlot)
+	bestNodes, rankedNodes = rankFullNodesFast(ctx, results, cfg, stats, referenceSlot, sizeHints, unversionedStaticFull)
 	if len(bestNodes) == 0 {
 		logSnapshotProbeFilterSummary("strict", stats, cfg, incBaseStats)
 		relaxedCfg := relaxedSnapshotProbeConfig(cfg)
@@ -890,7 +778,7 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 				cfg.Stage1WarmKiB, cfg.Stage1Windows, cfg.Stage1WindowKiB,
 				relaxedCfg.Stage1WarmKiB, relaxedCfg.Stage1Windows, relaxedCfg.Stage1WindowKiB,
 				cfg.Stage2MinRatio, relaxedCfg.Stage2MinRatio)
-			bestNodes, rankedNodes = rpc.SortBestNodesWithStats(rankingResults, relaxedCfg, stats, referenceSlot)
+			bestNodes, rankedNodes = rankFullNodesFast(ctx, results, relaxedCfg, stats, referenceSlot, sizeHints, unversionedStaticFull)
 			if len(bestNodes) == 0 {
 				logSnapshotProbeFilterSummary("relaxed", stats, relaxedCfg, incBaseStats)
 			} else {
@@ -899,10 +787,9 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 		}
 	}
 	if len(bestNodes) == 0 {
-		return nil, fmt.Errorf("no suitable nodes found with snapshots (filters eliminated all candidates; see snapshot probe summary above)")
+		return 0, nil, nil, nil, nil, fmt.Errorf("no suitable nodes found with snapshots (filters eliminated all candidates; see snapshot probe summary above)")
 	}
 
-	// Print statistics report (after filtering is complete)
 	if stats != nil {
 		filterCfg := rpc.FilterConfig{
 			MaxRTTMs:        cfg.MaxRTTMs,
@@ -913,92 +800,116 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 		}
 		logProbeReport(stats, filterCfg)
 	}
+	return referenceSlot, bestNodes, rankedNodes, stats, sizeHints, nil
+}
 
-	// Step 5: Get snapshot URL from best nodes (with configurable fallback)
-	var snapshotURL string
-	var snapshotSlot int
-	var selectedNodeRPC string
-	var selectedSpeed float64
-	var selectedVersion string
-	var selectedRTT int
-	var urlErr error
+// GetSnapshotURL discovers the best RPC node and returns the HTTP URL for streaming.
+// Returns: (httpURL, referenceSlot, snapshotSlot, error)
+func GetSnapshotURL(ctx context.Context, snapCfg SnapshotConfig) (string, int, int, error) {
+	info, err := GetSnapshotURLWithInfo(ctx, snapCfg)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return info.URL, info.ReferenceSlot, info.Slot, nil
+}
+
+// GetSnapshotURLWithInfo discovers the best RPC node and returns detailed info about the source.
+func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*SnapshotInfo, error) {
+	candidates, err := GetSnapshotCandidatesWithInfo(ctx, snapCfg)
+	if err != nil {
+		return nil, err
+	}
+	return candidates[0], nil
+}
+
+// GetSnapshotCandidatesWithInfo discovers ranked full-snapshot sources in
+// priority order so callers can fall back to the next mirror if streaming
+// fails mid-archive.
+func GetSnapshotCandidatesWithInfo(ctx context.Context, snapCfg SnapshotConfig) ([]*SnapshotInfo, error) {
+	defer suppressStdlogOutput()()
+	cfg := snapCfg.toInternalConfig("")
+	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
+
+	referenceSlot, bestNodes, rankedNodes, _, _, err := selectFullSnapshotCandidates(ctx, snapCfg, cfg, blacklist)
+	if err != nil {
+		return nil, err
+	}
 
 	maxAttempts := snapCfg.MaxSnapshotURLAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = len(bestNodes)
 	}
 
+	var candidates []*SnapshotInfo
+	var urlErr error
+
 	for i, nodeRPC := range bestNodes {
-		// Check for cancellation
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-
 		if i >= maxAttempts {
 			break
 		}
-
-		if i > 0 {
-			mlog.Log.Infof("Trying fallback source #%d: %s", i+1, nodeRPC)
-		}
-
 		if snapCfg.Verbose {
 			mlog.Log.Infof("Getting snapshot URL from: %s (rank #%d)", nodeRPC, i+1)
 		}
-		urlInfo, err := snapshot.GetSnapshotURL(ctx, nodeRPC, "full")
 
-		if err == nil && urlInfo != nil {
-			// Find the speed, version, and RTT for this node from rankedNodes
-			for _, rn := range rankedNodes {
-				if rn.Result.RPC == nodeRPC {
-					// Use Stage 2 min speed if available, otherwise fall back to Stage 1 median
-					if rn.S2.MinMBs > 0 {
-						selectedSpeed = rn.S2.MinMBs
-					} else {
-						selectedSpeed = rn.S1.MedianMBs
-					}
-					selectedVersion = rn.Result.Version
-					selectedRTT = int(rn.Result.Latency) // Already in ms
-					break
+		var (
+			resolvedURL     string
+			slot            int
+			selectedSpeed   float64
+			selectedVersion string
+			selectedRTT     int
+		)
+		for _, rn := range rankedNodes {
+			if rn.Result.RPC == nodeRPC {
+				if matchedSlot, hasFull := fullSnapshotSlotForMatch(rn.Result); hasFull && rn.Result.FullURL != "" {
+					resolvedURL = rn.Result.FullURL
+					slot = int(matchedSlot)
 				}
+				if rn.S2.MinMBs > 0 {
+					selectedSpeed = rn.S2.MinMBs
+				} else {
+					selectedSpeed = rn.S1.MedianMBs
+				}
+				selectedVersion = rn.Result.Version
+				selectedRTT = int(rn.Result.Latency)
+				break
 			}
-			selectedNodeRPC = nodeRPC
-			snapshotURL = urlInfo.URL
-			snapshotSlot = urlInfo.Slot
-			break
+		}
+		if resolvedURL == "" {
+			var rerr error
+			resolvedURL, _, slot, _, rerr = resolveSnapshotKind(ctx, nodeRPC, "full")
+			if rerr != nil {
+				if snapCfg.Verbose {
+					mlog.Log.Infof("Failed to get snapshot URL from %s: %v. Trying next...", nodeRPC, rerr)
+				}
+				urlErr = rerr
+				continue
+			}
 		}
 
-		if err != nil {
-			if snapCfg.Verbose {
-				mlog.Log.Infof("Failed to get snapshot URL from %s: %v. Trying next...", nodeRPC, err)
-			}
-			urlErr = err
-		} else {
-			if snapCfg.Verbose {
-				mlog.Log.Infof("GetSnapshotURL from %s returned nil. Trying next...", nodeRPC)
-			}
+		nodeIP := nodeRPC
+		if idx := strings.Index(nodeIP, "://"); idx != -1 {
+			nodeIP = nodeIP[idx+3:]
 		}
+
+		candidates = append(candidates, &SnapshotInfo{
+			URL:           resolvedURL,
+			SourceRPC:     nodeRPC,
+			Slot:          slot,
+			ReferenceSlot: referenceSlot,
+			NodeIP:        nodeIP,
+			NodeVersion:   selectedVersion,
+			SpeedMBs:      selectedSpeed,
+			RTTMs:         selectedRTT,
+		})
 	}
 
-	if snapshotURL == "" {
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("failed to get snapshot URL from any RPC node (tried %d nodes, last error: %v)", maxAttempts, urlErr)
 	}
-
-	// Extract IP from RPC URL (e.g., "http://141.94.163.217:8899" -> "141.94.163.217:8899")
-	nodeIP := selectedNodeRPC
-	if idx := strings.Index(nodeIP, "://"); idx != -1 {
-		nodeIP = nodeIP[idx+3:]
-	}
-
-	return &SnapshotInfo{
-		URL:           snapshotURL,
-		Slot:          snapshotSlot,
-		ReferenceSlot: referenceSlot,
-		NodeIP:        nodeIP,
-		NodeVersion:   selectedVersion,
-		SpeedMBs:      selectedSpeed,
-		RTTMs:         selectedRTT,
-	}, nil
+	return candidates, nil
 }
 
 // GetReferenceSlot queries the configured RPCs for the current slot — the
@@ -1008,7 +919,7 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 // look "fresh" (negative age) and defeats the staleness gate entirely.
 func GetReferenceSlot(snapCfg SnapshotConfig) (int, error) {
 	cfg := snapCfg.toInternalConfig("")
-	referenceSlot, _, err := rpc.GetReferenceSlotFromMultiple(cfg.RPCAddresses)
+	referenceSlot, _, err := fetchClusterReferenceSlot(context.Background(), cfg.RPCAddresses)
 	if err != nil {
 		return 0, fmt.Errorf("error getting reference slot: %w", err)
 	}
@@ -1021,76 +932,26 @@ func DownloadSnapshotWithConfig(ctx context.Context, path string, snapCfg Snapsh
 	cfg := snapCfg.toInternalConfig(path)
 	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
 
-	// Step 1: Get reference slot from multiple RPCs for reliability
-	mlog.Log.Infof("Getting reference slot from RPC(s)...")
-	referenceSlot, preferredRPC, err := rpc.GetReferenceSlotFromMultiple(cfg.RPCAddresses)
-	if err != nil {
-		return "", 0, 0, fmt.Errorf("error getting reference slot: %w", err)
-	}
-	mlog.Log.Infof("Reference slot: %d (from %s)", referenceSlot, preferredRPC)
-
-	// Step 2: Fetch cluster nodes
-	mlog.Log.Infof("Discovering RPC nodes from cluster...")
-	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
+	referenceSlot, bestNodes, _, _, _, err := selectFullSnapshotCandidates(ctx, snapCfg, cfg, blacklist)
 	if err != nil {
 		return "", 0, 0, err
 	}
-	var skipped int
-	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)
-	logSnapshotBlacklist("discovered", skipped, len(nodes))
-	if len(nodes) == 0 {
-		return "", 0, 0, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
-	}
-	mlog.Log.Infof("Found %d potential snapshot sources", len(nodes))
 
-	// Step 3: Evaluate nodes with version tracking and statistics
-	mlog.Log.Infof("Evaluating nodes for snapshot availability and speed...")
-	results, stats := rpc.EvaluateNodesWithVersionsAndStats(nodes, cfg, referenceSlot)
-	results, skipped = filterSnapshotNodeResults(results, blacklist)
-	logSnapshotBlacklist("evaluated", skipped, len(results))
-
-	// Step 3.5: Filter to only full snapshots that have matching incrementals somewhere
-	results, _ = filterByIncrementalBaseMatch(results, referenceSlot, cfg.IncrementalThreshold)
-	rankingResults := normalizeGenesisFullSnapshotsForRanking(results)
-
-	// Step 4: Sort and select best nodes by download speed
-	// Note: This also populates filter pipeline stats in ProbeStats
-	bestNodes, _ := rpc.SortBestNodesWithStats(rankingResults, cfg, stats, referenceSlot)
-	if len(bestNodes) == 0 {
-		return "", 0, 0, fmt.Errorf("no suitable nodes found with snapshots")
-	}
-
-	// Print statistics if verbose mode (after filtering is complete)
-	if snapCfg.Verbose && stats != nil {
-		filterCfg := rpc.FilterConfig{
-			MaxRTTMs:        cfg.MaxRTTMs,
-			FullThreshold:   cfg.FullThreshold,
-			IncThreshold:    cfg.IncrementalThreshold,
-			MinVersion:      cfg.MinNodeVersion,
-			AllowedVersions: cfg.AllowedNodeVersions,
-		}
-		logProbeReport(stats, filterCfg)
-	}
-
-	// Step 5: Download snapshot from best nodes (with configurable fallback)
 	var finalPath string
 	var downloadErr error
 
 	maxAttempts := snapCfg.MaxSnapshotURLAttempts
 	if maxAttempts <= 0 {
-		maxAttempts = len(bestNodes) // 0 means try all available nodes
+		maxAttempts = len(bestNodes)
 	}
 
 	for i, nodeRPC := range bestNodes {
-		// Check for cancellation
 		if ctx.Err() != nil {
 			return "", 0, 0, ctx.Err()
 		}
-
 		if i >= maxAttempts {
 			break
 		}
-
 		if i > 0 {
 			mlog.Log.Infof("Trying fallback source #%d: %s", i+1, nodeRPC)
 		}
@@ -1104,12 +965,9 @@ func DownloadSnapshotWithConfig(ctx context.Context, path string, snapCfg Snapsh
 			mlog.Log.Infof("Successfully downloaded snapshot from %s in %s", nodeRPC, time.Since(downloadStart))
 			break
 		}
-
-		// Check if we were cancelled during download
 		if ctx.Err() != nil {
 			return "", 0, 0, ctx.Err()
 		}
-
 		if downloadErr != nil {
 			mlog.Log.Infof("Failed to download from %s: %v. Trying next...", nodeRPC, downloadErr)
 		} else {
@@ -1121,13 +979,10 @@ func DownloadSnapshotWithConfig(ctx context.Context, path string, snapCfg Snapsh
 		return "", 0, 0, fmt.Errorf("failed to download snapshot from any RPC node (tried %d nodes, last error: %v)", maxAttempts, downloadErr)
 	}
 
-	// Step 6: Extract slot from downloaded snapshot
 	snapshotSlot, err := snapshot.ExtractFullSnapshotSlot(finalPath)
 	if err != nil {
-		// Fallback to old parsing method for backward compatibility
 		snapshotSlot = extractFullSnapshotSlot(finalPath)
 	}
-
 	mlog.Log.Infof("Downloaded full snapshot: slot=%d, path=%s", snapshotSlot, finalPath)
 	return finalPath, referenceSlot, snapshotSlot, nil
 }
@@ -1145,35 +1000,76 @@ func DownloadIncrementalSnapshot(rpcEndpoints []string, path string, referenceSl
 	return DownloadIncrementalSnapshotWithConfig(path, referenceSlot, fullSnapshotSlot, cfg)
 }
 
-// DownloadIncrementalSnapshotWithConfig is like DownloadIncrementalSnapshot but accepts custom config
-func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullSnapshotSlot int, snapCfg SnapshotConfig) (string, int, int, error) {
-	defer suppressStdlogOutput()()
-	cfg := snapCfg.toInternalConfig(path)
-	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-	ctx := context.Background()
+// selectIncrementalSnapshotCandidates evaluates peers (trying the cached peer
+// subset from the initial cluster scan first, then falling back to full cluster
+// discovery) and ranks incremental mirrors by IncSlot freshness and IncURL
+// Range throughput without requiring FullSlot > 0 or slow Stage 2 burns.
+func selectIncrementalSnapshotCandidates(
+	ctx context.Context,
+	snapCfg SnapshotConfig,
+	cfg config.Config,
+	blacklist snapshotNodeBlacklist,
+	referenceSlot int,
+	fullSnapshotSlot int,
+) ([]rpc.RankedNode, error) {
+	probeCandidates := func(nodes []rpc.RPCNode) ([]rpc.RankedNode, int) {
+		nodes, _ = filterSnapshotRPCNodes(nodes, blacklist)
+		if len(nodes) == 0 {
+			return nil, 0
+		}
+		results, stats, sizeHints, _ := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
+		results, _ = filterSnapshotNodeResults(results, blacklist, snapCfg.OnlyKnownRPC)
+		if snapCfg.Verbose && stats != nil {
+			filterCfg := rpc.FilterConfig{
+				MaxRTTMs:        cfg.MaxRTTMs,
+				FullThreshold:   cfg.FullThreshold,
+				IncThreshold:    cfg.IncrementalThreshold,
+				MinVersion:      cfg.MinNodeVersion,
+				AllowedVersions: cfg.AllowedNodeVersions,
+			}
+			logProbeReport(stats, filterCfg)
+		}
+		var baseMatching []rpc.NodeResult
+		for _, r := range results {
+			if r.HasInc && r.IncBase == int64(fullSnapshotSlot) {
+				baseMatching = append(baseMatching, r)
+			}
+		}
+		if len(baseMatching) == 0 {
+			return nil, 0
+		}
+		ranked := rankIncrementalNodesFast(ctx, baseMatching, cfg, referenceSlot, snapCfg.MinIncrementalSpeedMBs, sizeHints)
+		return ranked, len(baseMatching)
+	}
 
-	mlog.Log.Infof("Searching for incremental snapshot matching full slot %d...", fullSnapshotSlot)
+	if cached := lookupCachedSnapshotPeers(snapCfg); len(cached) > 0 {
+		mlog.Log.Infof("Probing %d remembered cluster peers for incremental base %d...", len(cached), fullSnapshotSlot)
+		if ranked, matched := probeCandidates(cached); len(ranked) > 0 {
+			mlog.Log.Infof("Incremental peer cache hit: %d/%d peers match base slot %d", len(ranked), matched, fullSnapshotSlot)
+			return ranked, nil
+		}
+		mlog.Log.Infof("Cached peers had no qualifying incremental for base %d; falling back to full cluster scan...", fullSnapshotSlot)
+	}
 
-	// Step 1: Get cluster nodes (use first RPC as preferred)
 	preferredRPC := ""
 	if len(cfg.RPCAddresses) > 0 {
 		preferredRPC = cfg.RPCAddresses[0]
 	}
 	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
 	if err != nil {
-		return "", 0, 0, err
+		return nil, err
 	}
 	var skipped int
 	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)
 	logSnapshotBlacklist("discovered", skipped, len(nodes))
 	if len(nodes) == 0 {
-		return "", 0, 0, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
+		return nil, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
 	}
 
-	// Step 2: Evaluate nodes
-	results, stats := rpc.EvaluateNodesWithVersionsAndStats(nodes, cfg, referenceSlot)
-	results, skipped = filterSnapshotNodeResults(results, blacklist)
+	results, stats, sizeHints, _ := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
+	results, skipped = filterSnapshotNodeResults(results, blacklist, snapCfg.OnlyKnownRPC)
 	logSnapshotBlacklist("evaluated", skipped, len(results))
+	rememberSnapshotPeers(snapCfg, results, int64(fullSnapshotSlot))
 
 	if snapCfg.Verbose && stats != nil {
 		filterCfg := rpc.FilterConfig{
@@ -1186,82 +1082,73 @@ func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullS
 		logProbeReport(stats, filterCfg)
 	}
 
-	// Step 3: Filter to only nodes with matching incremental base slot FIRST
-	// This prevents threshold filtering from discarding nodes we need
-	var baseMatchingResults []rpc.NodeResult
+	var baseMatching []rpc.NodeResult
 	for _, r := range results {
 		if r.HasInc && r.IncBase == int64(fullSnapshotSlot) {
-			baseMatchingResults = append(baseMatchingResults, r)
+			baseMatching = append(baseMatching, r)
 		}
 	}
-
-	mlog.Log.Infof("Incremental base matching: %d nodes have base slot %d", len(baseMatchingResults), fullSnapshotSlot)
-
-	if len(baseMatchingResults) == 0 {
-		return "", 0, 0, fmt.Errorf("no nodes found with incremental base slot %d", fullSnapshotSlot)
+	mlog.Log.Infof("Incremental base matching: %d nodes have base slot %d", len(baseMatching), fullSnapshotSlot)
+	if len(baseMatching) == 0 {
+		return nil, fmt.Errorf("no nodes found with incremental base slot %d", fullSnapshotSlot)
 	}
 
-	// Step 3.5: Apply threshold filtering with two-pass approach
-	bestNodes, rankedNodes := rpc.SortBestRPCsFilteredBySlot(
-		baseMatchingResults, cfg, stats, int64(fullSnapshotSlot), referenceSlot)
-
-	// Pass 2: If no matches, relax incremental threshold
-	if len(bestNodes) == 0 && cfg.IncrementalThreshold > 0 {
-		relaxedThreshold := cfg.IncrementalThreshold * 2
-		mlog.Log.Infof("Pass 1 found no matches within threshold %d, trying relaxed threshold %d...",
-			cfg.IncrementalThreshold, relaxedThreshold)
-
-		relaxedCfg := cfg
-		relaxedCfg.IncrementalThreshold = relaxedThreshold
-		bestNodes, rankedNodes = rpc.SortBestRPCsFilteredBySlot(
-			baseMatchingResults, relaxedCfg, nil, int64(fullSnapshotSlot), referenceSlot)
+	ranked := rankIncrementalNodesFast(ctx, baseMatching, cfg, referenceSlot, snapCfg.MinIncrementalSpeedMBs, sizeHints)
+	if len(ranked) == 0 {
+		return nil, fmt.Errorf("no nodes found with incremental base slot %d within threshold (strict: %d, relaxed: %d)",
+			fullSnapshotSlot, cfg.IncrementalThreshold, cfg.IncrementalThreshold*2)
 	}
+	return ranked, nil
+}
 
-	if len(bestNodes) == 0 {
-		return "", 0, 0, fmt.Errorf("no nodes found with snapshots >= slot %d within threshold", fullSnapshotSlot)
-	}
+// DownloadIncrementalSnapshotWithConfig is like DownloadIncrementalSnapshot but accepts custom config
+func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullSnapshotSlot int, snapCfg SnapshotConfig) (string, int, int, error) {
+	defer suppressStdlogOutput()()
+	cfg := snapCfg.toInternalConfig(path)
+	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
+	ctx := context.Background()
 
-	mlog.Log.Infof("Found %d nodes with matching incremental", len(bestNodes))
+	mlog.Log.Infof("Searching for incremental snapshot matching full slot %d...", fullSnapshotSlot)
 
-	// Step 4: Use the new FindMatchingIncremental API
-	// This searches ranked nodes for an incremental that matches fullSnapshotSlot
-	mlog.Log.Infof("Searching for matching incremental snapshot...")
-	incrInfo, err := rpc.FindMatchingIncremental(rankedNodes, int64(fullSnapshotSlot), 5000)
+	rankedNodes, err := selectIncrementalSnapshotCandidates(ctx, snapCfg, cfg, blacklist, referenceSlot, fullSnapshotSlot)
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("failed to find matching incremental: %w", err)
+		return "", 0, 0, err
 	}
 
-	if incrInfo == nil {
-		return "", 0, 0, fmt.Errorf("no matching incremental snapshot found for base slot %d", fullSnapshotSlot)
+	maxAttempts := snapCfg.MaxSnapshotURLAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = len(rankedNodes)
 	}
+	var lastErr error
+	for i := 0; i < min(maxAttempts, len(rankedNodes)); i++ {
+		cand := rankedNodes[i].Result
+		if _, base, end, _, rerr := resolveSnapshotKind(ctx, cand.RPC, "incremental"); rerr != nil || base != fullSnapshotSlot {
+			if rerr != nil {
+				lastErr = rerr
+			} else {
+				lastErr = fmt.Errorf("base slot changed on %s (%d != %d)", cand.RPC, base, fullSnapshotSlot)
+			}
+			continue
+		} else {
+			mlog.Log.Infof("Downloading matching incremental on %s: base=%d, end=%d", cand.RPC, base, end)
+		}
+		downloadStart := time.Now()
+		finalPath, derr := snapshot.DownloadSnapshotWithContext(
+			ctx, cand.RPC, cfg, "incremental", referenceSlot, nil)
+		if derr != nil || finalPath == "" {
+			lastErr = derr
+			continue
+		}
+		mlog.Log.Infof("Downloaded incremental snapshot from %s in %s", cand.RPC, time.Since(downloadStart))
 
-	mlog.Log.Infof("Found matching incremental on %s: base=%d, end=%d",
-		incrInfo.NodeRPC, incrInfo.BaseSlot, incrInfo.EndSlot)
-
-	// Step 5: Download the incremental snapshot
-	downloadStart := time.Now()
-	finalPath, err := snapshot.DownloadSnapshotWithContext(
-		ctx, incrInfo.NodeRPC, cfg, "incremental", referenceSlot, nil)
-
-	if err != nil {
-		return "", 0, 0, fmt.Errorf("failed to download incremental from %s: %w", incrInfo.NodeRPC, err)
+		baseSlot, endSlot, serr := snapshot.ExtractIncrementalSnapshotSlots(finalPath)
+		if serr != nil {
+			baseSlot, endSlot = ExtractIncrementalSnapshotSlots(finalPath)
+		}
+		mlog.Log.Infof("Downloaded incremental snapshot: base=%d, end=%d, path=%s", baseSlot, endSlot, finalPath)
+		return finalPath, baseSlot, endSlot, nil
 	}
-
-	mlog.Log.Infof("Downloaded incremental snapshot from %s in %s", incrInfo.NodeRPC, time.Since(downloadStart))
-
-	// Step 6: Verify the downloaded snapshot matches expected slots
-	baseSlot, endSlot, err := snapshot.ExtractIncrementalSnapshotSlots(finalPath)
-	if err != nil {
-		// Fallback to old parsing
-		baseSlot, endSlot = ExtractIncrementalSnapshotSlots(finalPath)
-	}
-
-	if baseSlot != int(incrInfo.BaseSlot) {
-		mlog.Log.Infof("WARNING: Downloaded incremental has base slot %d, expected %d", baseSlot, incrInfo.BaseSlot)
-	}
-
-	mlog.Log.Infof("Downloaded incremental snapshot: base=%d, end=%d, path=%s", baseSlot, endSlot, finalPath)
-	return finalPath, baseSlot, endSlot, nil
+	return "", 0, 0, fmt.Errorf("failed to download incremental from any matching candidate (last error: %v)", lastErr)
 }
 
 // ExtractIncrementalSnapshotSlots extracts the base and end slots from an
@@ -1375,15 +1262,22 @@ func restrictToFreshestIncrementals(results []rpc.NodeResult, band int64) []rpc.
 //     b. Speed (faster downloads preferred when end slots are equal)
 //  4. Try multiple candidates for resilience (uses MaxSnapshotURLAttempts)
 func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSnapshotSlot int, snapCfg SnapshotConfig) (string, int, int, error) {
+	return GetIncrementalSnapshotURLFromSource(context.Background(), "", fullSnapshotURL, referenceSlot, fullSnapshotSlot, snapCfg)
+}
+
+// GetIncrementalSnapshotURLFromSource is like GetIncrementalSnapshotURL but honors
+// caller cancellation via ctx and allows specifying preferredSourceRPC when the
+// full snapshot is read from a local cache or redirect target.
+func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC string, fullSnapshotURL string, referenceSlot int, fullSnapshotSlot int, snapCfg SnapshotConfig) (string, int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer suppressStdlogOutput()()
 	cfg := snapCfg.toInternalConfig("")
 	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-	ctx := context.Background()
 
-	// Extract the source node RPC from the full snapshot URL
-	// Example: "http://node.example.com:8899/snapshot-123-abc.tar.zst" -> "http://node.example.com:8899"
-	var sourceNodeRPC string
-	if strings.HasPrefix(fullSnapshotURL, "http://") || strings.HasPrefix(fullSnapshotURL, "https://") {
+	sourceNodeRPC := strings.TrimSpace(preferredSourceRPC)
+	if sourceNodeRPC == "" && (strings.HasPrefix(fullSnapshotURL, "http://") || strings.HasPrefix(fullSnapshotURL, "https://")) {
 		parts := strings.Split(fullSnapshotURL, "/")
 		if len(parts) >= 3 {
 			sourceNodeRPC = strings.Join(parts[:3], "/") // protocol + // + host:port
@@ -1399,157 +1293,28 @@ func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSn
 		mlog.Log.Infof("Skipping same-source incremental check because %s is in snapshot.node_blacklist", sourceNodeRPC)
 	} else if sourceNodeRPC != "" {
 		mlog.Log.FileOnlyf("Checking same source for incremental (base slot %d): %s", fullSnapshotSlot, sourceNodeRPC)
-		urlInfo, err := snapshot.GetSnapshotURL(ctx, sourceNodeRPC, "incremental")
+		resolvedURL, baseSlot, endSlot, _, err := resolveSnapshotKind(ctx, sourceNodeRPC, "incremental")
 
-		if err == nil && urlInfo != nil && urlInfo.BaseSlot == fullSnapshotSlot {
-			// The shortcut only applies when the same-source incremental is
-			// near-tip fresh; otherwise a cluster survey is worth the extra
-			// seconds — incrementals are small, freshness beats convenience.
-			age := int64(referenceSlot) - int64(urlInfo.Slot)
+		if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot {
+			age := int64(referenceSlot) - int64(endSlot)
 			if referenceSlot > 0 && age > incrementalSameSourceFreshSlots {
 				mlog.Log.Infof("Same source incremental is %d slots behind tip (shortcut bar: %d). Surveying cluster for a fresher one...",
 					age, incrementalSameSourceFreshSlots)
 			} else {
 				mlog.Log.Infof("📸 Incremental snapshot source: %s (same as full, base=%d, end=%d, age=%d slots)",
-					sourceNodeRPC, urlInfo.BaseSlot, urlInfo.Slot, age)
-				return urlInfo.URL, urlInfo.BaseSlot, urlInfo.Slot, nil
+					sourceNodeRPC, baseSlot, endSlot, age)
+				return resolvedURL, baseSlot, endSlot, nil
 			}
 		} else {
 			mlog.Log.Infof("Same source unavailable for incremental. Searching cluster...")
 		}
 	}
 
-	// Step 2: Fallback - search all nodes for matching incremental
-	// For incrementals, we need to be more flexible: find ANY node with matching base slot,
-	// then prefer fresher incrementals (higher end slot) with reasonable speed
+	// Step 2: Search remembered healthy peers first, then cluster-wide if needed.
 	mlog.Log.Infof("Searching cluster for incremental snapshot matching full slot %d...", fullSnapshotSlot)
-
-	// Get cluster nodes (use first RPC as preferred)
-	preferredRPC := ""
-	if len(cfg.RPCAddresses) > 0 {
-		preferredRPC = cfg.RPCAddresses[0]
-	}
-	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
+	matchingNodes, err := selectIncrementalSnapshotCandidates(ctx, snapCfg, cfg, blacklist, referenceSlot, fullSnapshotSlot)
 	if err != nil {
 		return "", 0, 0, err
-	}
-	var skipped int
-	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)
-	logSnapshotBlacklist("discovered", skipped, len(nodes))
-	if len(nodes) == 0 {
-		return "", 0, 0, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
-	}
-
-	// Evaluate nodes
-	results, stats := rpc.EvaluateNodesWithVersionsAndStats(nodes, cfg, referenceSlot)
-	results, skipped = filterSnapshotNodeResults(results, blacklist)
-	logSnapshotBlacklist("evaluated", skipped, len(results))
-
-	if snapCfg.Verbose && stats != nil {
-		filterCfg := rpc.FilterConfig{
-			MaxRTTMs:        cfg.MaxRTTMs,
-			FullThreshold:   cfg.FullThreshold,
-			IncThreshold:    cfg.IncrementalThreshold,
-			MinVersion:      cfg.MinNodeVersion,
-			AllowedVersions: cfg.AllowedNodeVersions,
-		}
-		logProbeReport(stats, filterCfg)
-	}
-
-	// Step 2.1: Filter to only nodes with matching base slot FIRST (before threshold filtering)
-	// This prevents threshold filtering from discarding nodes we need
-	var baseMatchingResults []rpc.NodeResult
-	totalWithMatchingBase := 0
-	for _, r := range results {
-		if r.HasInc && r.IncBase == int64(fullSnapshotSlot) {
-			baseMatchingResults = append(baseMatchingResults, r)
-			totalWithMatchingBase++
-		}
-	}
-
-	mlog.Log.Infof("Incremental base matching: %d nodes have base slot %d", totalWithMatchingBase, fullSnapshotSlot)
-
-	if len(baseMatchingResults) == 0 {
-		return "", 0, 0, fmt.Errorf("no nodes found with incremental base slot %d", fullSnapshotSlot)
-	}
-
-	// Recency first: keep only candidates near the freshest available end,
-	// THEN let speed rank them. Applies to both threshold passes below.
-	baseMatchingResults = restrictToFreshestIncrementals(baseMatchingResults, incrementalFreshnessBandSlots)
-
-	// Step 2.2: Two-pass filtering - try strict threshold first, then relaxed
-	var matchingNodes []rpc.RankedNode
-
-	// Pass 1: Apply normal incremental threshold
-	_, rankedNodes := rpc.SortBestRPCsFilteredBySlot(
-		baseMatchingResults, cfg, stats, int64(fullSnapshotSlot), referenceSlot)
-	for _, node := range rankedNodes {
-		matchingNodes = append(matchingNodes, node)
-	}
-
-	// Pass 2: If no matches found, relax incremental threshold and retry
-	if len(matchingNodes) == 0 && cfg.IncrementalThreshold > 0 {
-		relaxedThreshold := cfg.IncrementalThreshold * 2
-		mlog.Log.Infof("Pass 1 found no matches within threshold %d, trying relaxed threshold %d...",
-			cfg.IncrementalThreshold, relaxedThreshold)
-
-		// Create a config with relaxed threshold
-		relaxedCfg := cfg
-		relaxedCfg.IncrementalThreshold = relaxedThreshold
-
-		_, rankedNodesRelaxed := rpc.SortBestRPCsFilteredBySlot(
-			baseMatchingResults, relaxedCfg, nil, int64(fullSnapshotSlot), referenceSlot)
-		for _, node := range rankedNodesRelaxed {
-			matchingNodes = append(matchingNodes, node)
-		}
-
-		if len(matchingNodes) > 0 {
-			mlog.Log.Infof("Pass 2 (relaxed threshold) found %d matching nodes", len(matchingNodes))
-		}
-	}
-
-	if len(matchingNodes) == 0 {
-		return "", 0, 0, fmt.Errorf("no nodes found with incremental base slot %d within threshold (strict: %d, relaxed: %d)",
-			fullSnapshotSlot, cfg.IncrementalThreshold, cfg.IncrementalThreshold*2)
-	}
-
-	// Filter out nodes that are too slow (incrementals are ~1GB, don't want 15min downloads)
-	if snapCfg.MinIncrementalSpeedMBs > 0 {
-		var fastEnoughNodes []rpc.RankedNode
-		for _, node := range matchingNodes {
-			if node.S1.MedianMBs >= snapCfg.MinIncrementalSpeedMBs {
-				fastEnoughNodes = append(fastEnoughNodes, node)
-			}
-		}
-		if len(fastEnoughNodes) > 0 {
-			matchingNodes = fastEnoughNodes
-			if snapCfg.Verbose {
-				mlog.Log.Infof("Filtered to %d nodes with speed >= %.1f MB/s",
-					len(matchingNodes), snapCfg.MinIncrementalSpeedMBs)
-			}
-		} else {
-			// No nodes meet speed requirement, continue with all matching nodes
-			if snapCfg.Verbose {
-				mlog.Log.Infof("No nodes meet minimum speed %.1f MB/s, using all %d matching nodes",
-					snapCfg.MinIncrementalSpeedMBs, len(matchingNodes))
-			}
-		}
-	}
-
-	// Sort by end slot descending (freshest first), then by speed
-	// Note: This sorts in-place
-	for i := 0; i < len(matchingNodes)-1; i++ {
-		for j := i + 1; j < len(matchingNodes); j++ {
-			// Sort by end slot descending
-			if matchingNodes[j].Result.IncSlot > matchingNodes[i].Result.IncSlot {
-				matchingNodes[i], matchingNodes[j] = matchingNodes[j], matchingNodes[i]
-			} else if matchingNodes[j].Result.IncSlot == matchingNodes[i].Result.IncSlot {
-				// If same end slot, prefer faster node
-				if matchingNodes[j].S1.MedianMBs > matchingNodes[i].S1.MedianMBs {
-					matchingNodes[i], matchingNodes[j] = matchingNodes[j], matchingNodes[i]
-				}
-			}
-		}
 	}
 
 	mlog.Log.Infof("Found %d nodes with matching base slot %d", len(matchingNodes), fullSnapshotSlot)
@@ -1562,10 +1327,9 @@ func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSn
 		}
 	}
 
-	// Try multiple candidates with matching base slot for resilience
 	maxAttempts := snapCfg.MaxSnapshotURLAttempts
 	if maxAttempts <= 0 {
-		maxAttempts = len(matchingNodes) // Try all if configured
+		maxAttempts = len(matchingNodes)
 	}
 
 	var incrURL string
@@ -1574,31 +1338,38 @@ func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSn
 	var urlErr error
 
 	for i := 0; i < min(maxAttempts, len(matchingNodes)); i++ {
+		if ctx.Err() != nil {
+			return "", 0, 0, ctx.Err()
+		}
 		node := matchingNodes[i]
-
 		if i > 0 {
 			mlog.Log.Infof("Trying fallback incremental source #%d: %s (end slot: %d)",
 				i+1, node.Result.RPC, node.Result.IncSlot)
 		}
-
 		if snapCfg.Verbose {
 			mlog.Log.Infof("Getting incremental URL from %s (base=%d, end=%d)",
 				node.Result.RPC, node.Result.IncBase, node.Result.IncSlot)
 		}
 
-		urlInfo, err := snapshot.GetSnapshotURL(ctx, node.Result.RPC, "incremental")
-		if err == nil && urlInfo != nil {
-			// Verify base slot still matches (could have changed since evaluation)
-			if urlInfo.BaseSlot == fullSnapshotSlot {
-				incrURL = urlInfo.URL
-				incrBaseSlot = urlInfo.BaseSlot
-				incrEndSlot = urlInfo.Slot
+		if node.Result.IncURL != "" && int(node.Result.IncBase) == fullSnapshotSlot && node.Result.IncSlot > 0 {
+			incrURL = node.Result.IncURL
+			incrBaseSlot = int(node.Result.IncBase)
+			incrEndSlot = int(node.Result.IncSlot)
+			selectedNode = node.Result.RPC
+			break
+		}
+
+		resolvedURL, baseSlot, endSlot, _, err := resolveSnapshotKind(ctx, node.Result.RPC, "incremental")
+		if err == nil && resolvedURL != "" {
+			if baseSlot == fullSnapshotSlot {
+				incrURL = resolvedURL
+				incrBaseSlot = baseSlot
+				incrEndSlot = endSlot
 				selectedNode = node.Result.RPC
 				break
 			}
 			if snapCfg.Verbose {
-				mlog.Log.Infof("Base slot mismatch: got %d, need %d. Trying next...",
-					urlInfo.BaseSlot, fullSnapshotSlot)
+				mlog.Log.Infof("Base slot mismatch: got %d, need %d. Trying next...", baseSlot, fullSnapshotSlot)
 			}
 		} else {
 			if snapCfg.Verbose {
@@ -1613,16 +1384,7 @@ func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSn
 			min(maxAttempts, len(matchingNodes)), urlErr)
 	}
 
-	// Always log the selected source
 	mlog.Log.Infof("📸 Incremental snapshot source: %s (base=%d, end=%d)",
 		selectedNode, incrBaseSlot, incrEndSlot)
 	return incrURL, incrBaseSlot, incrEndSlot, nil
-}
-
-// min returns the minimum of two integers
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -321,6 +323,13 @@ func BuildAccountsDbPaths(
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading snapshot manifest: %v", err)
 	}
+	if manifest.Bank == nil {
+		return nil, nil, fmt.Errorf("full snapshot manifest missing Bank section")
+	}
+	if manifest.BankIncrementalSnapshotPersistence != nil {
+		return nil, nil, fmt.Errorf("full snapshot %s unexpectedly contains BankIncrementalSnapshotPersistence (base slot %d)",
+			snapshotFile, manifest.BankIncrementalSnapshotPersistence.FullSlot)
+	}
 	mlog.Log.Infof("Parsed full snapshot manifest")
 	if OnFullSnapshotManifestParsed != nil {
 		OnFullSnapshotManifestParsed(manifest)
@@ -332,6 +341,17 @@ func BuildAccountsDbPaths(
 		incrementalManifest, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotFile, accountsDbDir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("reading incremental snapshot manifest: %v", err)
+		}
+		if incrementalManifest.Bank == nil {
+			return nil, nil, fmt.Errorf("incremental snapshot manifest missing Bank section")
+		}
+		if incrementalManifest.Bank.Slot <= manifest.Bank.Slot {
+			return nil, nil, fmt.Errorf("incremental snapshot slot %d must exceed full snapshot slot %d", incrementalManifest.Bank.Slot, manifest.Bank.Slot)
+		}
+		if incrementalManifest.BankIncrementalSnapshotPersistence != nil &&
+			incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
+			return nil, nil, fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
+				incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
 		}
 		mlog.Log.FileOnlyf("Parsed incremental snapshot manifest")
 		if OnIncrementalManifestParsed != nil {
@@ -359,6 +379,7 @@ func BuildAccountsDbPaths(
 	defer cleanupIndexWorkDir()
 	numShards := snapshotIndexShards()
 	sl := NewShardLogger(numShards, logsDir)
+	defer sl.Abort()
 
 	// Create stake pubkey collector for building stake index during appendvec processing
 	stakeCollector := &stakeIndexCollector{
@@ -369,7 +390,10 @@ func BuildAccountsDbPaths(
 	if err != nil {
 		return nil, nil, fmt.Errorf("initializing worker pools: %w", err)
 	}
-	defer pools.Release()
+	defer func() {
+		wg.Wait()
+		pools.Release()
+	}()
 
 	// Start progress display if provided
 	if dp != nil {
@@ -386,6 +410,7 @@ func BuildAccountsDbPaths(
 	err = readTar(ctx, wg, snapshotFile, pools, readTarOptions{
 		progress:        dp,
 		statusCachePath: retainedStatusCachePath(accountsDbDir),
+		manifest:        manifest,
 	})
 
 	// Wait for ALL worker tasks from full snapshot to complete before starting incremental
@@ -409,8 +434,12 @@ func BuildAccountsDbPaths(
 
 	// Process incremental snapshot (if provided)
 	if incrementalSnapshotFile != "" {
-		err = readTar(ctx, wg, incrementalSnapshotFile, pools,
-			readTarOptions{isIncremental: true, statusCachePath: retainedStatusCachePath(accountsDbDir)})
+		err = readTar(ctx, wg, incrementalSnapshotFile, pools, readTarOptions{
+			isIncremental:    true,
+			statusCachePath:  retainedStatusCachePath(accountsDbDir),
+			manifest:         incrementalManifest,
+			fallbackManifest: manifest,
+		})
 		// Wait for all incremental worker tasks to complete
 		workerErr = waitForSnapshotWorkers(wg, pools)
 		if err == nil {
@@ -444,7 +473,9 @@ func BuildAccountsDbPaths(
 	if err != nil {
 		return nil, nil, fmt.Errorf("initializing pebble from SST files: %w", err)
 	}
-	index.Close()
+	if err := index.Close(); err != nil {
+		return nil, nil, fmt.Errorf("closing pebble index: %w", err)
+	}
 
 	mlog.Log.Infof("Snapshot processed in %s.", fmtDuration(time.Since(start)))
 
@@ -470,9 +501,21 @@ func BuildAccountsDbPaths(
 		return nil, nil, err
 	}
 
+	if incrementalManifest != nil {
+		if incrementalManifest.BankIncrementalSnapshotPersistence != nil &&
+			incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot > 0 &&
+			incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
+			return nil, nil, fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
+				incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
+		}
+	}
+	activeManifest := manifest
+	if incrementalManifest != nil {
+		activeManifest = incrementalManifest
+	}
 	bankHashOutputFileName := filepath.Join(accountsDbDir, "bank_hash")
-	if err := os.WriteFile(bankHashOutputFileName, manifest.Bank.Hash[:], 0644); err != nil {
-		mlog.Log.Errorf("error writing bank hash=%x to file=%s: %s", manifest.Bank.Hash, bankHashOutputFileName, err)
+	if err := os.WriteFile(bankHashOutputFileName, activeManifest.Bank.Hash[:], 0644); err != nil {
+		mlog.Log.Errorf("error writing bank hash=%x to file=%s: %s", activeManifest.Bank.Hash, bankHashOutputFileName, err)
 		return nil, nil, err
 	}
 
@@ -498,6 +541,8 @@ func BuildAccountsDbPaths(
 	}
 
 	if incrementalManifest != nil {
+		incrementalManifest.BootstrapFullSlot = manifest.Bank.Slot
+		incrementalManifest.BootstrapIncrementalPath = incrementalSnapshotFile
 		return accountsDb, incrementalManifest, nil
 	} else {
 		return accountsDb, manifest, nil
@@ -519,32 +564,140 @@ type readTarOptions struct {
 	// Atomically retain the raw snapshots/status_cache member here. A
 	// successfully consumed incremental archive replaces the full seed.
 	statusCachePath string
+	// Manifests used to reject unmanifested / undersized huge entries before buffer allocation.
+	manifest         *SnapshotManifest
+	fallbackManifest *SnapshotManifest
+}
+
+const (
+	maxPooledTarBufBytes = 16 << 20
+	maxLiveTarBufBytes   = int64(4 << 30)
+)
+
+type tarBufRef struct {
+	buf    *[]byte
+	leased int64
 }
 
 // tarBufPool recycles the byte buffers that appendvec data is read into, saving
-// ~420k allocations totalling ~470 GB. A buffer returns to the pool once the index
-// builder is done reading it. Owned by snapshotWorkerPools so it may be GCed after
-// snapshot unpacking.
-type tarBufPool struct{ sync.Pool }
-
-func newTarBufPool() *tarBufPool {
-	return &tarBufPool{Pool: sync.Pool{New: func() any { b := []byte(nil); return &b }}}
+// ~420k allocations totalling ~470 GB, while bounding total live in-flight bytes
+// so malicious huge tar entries cannot trigger unbounded concurrent allocations.
+type tarBufPool struct {
+	pool     sync.Pool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	inFlight int64
+	maxBytes int64
 }
 
-func (p *tarBufPool) get(size int) *[]byte {
-	bp := p.Get().(*[]byte)
+func newTarBufPool(maxBytes int64) *tarBufPool {
+	if maxBytes <= 0 {
+		maxBytes = maxLiveTarBufBytes
+	}
+	p := &tarBufPool{
+		pool:     sync.Pool{New: func() any { b := []byte(nil); return &b }},
+		maxBytes: maxBytes,
+	}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+func (p *tarBufPool) acquire(ctx context.Context, size int) (*tarBufRef, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("invalid negative tar buffer size %d", size)
+	}
+	lease := int64(size)
+	if lease > p.maxBytes {
+		return nil, fmt.Errorf("tar buffer request %d exceeds in-flight cap %d", lease, p.maxBytes)
+	}
+	var stopCancel func() bool
+	if ctx != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+		})
+	}
+	p.mu.Lock()
+	for p.inFlight+lease > p.maxBytes {
+		if ctx != nil && ctx.Err() != nil {
+			err := ctx.Err()
+			p.mu.Unlock()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			return nil, err
+		}
+		p.cond.Wait()
+	}
+	p.inFlight += lease
+	p.mu.Unlock()
+	if stopCancel != nil {
+		stopCancel()
+	}
+
+	bp := p.pool.Get().(*[]byte)
 	if cap(*bp) < size {
 		*bp = make([]byte, size)
 	} else {
 		*bp = (*bp)[:size]
 	}
-	return bp
+	return &tarBufRef{buf: bp, leased: lease}, nil
 }
 
-func (p *tarBufPool) put(bp *[]byte) {
-	if bp != nil {
-		p.Put(bp)
+func (p *tarBufPool) put(ref *tarBufRef) {
+	if ref == nil {
+		return
 	}
+	if ref.buf != nil && cap(*ref.buf) <= maxPooledTarBufBytes {
+		p.pool.Put(ref.buf)
+	}
+	lease := ref.leased
+	ref.buf = nil
+	ref.leased = 0
+	if lease > 0 {
+		p.mu.Lock()
+		p.inFlight -= lease
+		if p.inFlight < 0 {
+			p.inFlight = 0
+		}
+		p.cond.Broadcast()
+		p.mu.Unlock()
+	}
+}
+
+func validateAppendVecSizeAgainstManifest(header *tar.Header, opts readTarOptions) error {
+	if opts.manifest == nil || opts.manifest.AccountsDb == nil || len(opts.manifest.AccountsDb.Storages) == 0 {
+		return nil
+	}
+	cleanName := filepath.Clean(header.Name)
+	if filepath.IsAbs(header.Name) || !strings.HasPrefix(cleanName, "accounts/") || strings.Count(cleanName, "/") != 1 {
+		return fmt.Errorf("invalid path in tar archive: %s", header.Name)
+	}
+	parts := strings.SplitN(filepath.Base(cleanName), ".", 3)
+	if len(parts) != 2 {
+		return fmt.Errorf("failed to parse appendvec filename=%s", header.Name)
+	}
+	slot, sErr := strconv.ParseUint(parts[0], 10, 64)
+	origFileId, fErr := strconv.ParseUint(parts[1], 10, 64)
+	if sErr != nil || fErr != nil {
+		return fmt.Errorf("failed to parse appendvec filename=%s", header.Name)
+	}
+	for _, m := range []*SnapshotManifest{opts.manifest, opts.fallbackManifest} {
+		if m == nil || m.AccountsDb == nil {
+			continue
+		}
+		for _, av := range m.AccountsDb.Storages[slot].AcctVecs {
+			if av.Id == origFileId {
+				if uint64(header.Size) < av.FileSize {
+					return fmt.Errorf("appendvec slot=%d file_id=%d is %d bytes, shorter than manifest size %d",
+						slot, origFileId, header.Size, av.FileSize)
+				}
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("manifest has no storage entry for appendvec slot=%d file_id=%d", slot, origFileId)
 }
 
 func readTar(
@@ -562,7 +715,12 @@ func readTar(
 	if err != nil {
 		return err
 	}
-	defer closer.Close()
+	closeStream := sync.OnceFunc(func() {
+		if closer != nil {
+			_ = closer.Close()
+		}
+	})
+	defer closeStream()
 
 	// Set up download progress callback
 	if dp != nil {
@@ -574,8 +732,9 @@ func readTar(
 		})
 	}
 
-	// cleanupPartial removes the .partial download file on error/cancellation
+	// cleanupPartial flushes/closes the stream before removing .partial.
 	cleanupPartial := func(reason string) {
+		closeStream()
 		if savePath != "" {
 			mlog.Log.Infof("Cleaning up partial download (%s)", reason)
 			CleanupPartialDownload(savePath)
@@ -618,18 +777,35 @@ func readTar(
 		if !isAppendVec(header.Name) {
 			continue
 		}
+		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA && header.Typeflag != 0 {
+			cleanupPartial("unexpected tar entry type")
+			return fmt.Errorf("unexpected tar entry type %d for appendvec %s", header.Typeflag, header.Name)
+		}
 
 		if pools == nil {
 			cleanupPartial("worker pool unavailable")
 			return fmt.Errorf("snapshot archive contains appendvec %q but no worker pool is available", header.Name)
 		}
+		const maxAppendVecTarBytes = int64(4 << 30)
+		if header.Size < 0 || header.Size > maxAppendVecTarBytes {
+			cleanupPartial("invalid tar entry size")
+			return fmt.Errorf("invalid tar entry size %d for %s (max %d)", header.Size, header.Name, maxAppendVecTarBytes)
+		}
+		if verr := validateAppendVecSizeAgainstManifest(header, options); verr != nil {
+			cleanupPartial("invalid appendvec tar header")
+			return verr
+		}
 		bufs := pools.tarBufs
-		bp := bufs.get(int(header.Size))
-		_, err = io.ReadFull(tarReader, *bp)
+		bufRef, err := bufs.acquire(ctx, int(header.Size))
+		if err != nil {
+			cleanupPartial("tar buffer acquire aborted")
+			return err
+		}
+		_, err = io.ReadFull(tarReader, *bufRef.buf)
 		if err != nil {
 			mlog.Log.Errorf("err reading tar entry data: %s\n", err)
 			cleanupPartial("read error")
-			bufs.put(bp)
+			bufs.put(bufRef)
 			return err
 		}
 		statsd.Count(statsd.SnapshotTarBytesRead, header.Size, nil)
@@ -639,11 +815,11 @@ func readTar(
 			dp.Extract.Add(header.Size)
 		}
 
-		task := appendVecCopyingTask{Buf: *bp, BufRef: bp, Filename: header.Name, FromIncrementalSnapshot: options.isIncremental}
+		task := appendVecCopyingTask{Buf: *bufRef.buf, BufRef: bufRef, Filename: header.Name, FromIncrementalSnapshot: options.isIncremental}
 		err = invokeSnapshotTask(wg, pools.appendVecCopying, task)
 		if err != nil {
 			mlog.Log.Errorf("error calling appendVecCopyingPool.Invoke: %v", err)
-			bufs.put(bp)
+			bufs.put(bufRef)
 			cleanupPartial("pool error")
 			return err
 		}
@@ -660,7 +836,8 @@ func readTar(
 		return err
 	}
 
-	// Successfully processed the entire tar — finalize by renaming from .partial
+	// Flush and close stream (including buffered .partial file) before atomic rename.
+	closeStream()
 	if err := FinalizePartialDownload(savePath); err != nil {
 		mlog.Log.Errorf("Failed to finalize snapshot download: %v", err)
 		// Don't return error — the snapshot was processed successfully,
@@ -676,6 +853,7 @@ type snapshotWorkerPools struct {
 	indexEntryCommitter *ants.PoolWithFunc
 	errors              *snapshotWorkerErrors
 	tarBufs             *tarBufPool
+	pageFlusher         *appendVecPageFlusher
 }
 
 type snapshotWorkerErrors struct {
@@ -716,6 +894,11 @@ func (p *snapshotWorkerPools) Err() error {
 
 func waitForSnapshotWorkers(wg *sync.WaitGroup, pools *snapshotWorkerPools) error {
 	wg.Wait()
+	if pools != nil && pools.pageFlusher != nil {
+		if err := pools.pageFlusher.Wait(); err != nil {
+			return err
+		}
+	}
 	return pools.Err()
 }
 
@@ -779,7 +962,7 @@ func initWorkerPools(
 	indexEntryBuilderWorkers := snapshotIndexEntryBuilderWorkers()
 	appendVecCopyingWorkers := snapshotAppendVecCopyingWorkers()
 	workerErrors := &snapshotWorkerErrors{}
-	tarBufs := newTarBufPool()
+	tarBufs := newTarBufPool(maxLiveTarBufBytes)
 
 	indexEntryCommitterPool, err := ants.NewPoolWithFunc(indexEntryCommitterWorkers, func(i any) {
 		tasks := indexEntryCommitterInProgress.Add(1)
@@ -839,6 +1022,15 @@ func initWorkerPools(
 		return nil, err
 	}
 
+	pageFlusher := newAppendVecPageFlusher()
+	type slotFileKey struct {
+		slot   uint64
+		fileId uint64
+	}
+	var seenMu sync.Mutex
+	seenMembers := make(map[slotFileKey]struct{})
+	seenPaths := make(map[string]struct{})
+
 	appendVecCopyingPool, err := ants.NewPoolWithFunc(appendVecCopyingWorkers, func(i any) {
 		tasks := appendVecCopyingInProgress.Add(1)
 		statsd.Gauge(statsd.SnapshotWorkerPoolUtilization, float64(tasks)/float64(appendVecCopyingWorkers), []string{"append_vec_copying"})
@@ -864,19 +1056,26 @@ func initWorkerPools(
 			workerErrors.Record(fmt.Errorf("invalid path in tar archive: %s", filename))
 			return
 		}
-		var slot, origFileId uint64
-		if n, err := fmt.Sscanf(filepath.Base(filename), "%d.%d", &slot, &origFileId); n != 2 || err != nil {
-			workerErrors.Record(fmt.Errorf("failed to parse appendvec filename=%s: %v", filename, err))
+		parts := strings.SplitN(filepath.Base(cleanName), ".", 3)
+		if len(parts) != 2 {
+			workerErrors.Record(fmt.Errorf("failed to parse appendvec filename=%s", filename))
+			return
+		}
+		slot, sErr := strconv.ParseUint(parts[0], 10, 64)
+		origFileId, fErr := strconv.ParseUint(parts[1], 10, 64)
+		if sErr != nil || fErr != nil {
+			workerErrors.Record(fmt.Errorf("failed to parse appendvec filename=%s", filename))
 			return
 		}
 
 		// find the relevant appendvec storage info. use the info from the incremental
 		// snapshot manifest if this account entry is from the incremental snapshot.
 		var fileSize uint64
+		var fileSizeFound bool
 		var usedIncrementalSnapshotVal bool
 		sourceManifest := manifest
 		if task.FromIncrementalSnapshot {
-			if incrementalManifest == nil {
+			if incrementalManifest == nil || incrementalManifest.AccountsDb == nil {
 				workerErrors.Record(fmt.Errorf("tried to process incremental snapshot without having parsed incremental snapshot manifest first"))
 				return
 			}
@@ -884,16 +1083,18 @@ func initWorkerPools(
 			for _, av := range incrementalManifest.AccountsDb.Storages[slot].AcctVecs {
 				if av.Id == origFileId {
 					fileSize = av.FileSize
+					fileSizeFound = true
 					usedIncrementalSnapshotVal = true
 					break
 				}
 			}
 		}
 
-		if !usedIncrementalSnapshotVal {
+		if !usedIncrementalSnapshotVal && manifest != nil && manifest.AccountsDb != nil {
 			for _, av := range manifest.AccountsDb.Storages[slot].AcctVecs {
 				if av.Id == origFileId {
 					fileSize = av.FileSize
+					fileSizeFound = true
 					break
 				}
 			}
@@ -905,9 +1106,9 @@ func initWorkerPools(
 		// remains an error. An incremental archive's format takes precedence
 		// over any length found in the full manifest.
 		// See agave/runtime/src/serde_snapshot.rs::reconstruct_single_storage.
-		if len(sourceManifest.AccountsDb.Storages) == 0 {
+		if sourceManifest != nil && sourceManifest.AccountsDb != nil && len(sourceManifest.AccountsDb.Storages) == 0 {
 			fileSize = uint64(len(appendVecBytes))
-		} else if fileSize == 0 {
+		} else if !fileSizeFound {
 			workerErrors.Record(fmt.Errorf("manifest has no file size for appendvec slot=%d file_id=%d", slot, origFileId))
 			return
 		}
@@ -915,10 +1116,31 @@ func initWorkerPools(
 			workerErrors.Record(fmt.Errorf("appendvec slot=%d file_id=%d is %d bytes, shorter than its manifest size %d", slot, origFileId, len(appendVecBytes), fileSize))
 			return
 		}
+		if sourceManifest.Bank != nil && sourceManifest.Bank.Slot > 0 && slot > sourceManifest.Bank.Slot {
+			workerErrors.Record(fmt.Errorf("appendvec %s slot %d exceeds manifest slot %d", filename, slot, sourceManifest.Bank.Slot))
+			return
+		}
 
 		dir, fileId := appendVecDirs.place(origFileId, int(fileSize))
 		outPath := filepath.Join(appendVecDirs.dirs[dir], accountsdb.SegmentDataName(slot, fileId))
-		err := os.WriteFile(outPath, appendVecBytes[:fileSize], 0644)
+		seenMu.Lock()
+		if _, dup := seenMembers[slotFileKey{slot: slot, fileId: origFileId}]; dup {
+			seenMu.Unlock()
+			appendVecDirs.finish(dir, int(fileSize))
+			workerErrors.Record(fmt.Errorf("duplicate appendvec member slot=%d file_id=%d in archive", slot, origFileId))
+			return
+		}
+		if _, dupPath := seenPaths[outPath]; dupPath {
+			seenMu.Unlock()
+			appendVecDirs.finish(dir, int(fileSize))
+			workerErrors.Record(fmt.Errorf("duplicate output appendvec path %s (file_id collision %d)", outPath, fileId))
+			return
+		}
+		seenMembers[slotFileKey{slot: slot, fileId: origFileId}] = struct{}{}
+		seenPaths[outPath] = struct{}{}
+		seenMu.Unlock()
+
+		err := pageFlusher.WriteFile(outPath, appendVecBytes[:fileSize])
 		appendVecDirs.finish(dir, int(fileSize))
 		if err != nil {
 			workerErrors.Record(fmt.Errorf("writing appendvec %s: %w", outPath, err))
@@ -934,6 +1156,7 @@ func initWorkerPools(
 		}
 	})
 	if err != nil {
+		pageFlusher.Close()
 		indexEntryBuilderPool.Release()
 		indexEntryCommitterPool.Release()
 		return nil, err
@@ -945,6 +1168,7 @@ func initWorkerPools(
 		indexEntryCommitterPool,
 		workerErrors,
 		tarBufs,
+		pageFlusher,
 	}, nil
 }
 
@@ -953,6 +1177,10 @@ func (p *snapshotWorkerPools) Release() {
 	if p.appendVecCopying != nil {
 		p.appendVecCopying.Release()
 		p.appendVecCopying = nil
+	}
+	if p.pageFlusher != nil {
+		p.pageFlusher.Close()
+		p.pageFlusher = nil
 	}
 	if p.indexEntryBuilder != nil {
 		p.indexEntryBuilder.Release()
@@ -975,14 +1203,17 @@ func ingestSSTFiles(indexDir, logsDir string) (*pebble.DB, error) {
 	glob := filepath.Join(logsDir, "*.sst")
 	sstFiles, err := filepath.Glob(glob)
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("filepath.Glob(%s): %w", glob, err)
 	}
 	if len(sstFiles) == 0 {
+		_ = db.Close()
 		return nil, fmt.Errorf("filepath.Glob(%s): unexpectedly globbed 0 SST files!", glob)
 	}
 
 	err = db.Ingest(context.Background(), sstFiles)
 	if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("ingesting SSTs: %w", err)
 	}
 	return db, nil

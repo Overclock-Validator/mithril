@@ -40,6 +40,25 @@ var stateReadyAt time.Time
 // backtest to decide its exit status.
 var lastReplayResult *replay.ReplayResult
 
+// lastSnapshotReport records emitted snapshot stats for the most recent runLive.
+var lastSnapshotReport *replay.SnapshotServiceReport
+
+type snapshotExportSettings struct {
+	enabled           bool
+	outputDir         string
+	fullEveryFolds    int
+	incrEveryFolds    int
+	fullIntervalSlots uint64
+	incrIntervalSlots uint64
+	timingMode        string
+	throttleMBps      int64
+	zstdConc          int
+	readWorkers       int
+	cancelOnExit      bool
+}
+
+var backtestSnapshotOverride *snapshotExportSettings
+
 var bt struct {
 	capture, snapshot, incremental, accounts, workdir string
 	cluster, genesisHash                              string
@@ -47,6 +66,18 @@ var bt struct {
 	warmup, txpar                                     int
 	verifySignatures, phaseTimers                     bool
 	cache                                             string
+	foldBatchSlots                                    int
+	snapshotEmitMode                                  string
+	snapshotFullEveryFolds                            int
+	snapshotIncrEveryFolds                            int
+	snapshotFullIntervalSlots                         uint64
+	snapshotIncrIntervalSlots                         uint64
+	snapshotTiming                                    string
+	snapshotThrottleMBps                              int64
+	snapshotZstdConc                                  int
+	snapshotReadWorkers                               int
+	snapshotOutDir                                    string
+	snapshotCancelOnExit                              bool
 }
 
 // Backtest replays a shredcap capture offline, the way firedancer-dev
@@ -88,6 +119,18 @@ func init() {
 	f.IntVar(&bt.txpar, "txpar", 8, "Transaction execution workers")
 	f.BoolVar(&bt.phaseTimers, "phase-timers", false, "Time each transaction phase and instruction dispatch, as a live node does (about 1% of SlotReplay; SlotReplay and TxLoop are timed either way)")
 	f.BoolVar(&bt.verifySignatures, "verify-shred-signatures", false, "Check every shred's leader signature as replay reads it (off by default, like firedancer-dev backtest; adds signature work to the timed run)")
+	f.IntVar(&bt.foldBatchSlots, "fold-batch-slots", 0, "Override storage.fold_batch_slots in backtest.toml (0 = 125 default)")
+	f.StringVar(&bt.snapshotEmitMode, "snapshot-emit-mode", "", "Emit snapshots in tandem with folds during backtest: incr, full, or both")
+	f.IntVar(&bt.snapshotFullEveryFolds, "snapshot-full-every-folds", 0, "Emit a full snapshot every N folds (defaults to 1 when mode is full/both)")
+	f.IntVar(&bt.snapshotIncrEveryFolds, "snapshot-incr-every-folds", 0, "Emit an incremental snapshot every N folds (defaults to 1 when mode is incr/both)")
+	f.Uint64Var(&bt.snapshotFullIntervalSlots, "snapshot-full-interval-slots", 0, "Emit a full snapshot every S slots across folds (e.g. 25000)")
+	f.Uint64Var(&bt.snapshotIncrIntervalSlots, "snapshot-incr-interval-slots", 0, "Emit an incremental snapshot every S slots across folds (e.g. 1000)")
+	f.StringVar(&bt.snapshotTiming, "snapshot-timing", replay.SnapshotTimingTandem, "Snapshot timing strategy relative to folds: tandem, staggered, or unthrottled")
+	f.Int64Var(&bt.snapshotThrottleMBps, "snapshot-throttle-mbps", 0, "Throttle snapshot archive payload throughput in MiB/s (0 = unthrottled)")
+	f.IntVar(&bt.snapshotZstdConc, "snapshot-zstd-conc", 0, "Override snapshot zstd encoder concurrency (0 = mode default)")
+	f.IntVar(&bt.snapshotReadWorkers, "snapshot-read-workers", 0, "Override snapshot full-archive file reader workers (0 = mode default)")
+	f.StringVar(&bt.snapshotOutDir, "snapshot-out-dir", "", "Directory where emitted snapshots are written (default <workdir>/snapshots)")
+	f.BoolVar(&bt.snapshotCancelOnExit, "snapshot-cancel-on-exit", false, "Cancel unfinished background snapshot writes once backtest replay exits (for overlap benchmarking)")
 }
 
 func runBacktest(cmd *cobra.Command, _ []string) error {
@@ -268,6 +311,9 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		}
 	}
 	backtestMode = true
+	lastSnapshotReport = nil
+	backtestSnapshotOverride = buildBacktestSnapshotOverride(workdir)
+	defer func() { backtestSnapshotOverride = nil }()
 	replay.CaptureBankHashes = expected
 	logsBefore := listLogDirs(filepath.Join(workdir, "logs"))
 	fmt.Fprintf(cmd.OutOrStdout(), "backtest: %d blocks, slots %d..%d, from %s at slot %d\n", blocks, plan.FirstSlot, head, plan.Bootstrap, plan.FirstSlot-1)
@@ -353,7 +399,66 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		settings = append([][2]string{{"config", userConfig}}, settings...)
 	}
 	summary.write(cmd.OutOrStdout(), settings, nodeDone.Sub(started).Seconds())
+	if lastSnapshotReport != nil {
+		fmt.Fprintf(cmd.OutOrStdout(), "\nsnapshots: timing=%s folds=%d full=%d incr=%d busy_skips=(full:%d incr:%d) errors=%d\n",
+			bt.snapshotTiming, lastSnapshotReport.FoldsObserved, lastSnapshotReport.FullBuilt, lastSnapshotReport.IncrBuilt,
+			lastSnapshotReport.FullBusySkips, lastSnapshotReport.IncrBusySkips, len(lastSnapshotReport.Errors))
+		for _, a := range lastSnapshotReport.Archives {
+			fmt.Fprintf(cmd.OutOrStdout(), "  archive: slot=%d base=%d incr=%t raw=%.2fMiB zstd=%.2fMiB accts=%d files=%d sparse=%d yields=%d dur=%s path=%s\n",
+				a.Slot, a.BaseSlot, a.IsIncremental, float64(a.RawPayloadBytes)/(1<<20), float64(a.ArchiveBytes)/(1<<20),
+				a.AccountsWritten, a.AccountFiles, a.SparseRepacked, a.FoldYields, a.Duration.Round(time.Millisecond), a.Path)
+		}
+		if len(lastSnapshotReport.Errors) > 0 {
+			return fmt.Errorf("snapshot builder reported %d error(s): %s", len(lastSnapshotReport.Errors), lastSnapshotReport.Errors[0])
+		}
+	}
 	return nil
+}
+
+func buildBacktestSnapshotOverride(workdir string) *snapshotExportSettings {
+	mode := strings.ToLower(strings.TrimSpace(bt.snapshotEmitMode))
+	if mode == "" && bt.snapshotFullEveryFolds <= 0 && bt.snapshotIncrEveryFolds <= 0 &&
+		bt.snapshotFullIntervalSlots == 0 && bt.snapshotIncrIntervalSlots == 0 {
+		return nil
+	}
+	fullEvery := bt.snapshotFullEveryFolds
+	incrEvery := bt.snapshotIncrEveryFolds
+	fullSlots := bt.snapshotFullIntervalSlots
+	incrSlots := bt.snapshotIncrIntervalSlots
+	switch mode {
+	case "incr":
+		if incrEvery <= 0 && incrSlots == 0 {
+			incrEvery = 1
+		}
+	case "full":
+		if fullEvery <= 0 && fullSlots == 0 {
+			fullEvery = 1
+		}
+	case "both":
+		if fullEvery <= 0 && fullSlots == 0 {
+			fullEvery = 1
+		}
+		if incrEvery <= 0 && incrSlots == 0 {
+			incrEvery = 1
+		}
+	}
+	outDir := bt.snapshotOutDir
+	if outDir == "" {
+		outDir = filepath.Join(workdir, "snapshots")
+	}
+	return &snapshotExportSettings{
+		enabled:           true,
+		outputDir:         outDir,
+		fullEveryFolds:    fullEvery,
+		incrEveryFolds:    incrEvery,
+		fullIntervalSlots: fullSlots,
+		incrIntervalSlots: incrSlots,
+		timingMode:        bt.snapshotTiming,
+		throttleMBps:      bt.snapshotThrottleMBps,
+		zstdConc:          bt.snapshotZstdConc,
+		readWorkers:       bt.snapshotReadWorkers,
+		cancelOnExit:      bt.snapshotCancelOnExit,
+	}
 }
 
 // backtestCorpus imports the capture into workdir/corpus, or reuses an
@@ -548,9 +653,13 @@ func backtestSettings(man *shredcap.Manifest) [][2]string {
 func backtestConfig(cluster config.Cluster, store, workdir string, shredVersion uint16, txpar, horizon int) string {
 	var b strings.Builder
 	q := strconv.Quote
+	foldBatchSlots := bt.foldBatchSlots
+	if foldBatchSlots <= 0 {
+		foldBatchSlots = 125
+	}
 	fmt.Fprintf(&b, "# Generated by mithril backtest. Rewritten on every run.\nname = \"mithril-backtest\"\n\n")
-	fmt.Fprintf(&b, "[storage]\naccounts = %s\nsnapshots = %s\nlogs = %s\nshredstore = %s\nmin_free_mb = 2048\nfold_batch_slots = 128\nrewind_horizon_batches = %d\n\n",
-		q(store), q(filepath.Join(workdir, "snapshots")), q(filepath.Join(workdir, "logs")), q(filepath.Join(workdir, "shred")), horizon)
+	fmt.Fprintf(&b, "[storage]\naccounts = %s\nsnapshots = %s\nlogs = %s\nshredstore = %s\nmin_free_mb = 2048\nfold_batch_slots = %d\nrewind_horizon_batches = %d\n\n",
+		q(store), q(filepath.Join(workdir, "snapshots")), q(filepath.Join(workdir, "logs")), q(filepath.Join(workdir, "shred")), foldBatchSlots, horizon)
 	fmt.Fprintf(&b, "[storage.compact]\nenabled = false\n\n")
 	fmt.Fprintf(&b, "[network]\ncluster = %s\noffline = true\n", q(cluster.Name))
 	if cluster.Custom {

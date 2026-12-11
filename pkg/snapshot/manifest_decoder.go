@@ -265,6 +265,10 @@ type SnapshotManifest struct {
 	EpochAccountHash                   [32]byte
 	VersionedEpochStakes               []VersionedEpochStakesPair
 	LtHash                             *lthash.LtHash
+
+	// Runtime-only provenance populated when an incremental snapshot was applied during build.
+	BootstrapFullSlot        uint64 `bin:"-"`
+	BootstrapIncrementalPath string `bin:"-"`
 }
 
 func (bhv *BlockHashVec) UnmarshalWithDecoder(decoder *bin.Decoder) error {
