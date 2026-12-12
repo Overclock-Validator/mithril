@@ -16,6 +16,9 @@ func TestReplayShutdownReasonPreservesRootingFailure(t *testing.T) {
 		replayShutdownReason(&replay.ReplayResult{Error: errors.New(message)}))
 	require.Equal(t, state.ShutdownReasonStall,
 		replayShutdownReason(&replay.ReplayResult{Error: errors.New("block fetch stalled - no progress for 5m0s")}))
+	require.NotContains(t, replayShutdownReason(&replay.ReplayResult{
+		Error: errors.New("fetch https://rpc.example.invalid/private?token=not-for-display"),
+	}), "not-for-display")
 	require.Equal(t, state.ShutdownReasonCompleted, replayShutdownReason(&replay.ReplayResult{}))
 	require.Equal(t, state.ShutdownReasonNormal,
 		replayShutdownReason(&replay.ReplayResult{WasCancelled: true, Error: errors.New(message)}))

@@ -82,6 +82,7 @@ type UDPReceiver struct {
 	blocksEmitted   atomic.Uint64
 	lastPacketUnix  atomic.Int64
 	lastDataSlot    atomic.Uint64
+	lastBlockUnix   atomic.Int64
 	lastBlockSlot   atomic.Uint64
 
 	firstShredMu    sync.Mutex
@@ -117,6 +118,7 @@ type ReceiverStats struct {
 	Repair                RepairStats
 	LastPacketUnix        int64
 	LastDataSlot          uint64
+	LastBlockUnix         int64
 	LastBlockSlot         uint64
 	ActiveSlots           int
 	// Spool hydration outcomes: slots fed from disk, and how many of those
@@ -628,6 +630,7 @@ func (r *UDPReceiver) Stats() ReceiverStats {
 		Repair:                r.repairStats(),
 		LastPacketUnix:        r.lastPacketUnix.Load(),
 		LastDataSlot:          r.lastDataSlot.Load(),
+		LastBlockUnix:         r.lastBlockUnix.Load(),
 		LastBlockSlot:         r.lastBlockSlot.Load(),
 		ActiveSlots:           r.assembler.ActiveSlots(),
 		HydratedSlots:         r.hydratedSlots.Load(),
@@ -1096,13 +1099,15 @@ func (r *UDPReceiver) emitAssembled(ctx context.Context, blk *block.Block) bool 
 }
 
 func (r *UDPReceiver) emitPendingAssembled(ctx context.Context, blk *block.Block) bool {
-	r.blocksEmitted.Add(1)
-	r.lastBlockSlot.Store(blk.Slot)
+	slot := blk.Slot
 	select {
 	case r.blocks <- blk:
+		r.blocksEmitted.Add(1)
+		r.lastBlockUnix.Store(time.Now().Unix())
+		r.lastBlockSlot.Store(slot)
 		return true
 	case <-ctx.Done():
-		r.finishPendingBlock(blk.Slot)
+		r.finishPendingBlock(slot)
 		return false
 	}
 }
