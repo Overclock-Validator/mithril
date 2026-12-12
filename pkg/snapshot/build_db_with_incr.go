@@ -73,34 +73,14 @@ func BuildAccountsDbAuto(
 	ctx = snapshotdl.WithSnapshotDownloadRedirectPolicy(ctx, snapCfg)
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
-	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
-	CleanAccountsDbDirs(accountsPaths)
-
-	mlog.Log.Infof("Parsing full snapshot manifest...")
-	manifest, err := UnmarshalManifestFromSnapshot(ctx, fullSnapshotFile, accountsDbDir)
+	manifest, _, err := prepareSnapshotImport(ctx, accountsPaths, fullSnapshotFile, "", fullSnapshotSlot)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading snapshot manifest: %v", err)
+		return nil, nil, err
 	}
-	if manifest.Bank == nil {
-		return nil, nil, fmt.Errorf("full snapshot %s missing Bank section", fullSnapshotFile)
+	if manifest.Bank.Slot > uint64(math.MaxInt) {
+		return nil, nil, fmt.Errorf("full snapshot manifest slot %d out of range", manifest.Bank.Slot)
 	}
-	if manifest.BankIncrementalSnapshotPersistence != nil {
-		return nil, nil, fmt.Errorf("full snapshot %s unexpectedly contains BankIncrementalSnapshotPersistence (base slot %d)",
-			fullSnapshotFile, manifest.BankIncrementalSnapshotPersistence.FullSlot)
-	}
-	if fullSnapshotSlot > 1 && manifest.Bank.Slot != uint64(fullSnapshotSlot) {
-		return nil, nil, fmt.Errorf("full snapshot manifest slot %d does not match expected slot %d", manifest.Bank.Slot, fullSnapshotSlot)
-	}
-	if fullSnapshotSlot <= 1 {
-		if manifest.Bank.Slot > uint64(math.MaxInt) {
-			return nil, nil, fmt.Errorf("full snapshot manifest slot %d out of range", manifest.Bank.Slot)
-		}
-		fullSnapshotSlot = int(manifest.Bank.Slot)
-	}
-	mlog.Log.Infof("Parsed full snapshot manifest")
-	if OnFullSnapshotManifestParsed != nil {
-		OnFullSnapshotManifestParsed(manifest)
-	}
+	fullSnapshotSlot = int(manifest.Bank.Slot)
 
 	start := time.Now()
 

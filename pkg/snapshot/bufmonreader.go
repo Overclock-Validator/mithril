@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -53,7 +54,7 @@ type bufmonreader struct {
 	strongValidator string
 	bytesRead       int64
 	totalSize       int64
-	onProgress      ProgressCallback
+	onProgress      atomic.Pointer[ProgressCallback]
 }
 
 func NewBufMonReader(name string, r io.ReadCloser, totalSize int64) *bufmonreader {
@@ -500,7 +501,7 @@ func (mc *multiCloser) Close() error {
 }
 
 func (x *bufmonreader) SetProgressCallback(cb ProgressCallback) {
-	x.onProgress = cb
+	x.onProgress.Store(&cb)
 }
 
 func (x *bufmonreader) TotalSize() int64 {
@@ -510,8 +511,8 @@ func (x *bufmonreader) TotalSize() int64 {
 func (x *bufmonreader) Read(p []byte) (int, error) {
 	n, err := x.b.Read(p)
 	x.bytesRead += int64(n)
-	if x.onProgress != nil {
-		x.onProgress(x.bytesRead, x.totalSize)
+	if cb := x.onProgress.Load(); cb != nil && *cb != nil {
+		(*cb)(x.bytesRead, x.totalSize)
 	}
 	return n, err
 }
