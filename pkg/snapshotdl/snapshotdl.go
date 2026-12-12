@@ -1506,9 +1506,13 @@ func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC
 
 		if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot && !blacklist.contains(resolvedURL) {
 			age := int64(referenceSlot) - int64(endSlot)
-			if referenceSlot > 0 && absInt64Diff(int64(referenceSlot), int64(endSlot)) > incrementalSameSourceFreshSlots {
+			limit := incrementalSameSourceFreshSlots
+			if snapCfg.IncrementalThreshold > 0 {
+				limit = min(limit, int64(snapCfg.IncrementalThreshold))
+			}
+			if referenceSlot > 0 && absInt64Diff(int64(referenceSlot), int64(endSlot)) > limit {
 				mlog.Log.Infof("Same source incremental is %d slots behind tip (shortcut bar: %d). Surveying cluster for a fresher one...",
-					age, incrementalSameSourceFreshSlots)
+					age, limit)
 			} else {
 				mlog.Log.Infof("📸 Incremental snapshot source: %s (same as full, base=%d, end=%d, age=%d slots)",
 					RedactURL(sourceNodeRPC), baseSlot, endSlot, age)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/config"
+	"github.com/Overclock-Validator/mithril/pkg/snapshotdl"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/spf13/cobra"
 )
@@ -143,6 +144,12 @@ func runStateShow(cmd *cobra.Command) {
 		os.Exit(1)
 	}
 
+	// Older state files may contain signed download URLs.
+	for _, source := range []*state.SnapshotInfo{s.FullSnapshot, s.IncrSnapshot} {
+		if source != nil {
+			source.Path = snapshotdl.DisplaySource(source.Path)
+		}
+	}
 	if jsonOutput {
 		data, _ := json.MarshalIndent(s, "", "  ")
 		fmt.Println(string(data))
