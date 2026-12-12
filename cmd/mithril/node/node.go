@@ -4171,7 +4171,7 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 			incThreshold = 2000
 		}
 		currentSlot, cerr := queryCurrentSlot(ctx, rpcEndpoints)
-		if cerr == nil && currentSlot >= localIncr.slot && currentSlot-localIncr.slot <= uint64(incThreshold) {
+		if isLocalIncrementalFresh(currentSlot, localIncr.slot, uint64(incThreshold), cerr) {
 			incrPath := filepath.Join(snapshotDir, localIncr.filename)
 			mlog.Log.Infof("Reusing local incremental snapshot pair: %s + %s", fullSnapshotPath, incrPath)
 			accountsDb, manifest, err := snapshot.BuildAccountsDbPaths(ctx, fullSnapshotPath, incrPath, accountsPaths, dp)
@@ -4190,6 +4190,19 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 	mlog.Log.Infof("Finished building AccountsDB from existing snapshot")
 
 	return accountsDb, manifest, nil
+}
+
+// isLocalIncrementalFresh reports whether a local incremental is close enough to
+// the RPC tip to reuse. Slight RPC lag (localIncrSlot modestly ahead of tip) is
+// tolerated, while far-ahead or stale slots and failed RPC queries fall back.
+func isLocalIncrementalFresh(currentSlot, localIncrSlot, threshold uint64, rpcErr error) bool {
+	if rpcErr != nil {
+		return false
+	}
+	if currentSlot >= localIncrSlot {
+		return currentSlot-localIncrSlot <= threshold
+	}
+	return localIncrSlot-currentSlot <= threshold
 }
 
 // downloadAndBuildFromSnapshot finds, downloads, and builds AccountsDB from a snapshot

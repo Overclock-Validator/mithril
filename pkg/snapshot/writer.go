@@ -360,6 +360,9 @@ func writeIncrementalAccounts(
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
+		if f.ManifestPath == "" {
+			return 0, 0, fmt.Errorf("snapshot writer: incremental source %s lacks manifest", f.Path)
+		}
 		man, err := accountsdb.ReadSegmentManifest(f.ManifestPath)
 		if err != nil {
 			return 0, 0, fmt.Errorf("snapshot writer: read manifest %s: %w", f.ManifestPath, err)

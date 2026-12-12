@@ -210,3 +210,12 @@ func TestParseSlotNamesSupportsGenesisSlotZero(t *testing.T) {
 	require.Equal(t, incrFile, matched.filename)
 	require.Nil(t, findMatchingIncremental(snapDir, 999))
 }
+
+func TestIsLocalIncrementalFresh(t *testing.T) {
+	require.True(t, isLocalIncrementalFresh(1000, 900, 200, nil))
+	require.True(t, isLocalIncrementalFresh(1000, 1000, 200, nil))
+	require.True(t, isLocalIncrementalFresh(1000, 1050, 200, nil), "slight RPC lag should still reuse fresh local incremental")
+	require.False(t, isLocalIncrementalFresh(1000, 799, 200, nil))
+	require.False(t, isLocalIncrementalFresh(1000, 1201, 200, nil), "far-ahead local incremental should not be reused")
+	require.False(t, isLocalIncrementalFresh(1000, 1000, 200, os.ErrDeadlineExceeded))
+}
