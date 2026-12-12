@@ -1,15 +1,15 @@
 package accountsdb
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strings"
+	"strconv"
 	"sync"
-	"time"
 )
 
 // AppendVecSourceFile describes one AppendVec file included in a consistent
@@ -24,6 +24,19 @@ type AppendVecSourceFile struct {
 	DataCRC      uint32
 	IsSparse     bool
 	ManifestPath string
+}
+
+// compactAppendVecFile is a pointer-free representation of AppendVecSourceFile
+// allocated in a Go GC noscan span so holding ~500k full-snapshot entries across
+// a multi-minute export adds zero GC mark overhead to concurrent replay.
+type compactAppendVecFile struct {
+	slot         uint64
+	fileId       uint64
+	size         int64
+	expectedSize int64
+	dataCRC      uint32
+	dirIdx       uint16
+	isSparse     bool
 }
 
 // SnapshotBoundary pins the exact immutable file set needed to export a
@@ -41,6 +54,56 @@ type SnapshotBoundary struct {
 	fullPinHeld   bool
 	released      bool
 	bootstrapHigh uint64
+	compactFiles  []compactAppendVecFile
+	dirPaths      []string
+	manifestPaths map[uint64]string
+}
+
+// FileCount returns the number of AppendVec files in this boundary, transparently
+// supporting both the pointer-free compact table (used for large full exports)
+// and the materialized Files slice (used by incremental and small boundaries).
+func (b *SnapshotBoundary) FileCount() int {
+	if b == nil {
+		return 0
+	}
+	if len(b.compactFiles) > 0 {
+		return len(b.compactFiles)
+	}
+	return len(b.Files)
+}
+
+// FileAt materializes the i-th AppendVecSourceFile on demand.
+func (b *SnapshotBoundary) FileAt(i int) AppendVecSourceFile {
+	if len(b.compactFiles) == 0 {
+		return b.Files[i]
+	}
+	cf := b.compactFiles[i]
+	dir := ""
+	if int(cf.dirIdx) < len(b.dirPaths) {
+		dir = b.dirPaths[cf.dirIdx]
+	}
+	var pathBuf [256]byte
+	p := append(pathBuf[:0], dir...)
+	if len(p) > 0 && p[len(p)-1] != os.PathSeparator {
+		p = append(p, os.PathSeparator)
+	}
+	p = strconv.AppendUint(p, cf.slot, 10)
+	p = append(p, '.')
+	p = strconv.AppendUint(p, cf.fileId, 10)
+	var mpath string
+	if len(b.manifestPaths) > 0 {
+		mpath = b.manifestPaths[cf.fileId]
+	}
+	return AppendVecSourceFile{
+		Slot:         cf.slot,
+		FileId:       cf.fileId,
+		Path:         string(p),
+		Size:         cf.size,
+		ExpectedSize: cf.expectedSize,
+		DataCRC:      cf.dataCRC,
+		IsSparse:     cf.isSparse,
+		ManifestPath: mpath,
+	}
 }
 
 // Release decrements all snapshot file pins held by this boundary so future
@@ -61,6 +124,10 @@ func (b *SnapshotBoundary) Release() {
 	fullSlot := b.fullPinSlot
 	b.pinnedIDs = nil
 	b.fullPinHeld = false
+	b.compactFiles = nil
+	b.dirPaths = nil
+	b.manifestPaths = nil
+	b.Files = nil
 	b.mu.Unlock()
 
 	if db != nil && (len(pinned) > 0 || fullHeld) {
@@ -214,6 +281,266 @@ func (db *AccountsDb) BeginFullSnapshotPin(throughSlot uint64) (*SnapshotBoundar
 	}, nil
 }
 
+// WarmSnapshotInventory scans accounts directories once (typically at node
+// startup before replay begins) to cache the immutable bootstrap file table in
+// a pointer-free noscan slice and seed the names-only manifest inventory.
+// Subsequent full-snapshot Resolve() calls then avoid 500k-entry getdents64
+// scans and O(N log N) sorts during active block replay.
+func (db *AccountsDb) WarmSnapshotInventory(ctx context.Context) error {
+	if db == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	db.foldMu.LockAs("snapshot_warm_inventory_begin")
+	if db.snapshotBootstrapFiles != nil {
+		db.foldMu.Unlock()
+		return nil
+	}
+	gen := db.compactGeneration
+	bootHigh := db.bootstrapHighFileId()
+	dirs := db.AccountsDirs()
+	db.foldMu.Unlock()
+
+	manifests := make(map[string]struct{})
+	var data []inventoryDataFile
+	for _, dir := range dirs {
+		var err error
+		data, err = db.scanAccountsDir(ctx, dir, ^uint64(0), manifests, data)
+		if err != nil {
+			return err
+		}
+	}
+	dirIndex := make(map[string]uint16, len(dirs))
+	for i, d := range dirs {
+		dirIndex[d] = uint16(i)
+	}
+	compact := make([]compactAppendVecFile, 0, len(data))
+	for _, df := range data {
+		if df.fileId > bootHigh {
+			continue
+		}
+		var dIdx uint16
+		if len(dirs) > 1 {
+			dIdx = dirIndex[db.appendVecDir(df.fileId)]
+		}
+		compact = append(compact, compactAppendVecFile{
+			slot:   df.slot,
+			fileId: df.fileId,
+			size:   -1,
+			dirIdx: dIdx,
+		})
+	}
+	slices.SortFunc(compact, func(a, b compactAppendVecFile) int {
+		if c := cmp.Compare(a.slot, b.slot); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.fileId, b.fileId)
+	})
+
+	db.foldMu.LockAs("snapshot_warm_inventory_install")
+	defer db.foldMu.Unlock()
+	if db.compactGeneration != gen {
+		return nil
+	}
+	db.snapshotBootstrapFiles = compact
+	db.snapshotBootstrapDirs = dirs
+	db.snapshotBootstrapRemoved = nil
+	db.snapshotBootstrapHigh = bootHigh
+	if db.compactInventory == nil {
+		db.compactInventory = &compactionInventory{manifests: manifests}
+	}
+	return nil
+}
+
+// resolveFromPrewarmed resolves a full-snapshot boundary in O(N + M log M)
+// without scanning 500k directory entries during replay. Returns (true, nil)
+// when served from the pre-warmed bootstrap table + in-memory manifest set.
+func (b *SnapshotBoundary) resolveFromPrewarmed(ctx context.Context) (bool, error) {
+	db := b.db
+	db.foldMu.LockAs("snapshot_resolve_prewarmed")
+	if db.snapshotBootstrapFiles == nil || db.compactInventory == nil || b.bootstrapHigh != db.snapshotBootstrapHigh {
+		db.foldMu.Unlock()
+		return false, nil
+	}
+	bootFiles := db.snapshotBootstrapFiles
+	bootDirs := db.snapshotBootstrapDirs
+	var removed map[uint64]struct{}
+	if len(db.snapshotBootstrapRemoved) > 0 {
+		removed = make(map[uint64]struct{}, len(db.snapshotBootstrapRemoved))
+		for fid := range db.snapshotBootstrapRemoved {
+			removed[fid] = struct{}{}
+		}
+	}
+	manifests := make(map[string]struct{}, len(db.compactInventory.manifests))
+	for name := range db.compactInventory.manifests {
+		if len(name) > len(segManifestSuffix) && name[len(name)-len(segManifestSuffix):] == segManifestSuffix {
+			manifests[name] = struct{}{}
+		}
+	}
+	db.foldMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	manifestHeaders, err := db.manifestHeadersFromNames(manifests)
+	if err != nil {
+		return true, fmt.Errorf("accountsdb: read manifests for full snapshot: %w", err)
+	}
+	dirIndex := make(map[string]uint16, len(bootDirs))
+	for i, d := range bootDirs {
+		dirIndex[d] = uint16(i)
+	}
+	byFileID := make(map[uint64]ManifestHeader, len(manifestHeaders))
+	var activeEntries []compactAppendVecFile
+	var mpaths map[uint64]string
+	for _, h := range manifestHeaders {
+		if h.ThroughSlot > b.ThroughSlot {
+			continue
+		}
+		if h.FileId == 0 {
+			return true, fmt.Errorf("accountsdb: active manifest %s has zero fileId", h.Path)
+		}
+		if _, dup := byFileID[h.FileId]; dup {
+			return true, fmt.Errorf("accountsdb: duplicate active manifest for fileId %d", h.FileId)
+		}
+		byFileID[h.FileId] = h
+		if h.DataLen == 0 {
+			continue
+		}
+		dataPath := db.appendVecPath(h.ThroughSlot, h.FileId)
+		info, serr := os.Stat(dataPath)
+		if serr != nil {
+			return true, fmt.Errorf("accountsdb: stat active manifest data file %s: %w", dataPath, serr)
+		}
+		actualSize := info.Size()
+		if actualSize != int64(h.DataLen) {
+			return true, fmt.Errorf("accountsdb: data file size mismatch for %s (manifest=%d actual=%d)",
+				dataPath, h.DataLen, actualSize)
+		}
+		isSparse := h.Kind == ManifestKindSparse || (h.Kind == ManifestKindCompact && h.DataCRC == 0)
+		var dIdx uint16
+		if len(bootDirs) > 1 {
+			dIdx = dirIndex[db.appendVecDir(h.FileId)]
+		}
+		if h.Path != "" {
+			if mpaths == nil {
+				mpaths = make(map[uint64]string, len(manifestHeaders))
+			}
+			mpaths[h.FileId] = h.Path
+		}
+		activeEntries = append(activeEntries, compactAppendVecFile{
+			slot:         h.ThroughSlot,
+			fileId:       h.FileId,
+			size:         actualSize,
+			expectedSize: int64(h.DataLen),
+			dataCRC:      h.DataCRC,
+			dirIdx:       dIdx,
+			isSparse:     isSparse,
+		})
+	}
+	slices.SortFunc(activeEntries, func(a, b compactAppendVecFile) int {
+		if c := cmp.Compare(a.slot, b.slot); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.fileId, b.fileId)
+	})
+
+	// Merge sorted bootFiles (excluding removed/superseded/out-of-range) with
+	// sorted activeEntries in linear O(N + M) time — zero 500k sort.
+	hasBootManifest := false
+	for fid := range byFileID {
+		if fid <= b.bootstrapHigh {
+			hasBootManifest = true
+			break
+		}
+	}
+	// Fast path: no bootstrap deletions and no manifests overriding bootstrap fileIds.
+	// Binary-search ThroughSlot cutoff and bulk-copy without 500k map lookups.
+	var compact []compactAppendVecFile
+	if len(removed) == 0 && !hasBootManifest {
+		cut := len(bootFiles)
+		if cut > 0 && bootFiles[cut-1].slot > b.ThroughSlot {
+			cut = sort.Search(cut, func(i int) bool { return bootFiles[i].slot > b.ThroughSlot })
+		}
+		if len(activeEntries) == 0 || cut == 0 || bootFiles[cut-1].slot < activeEntries[0].slot ||
+			(bootFiles[cut-1].slot == activeEntries[0].slot && bootFiles[cut-1].fileId < activeEntries[0].fileId) {
+			compact = make([]compactAppendVecFile, cut+len(activeEntries))
+			copy(compact, bootFiles[:cut])
+			copy(compact[cut:], activeEntries)
+		} else {
+			compact = make([]compactAppendVecFile, 0, cut+len(activeEntries))
+			bi, ai := 0, 0
+			for bi < cut && ai < len(activeEntries) {
+				bf, af := bootFiles[bi], activeEntries[ai]
+				if bf.slot < af.slot || (bf.slot == af.slot && bf.fileId < af.fileId) {
+					compact = append(compact, bf)
+					bi++
+				} else {
+					compact = append(compact, af)
+					ai++
+				}
+			}
+			compact = append(compact, bootFiles[bi:cut]...)
+			compact = append(compact, activeEntries[ai:]...)
+		}
+	} else {
+		compact = make([]compactAppendVecFile, 0, len(bootFiles)+len(activeEntries))
+		bi, ai := 0, 0
+		for bi < len(bootFiles) || ai < len(activeEntries) {
+			for bi < len(bootFiles) {
+				bf := bootFiles[bi]
+				if bf.slot > b.ThroughSlot {
+					bi = len(bootFiles)
+					break
+				}
+				if _, del := removed[bf.fileId]; del {
+					bi++
+					continue
+				}
+				if hasBootManifest {
+					if _, man := byFileID[bf.fileId]; man {
+						bi++
+						continue
+					}
+				}
+				break
+			}
+			if bi >= len(bootFiles) {
+				compact = append(compact, activeEntries[ai:]...)
+				break
+			}
+			if ai >= len(activeEntries) {
+				compact = append(compact, bootFiles[bi])
+				bi++
+				continue
+			}
+			bf, af := bootFiles[bi], activeEntries[ai]
+			if bf.slot < af.slot || (bf.slot == af.slot && bf.fileId < af.fileId) {
+				compact = append(compact, bf)
+				bi++
+			} else {
+				compact = append(compact, af)
+				ai++
+			}
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.released || b.Files != nil || b.compactFiles != nil {
+		return true, nil
+	}
+	b.compactFiles = compact
+	b.dirPaths = bootDirs
+	b.manifestPaths = mpaths
+	return true, nil
+}
+
 // Resolve populates b.Files for a deferred full-snapshot pin by enumerating the
 // frozen <= ThroughSlot files outside foldMu so CommitBatch/replay never stall.
 func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
@@ -221,7 +548,7 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 		return nil
 	}
 	b.mu.Lock()
-	if b.released || b.Files != nil {
+	if b.released || b.Files != nil || b.compactFiles != nil {
 		b.mu.Unlock()
 		return nil
 	}
@@ -232,70 +559,18 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if ok, err := b.resolveFromPrewarmed(ctx); ok {
+		return err
+	}
 	db := b.db
 	manifests := make(map[string]struct{})
 	var data []inventoryDataFile
 
 	for _, dir := range db.AccountsDirs() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f, err := os.Open(dir)
+		var err error
+		data, err = db.scanAccountsDir(ctx, dir, b.ThroughSlot, manifests, data)
 		if err != nil {
-			return fmt.Errorf("accountsdb: open %s for full snapshot: %w", dir, err)
-		}
-		var rerr error
-		for {
-			if err := ctx.Err(); err != nil {
-				f.Close()
-				return err
-			}
-			if db.IsFoldDiskBusy() {
-				select {
-				case <-ctx.Done():
-					f.Close()
-					return ctx.Err()
-				case <-time.After(2 * time.Millisecond):
-				}
-			}
-			entries, err := f.ReadDir(4096)
-			if err != nil && err != io.EOF {
-				rerr = err
-				break
-			}
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if isTrackedManifestName(name) {
-					if dir == db.AcctsDir && strings.HasSuffix(name, segManifestSuffix) {
-						mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
-						if !mok || mslot <= b.ThroughSlot {
-							manifests[name] = struct{}{}
-						}
-					}
-					continue
-				}
-				slot, fileId, ok := parseDataFileName(name)
-				if !ok || slot > b.ThroughSlot || db.appendVecDir(fileId) != dir {
-					continue
-				}
-				// Defer os.Stat for manifestless bootstrap files to writeFullAccounts
-				// so Resolve avoids ~500k lstat syscalls during active replay.
-				data = append(data, inventoryDataFile{
-					slot:   slot,
-					fileId: fileId,
-					size:   -1,
-				})
-			}
-			if err == io.EOF || len(entries) == 0 {
-				break
-			}
-		}
-		f.Close()
-		if rerr != nil {
-			return fmt.Errorf("accountsdb: readdir %s for full snapshot: %w", dir, rerr)
+			return err
 		}
 	}
 
@@ -303,20 +578,6 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("accountsdb: read manifests for full snapshot: %w", err)
 	}
-	// Sort in-place by fileId so duplicate checks and manifest reconciliation
-	// avoid allocating a 500k-entry map during concurrent replay.
-	sort.Slice(data, func(i, j int) bool {
-		if data[i].fileId != data[j].fileId {
-			return data[i].fileId < data[j].fileId
-		}
-		return data[i].slot < data[j].slot
-	})
-	for i := 1; i < len(data); i++ {
-		if data[i].fileId == data[i-1].fileId {
-			return fmt.Errorf("accountsdb: duplicate appendvec fileId %d (slots %d and %d)", data[i].fileId, data[i-1].slot, data[i].slot)
-		}
-	}
-
 	byFileID := make(map[uint64]ManifestHeader, len(manifestHeaders))
 	for _, h := range manifestHeaders {
 		if h.ThroughSlot > b.ThroughSlot {
@@ -329,28 +590,141 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 			return fmt.Errorf("accountsdb: duplicate active manifest for fileId %d", h.FileId)
 		}
 		byFileID[h.FileId] = h
-		if h.DataLen > 0 {
-			idx := sort.Search(len(data), func(i int) bool { return data[i].fileId >= h.FileId })
-			if idx >= len(data) || data[idx].fileId != h.FileId {
-				return fmt.Errorf("accountsdb: missing data file for active manifest %s (slot=%d fileId=%d expected_dir=%s)",
-					h.Path, h.ThroughSlot, h.FileId, db.appendVecDir(h.FileId))
+	}
+
+	// Check duplicate fileIds and match active manifests in O(N) using a compact
+	// bitset when fileIds are dense (typical Mainnet: ~500k -> 64 KiB noscan),
+	// avoiding an O(N log N) sort by fileId before the final (slot, fileId) sort.
+	const maxBitsetFileID = 16_000_000
+	var maxFileID uint64
+	for i := range data {
+		if data[i].fileId > maxFileID {
+			maxFileID = data[i].fileId
+		}
+	}
+	manifestDataIdx := make(map[uint64]int, len(byFileID))
+	if maxFileID <= maxBitsetFileID {
+		seen := make([]uint64, maxFileID/64+1)
+		for i := range data {
+			fid := data[i].fileId
+			word := fid >> 6
+			bit := uint64(1) << (fid & 63)
+			if seen[word]&bit != 0 {
+				var prevSlot uint64
+				for j := 0; j < i; j++ {
+					if data[j].fileId == fid {
+						prevSlot = data[j].slot
+						break
+					}
+				}
+				return fmt.Errorf("accountsdb: duplicate appendvec fileId %d (slots %d and %d)", fid, prevSlot, data[i].slot)
 			}
-			df := &data[idx]
-			if df.slot != h.ThroughSlot {
-				return fmt.Errorf("accountsdb: data file slot mismatch for manifest %s (manifest=%d data=%d)",
-					h.Path, h.ThroughSlot, df.slot)
-			}
-			dataPath := db.appendVecPath(df.slot, df.fileId)
-			info, serr := os.Stat(dataPath)
-			if serr != nil {
-				return fmt.Errorf("accountsdb: stat active manifest data file %s: %w", dataPath, serr)
-			}
-			df.size = info.Size()
-			if df.size != int64(h.DataLen) {
-				return fmt.Errorf("accountsdb: data file size mismatch for %s (manifest=%d actual=%d)",
-					dataPath, h.DataLen, df.size)
+			seen[word] |= bit
+			if _, ok := byFileID[fid]; ok {
+				manifestDataIdx[fid] = i
 			}
 		}
+	} else {
+		slices.SortFunc(data, func(a, b inventoryDataFile) int {
+			if c := cmp.Compare(a.fileId, b.fileId); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.slot, b.slot)
+		})
+		for i := 1; i < len(data); i++ {
+			if data[i].fileId == data[i-1].fileId {
+				return fmt.Errorf("accountsdb: duplicate appendvec fileId %d (slots %d and %d)", data[i].fileId, data[i-1].slot, data[i].slot)
+			}
+		}
+		for i := range data {
+			if _, ok := byFileID[data[i].fileId]; ok {
+				manifestDataIdx[data[i].fileId] = i
+			}
+		}
+	}
+
+	for _, h := range manifestHeaders {
+		if h.ThroughSlot > b.ThroughSlot || h.DataLen == 0 {
+			continue
+		}
+		idx, ok := manifestDataIdx[h.FileId]
+		if !ok {
+			return fmt.Errorf("accountsdb: missing data file for active manifest %s (slot=%d fileId=%d expected_dir=%s)",
+				h.Path, h.ThroughSlot, h.FileId, db.appendVecDir(h.FileId))
+		}
+		df := &data[idx]
+		if df.slot != h.ThroughSlot {
+			return fmt.Errorf("accountsdb: data file slot mismatch for manifest %s (manifest=%d data=%d)",
+				h.Path, h.ThroughSlot, df.slot)
+		}
+		dataPath := db.appendVecPath(df.slot, df.fileId)
+		info, serr := os.Stat(dataPath)
+		if serr != nil {
+			return fmt.Errorf("accountsdb: stat active manifest data file %s: %w", dataPath, serr)
+		}
+		df.size = info.Size()
+		if df.size != int64(h.DataLen) {
+			return fmt.Errorf("accountsdb: data file size mismatch for %s (manifest=%d actual=%d)",
+				dataPath, h.DataLen, df.size)
+		}
+	}
+
+	const compactThreshold = 1024
+	if len(data) > compactThreshold {
+		dirs := db.AccountsDirs()
+		dirIndex := make(map[string]uint16, len(dirs))
+		for i, d := range dirs {
+			dirIndex[d] = uint16(i)
+		}
+		compact := make([]compactAppendVecFile, 0, len(data))
+		var mpaths map[uint64]string
+		for _, df := range data {
+			h, hasMan := byFileID[df.fileId]
+			if !hasMan && df.fileId > b.bootstrapHigh {
+				continue // undecided orphan
+			}
+			if hasMan && h.ThroughSlot > b.ThroughSlot {
+				continue
+			}
+			isSparse := hasMan && (h.Kind == ManifestKindSparse || (h.Kind == ManifestKindCompact && h.DataCRC == 0))
+			expectedSize := int64(0)
+			if df.size > 0 {
+				expectedSize = df.size
+			}
+			if hasMan {
+				expectedSize = int64(h.DataLen)
+				if h.Path != "" {
+					if mpaths == nil {
+						mpaths = make(map[uint64]string, len(byFileID))
+					}
+					mpaths[df.fileId] = h.Path
+				}
+			}
+			compact = append(compact, compactAppendVecFile{
+				slot:         df.slot,
+				fileId:       df.fileId,
+				size:         df.size,
+				expectedSize: expectedSize,
+				dataCRC:      h.DataCRC,
+				dirIdx:       dirIndex[db.appendVecDir(df.fileId)],
+				isSparse:     isSparse,
+			})
+		}
+		slices.SortFunc(compact, func(a, b compactAppendVecFile) int {
+			if c := cmp.Compare(a.slot, b.slot); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.fileId, b.fileId)
+		})
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.released || b.Files != nil || b.compactFiles != nil {
+			return nil
+		}
+		b.compactFiles = compact
+		b.dirPaths = dirs
+		b.manifestPaths = mpaths
+		return nil
 	}
 
 	files := make([]AppendVecSourceFile, 0, len(data))
@@ -391,7 +765,7 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 	// until Release() instead of promoting 500k per-file entries under foldMu.
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.released || b.Files != nil {
+	if b.released || b.Files != nil || b.compactFiles != nil {
 		return nil
 	}
 	b.Files = files

@@ -502,6 +502,12 @@ func evaluateNodesFast(ctx context.Context, nodes []rpc.RPCNode, cfg config.Conf
 			return
 		}
 
+		if !node.IsStatic && !versionAllowed(node.Version, cfg.MinNodeVersion, cfg.AllowedNodeVersions) {
+			stats.RecordVersion(node.Version)
+			stats.RecordProbeResult(false, false, false)
+			return
+		}
+
 		tcpTimeout := cfg.TCPTimeoutMs
 		if tcpTimeout <= 0 {
 			tcpTimeout = rpc.DefaultTCPTimeoutMs
@@ -752,15 +758,21 @@ func fastRangeSample(ctx context.Context, urlStr string, sizeHint int64, cfg con
 func stage1TriageURLs(ctx context.Context, candidates []rpc.NodeResult, pickURL func(rpc.NodeResult) string, sizeHints map[string]int64, cfg config.Config) []rpc.RankedNode {
 	conc := cfg.Stage1Concurrency
 	if conc <= 0 {
-		conc = 24
+		conc = 32
 	}
+	s1Ctx, s1Cancel := context.WithCancel(ctx)
+	defer s1Cancel()
+	s1Start := time.Now()
+	earlyTarget := max(cfg.Stage2TopK+4, 12)
+	const earlyMinElapsed = 600 * time.Millisecond
+
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	ranked := make([]rpc.RankedNode, 0, len(candidates))
 
 	for _, c := range candidates {
-		if ctx.Err() != nil {
+		if s1Ctx.Err() != nil {
 			break
 		}
 		testURL := pickURL(c)
@@ -773,16 +785,20 @@ func stage1TriageURLs(ctx context.Context, candidates []rpc.NodeResult, pickURL 
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-s1Ctx.Done():
 				return
 			}
-			sample := fastRangeSample(ctx, target, sizeHints[target], cfg)
+			sample := fastRangeSample(s1Ctx, target, sizeHints[target], cfg)
 			if sample.Timeout || sample.Err != "" || sample.MedianMBs <= 0 {
 				return
 			}
 			mu.Lock()
 			ranked = append(ranked, rpc.RankedNode{Result: cand, S1: sample})
+			doneEnough := len(ranked) >= earlyTarget && time.Since(s1Start) >= earlyMinElapsed
 			mu.Unlock()
+			if doneEnough {
+				s1Cancel()
+			}
 		}(c, testURL)
 	}
 	wg.Wait()
@@ -859,17 +875,21 @@ func stage2ConfirmURLs(ctx context.Context, ranked []rpc.RankedNode, pickURL fun
 		wg.Wait()
 	}
 
-	const waveSize = 4
+	const waveSize = 6
 	for start := 0; start < topK; start += waveSize {
 		end := min(start+waveSize, topK)
 		runWave(start, end)
 		strong := 0
+		solid := 0
 		for _, p := range passed {
 			if p.S2.MinMBs >= 50.0 || p.S2.AvgMBs >= 60.0 {
 				strong++
 			}
+			if p.S2.AvgMBs >= 30.0 {
+				solid++
+			}
 		}
-		if strong >= 2 {
+		if strong >= 1 || solid >= 2 {
 			break
 		}
 	}
@@ -945,8 +965,7 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 	maxWarmBytes := int64(64 << 20)
 	var minWarm time.Duration
 	if sizeHint == 0 || sizeHint > (256<<20) {
-		maxWarmBytes = 96 << 20
-		minWarm = min(warm, 1500*time.Millisecond)
+		minWarm = min(warm, 1000*time.Millisecond)
 	} else if sizeHint > 0 && maxWarmBytes > sizeHint/2 {
 		maxWarmBytes = sizeHint / 2
 	}

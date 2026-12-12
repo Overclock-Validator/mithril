@@ -6,19 +6,53 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
 // LowerBackgroundThreadPriority locks the calling goroutine to its OS thread
-// and lowers both CPU nice (+10) and Linux I/O priority (best-effort lowest
-// tier 7, which works unprivileged) so background snapshot workers yield to
-// replay threads on CFS and NVMe queues. Call once at worker goroutine start
-// and do NOT unlock — Go discards the locked OS thread cleanly on exit.
+// and lowers both CPU nice (+10, keeping normal SCHED_OTHER progress so Go GC
+// SIGURG pauses are never delayed) and Linux I/O priority (best-effort lowest
+// tier 7, unprivileged). When pinSingleCPU is true and at least 4 CPUs are
+// available in the process's current affinity mask (cgroup/taskset safe), it
+// also pins the worker thread to the highest allowed CPU so single-worker
+// snapshot L1/L2 traffic never migrates across replay cores. Call once at
+// worker goroutine start and do NOT unlock — Go discards the locked OS thread
+// cleanly on exit.
 func LowerBackgroundThreadPriority() {
+	lowerBackgroundThreadPriorityOpts(false)
+}
+
+// LowerAndPinSingleBackgroundThread lowers CPU/I/O priority and pins the
+// calling worker thread to one isolated CPU from the process's allowed cpuset.
+func LowerAndPinSingleBackgroundThread() {
+	lowerBackgroundThreadPriorityOpts(true)
+}
+
+func lowerBackgroundThreadPriorityOpts(pinSingleCPU bool) {
 	runtime.LockOSThread()
+	if pinSingleCPU {
+		var allowed unix.CPUSet
+		if err := unix.SchedGetaffinity(0, &allowed); err == nil && allowed.Count() >= 4 {
+			highest := -1
+			for cpu := 1023; cpu >= 0; cpu-- {
+				if allowed.IsSet(cpu) {
+					highest = cpu
+					break
+				}
+			}
+			if highest >= 0 {
+				var mask unix.CPUSet
+				mask.Zero()
+				mask.Set(highest)
+				_ = unix.SchedSetaffinity(0, &mask)
+			}
+		}
+	}
 	_ = unix.Setpriority(unix.PRIO_PROCESS, 0, 10)
 	// ioprio_set(IOPRIO_WHO_PROCESS=1, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE=2, 7))
 	const ioprioWhoProcess = 1
@@ -26,10 +60,10 @@ func LowerBackgroundThreadPriority() {
 	_, _, _ = unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, 0, uintptr(ioprioBE7))
 }
 
-func lowerBackgroundThreadPriority() { LowerBackgroundThreadPriority() }
+func lowerBackgroundThreadPriority() { lowerBackgroundThreadPriorityOpts(false) }
 
 const (
-	writeSyncWindowBytes = 16 << 20
+	writeSyncWindowBytes = 4 << 20
 	pageMask             = int64(4096 - 1)
 )
 
@@ -43,12 +77,124 @@ func dropCleanReadPages(f *os.File, off, length int64) {
 	if f == nil || length < 4096 {
 		return
 	}
+	dropCleanReadPagesFD(int(f.Fd()), off, length)
+}
+
+func dropCleanReadPagesFD(fd int, off, length int64) {
+	if fd < 0 || length < 4096 {
+		return
+	}
 	alignedOff := (off + pageMask) &^ pageMask
 	end := (off + length) &^ pageMask
 	if end <= alignedOff {
 		return
 	}
-	_ = unix.Fadvise(int(f.Fd()), alignedOff, end-alignedOff, unix.FADV_DONTNEED)
+	_ = unix.Fadvise(fd, alignedOff, end-alignedOff, unix.FADV_DONTNEED)
+}
+
+// appendVecDirCache holds open O_DIRECTORY file descriptors so streaming ~500k
+// AppendVec files via unix.Openat avoids repeated full-path VFS walks, *os.File
+// heap allocations, and Go runtime finalizers.
+type appendVecDirCache struct {
+	dirs          map[string]int
+	noatimeDenied map[int]bool
+}
+
+func newAppendVecDirCache() *appendVecDirCache {
+	return &appendVecDirCache{
+		dirs:          make(map[string]int, 8),
+		noatimeDenied: make(map[int]bool, 8),
+	}
+}
+
+func (c *appendVecDirCache) Close() {
+	if c == nil {
+		return
+	}
+	for _, fd := range c.dirs {
+		_ = unix.Close(fd)
+	}
+	c.dirs = nil
+}
+
+type rawAppendVecStream struct {
+	fd   int
+	size int64
+}
+
+func (s *rawAppendVecStream) ReadFull(buf []byte) (int, error) {
+	var total int
+	for total < len(buf) {
+		n, err := unix.Read(s.fd, buf[total:])
+		if n > 0 {
+			total += n
+		}
+		if err != nil {
+			if err == syscall.EINTR {
+				continue
+			}
+			return total, err
+		}
+		if n == 0 {
+			if total == 0 {
+				return 0, io.EOF
+			}
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
+}
+
+func (s *rawAppendVecStream) HintSequential() {
+	if s.fd >= 0 {
+		_ = unix.Fadvise(s.fd, 0, 0, unix.FADV_SEQUENTIAL)
+	}
+}
+
+func (s *rawAppendVecStream) DropPages(off, length int64) {
+	dropCleanReadPagesFD(s.fd, off, length)
+}
+
+func (s *rawAppendVecStream) Close() {
+	if s.fd >= 0 {
+		_ = unix.Close(s.fd)
+		s.fd = -1
+	}
+}
+
+func (c *appendVecDirCache) OpenAndStat(fullPath string) (rawAppendVecStream, error) {
+	dir, base := filepath.Split(fullPath)
+	if dir == "" {
+		dir = "."
+	}
+	dirfd, ok := c.dirs[dir]
+	if !ok {
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return rawAppendVecStream{fd: -1}, err
+		}
+		c.dirs[dir] = fd
+		dirfd = fd
+	}
+	flags := unix.O_RDONLY | unix.O_CLOEXEC
+	tryNoAtime := !c.noatimeDenied[dirfd]
+	if tryNoAtime {
+		flags |= unix.O_NOATIME
+	}
+	fd, err := unix.Openat(dirfd, base, flags, 0)
+	if err != nil && tryNoAtime && errors.Is(err, syscall.EPERM) {
+		c.noatimeDenied[dirfd] = true
+		fd, err = unix.Openat(dirfd, base, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	}
+	if err != nil {
+		return rawAppendVecStream{fd: -1}, err
+	}
+	var st unix.Stat_t
+	if serr := unix.Fstat(fd, &st); serr != nil {
+		_ = unix.Close(fd)
+		return rawAppendVecStream{fd: -1}, serr
+	}
+	return rawAppendVecStream{fd: fd, size: st.Size}, nil
 }
 
 // pageCacheWindowWriter writes sequentially to *os.File and, every 16 MiB window,

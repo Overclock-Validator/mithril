@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,8 +159,11 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 	pacer := newWritePacer(opts.MaxWriteBytesPerSec, opts.IsFoldBusy)
 	var rawBytes int64
 
+	const pacedHeaderChunk = 256 << 10
+	pw := &pacedChunkWriter{ctx: ctx, dst: tw, pacer: pacer, chunk: pacedHeaderChunk}
+
 	writeHeader := func(name string, size int64) error {
-		if err := pacer.wait(ctx, size); err != nil {
+		if err := pacer.waitFold(ctx); err != nil {
 			return err
 		}
 		if err := tw.WriteHeader(&tar.Header{
@@ -177,7 +181,7 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 		if err := writeHeader(name, int64(len(payload))); err != nil {
 			return err
 		}
-		if _, err := tw.Write(payload); err != nil {
+		if _, err := pw.Write(payload); err != nil {
 			return fmt.Errorf("snapshot writer: tar body %s: %w", name, err)
 		}
 		return nil
@@ -190,7 +194,7 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 		return nil, err
 	}
 	if err = writeHeader(agaveStatusCacheArchiveMember, txstatus.AgaveSnapshotSize(spec.StatusCache)); err == nil {
-		err = txstatus.WriteAgaveSnapshot(tw, spec.StatusCache)
+		err = txstatus.WriteAgaveSnapshot(pw, spec.StatusCache)
 	}
 	if err != nil {
 		_ = tw.Close()
@@ -354,7 +358,17 @@ func writeIncrementalAccounts(
 	}
 	// CommitBatch writes one record per key in offset order. Walk the pinned
 	// sequence newest first so winners are already ordered within each file.
-	seen := make(map[[32]byte]struct{})
+	// Estimate initial dedup map capacity from manifest file sizes (~80B/record)
+	// to avoid repeated 32-byte key map rehashes during live incremental export.
+	var estRecords int
+	for _, f := range boundary.Files {
+		if f.ManifestPath != "" {
+			if fi, serr := os.Stat(f.ManifestPath); serr == nil && fi.Size() > 128 {
+				estRecords += int(fi.Size() / 80)
+			}
+		}
+	}
+	seen := make(map[[32]byte]struct{}, estRecords)
 	byFile := make([][]fileOffsetPubkey, len(boundary.Files))
 	paths := make([]int, 0, len(boundary.Files))
 	var newerSeq uint64
@@ -366,30 +380,39 @@ func writeIncrementalAccounts(
 		if f.ManifestPath == "" {
 			return 0, 0, fmt.Errorf("snapshot writer: incremental source %s lacks manifest", f.Path)
 		}
-		man, err := accountsdb.ReadSegmentManifest(f.ManifestPath)
+		var recIdx int
+		var fileEntries []fileOffsetPubkey
+		var headerSeq uint64
+		err := accountsdb.VisitSegmentManifestWithHeader(f.ManifestPath, func(man accountsdb.ManifestHeader) error {
+			if man.Kind != accountsdb.ManifestKindFold || man.BatchSeq == 0 || (newerSeq != 0 && man.BatchSeq != newerSeq-1) ||
+				man.FileId != f.FileId || man.ThroughSlot != f.Slot || man.DataCRC != f.DataCRC || int64(man.DataLen) != f.ExpectedSize {
+				return fmt.Errorf("snapshot writer: inconsistent fold manifest %s", f.ManifestPath)
+			}
+			headerSeq = man.BatchSeq
+			return nil
+		}, func(r accountsdb.ManifestRecord) error {
+			if recIdx&4095 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			recIdx++
+			if r.OwnerSlot > 0 && r.OwnerSlot <= baseSlot {
+				return nil
+			}
+			if _, ok := seen[r.Pubkey]; ok {
+				return nil
+			}
+			fileEntries = append(fileEntries, fileOffsetPubkey{offset: r.Offset, pubkey: r.Pubkey})
+			return nil
+		})
 		if err != nil {
 			return 0, 0, fmt.Errorf("snapshot writer: read manifest %s: %w", f.ManifestPath, err)
 		}
-		if man.Kind != accountsdb.ManifestKindFold || man.BatchSeq == 0 || (newerSeq != 0 && man.BatchSeq != newerSeq-1) ||
-			man.FileId != f.FileId || man.ThroughSlot != f.Slot || man.DataCRC != f.DataCRC || int64(man.DataLen) != f.ExpectedSize {
-			return 0, 0, fmt.Errorf("snapshot writer: inconsistent fold manifest %s", f.ManifestPath)
-		}
-		newerSeq = man.BatchSeq
-		for i := range man.Records {
-			if i&4095 == 0 && ctx.Err() != nil {
-				return 0, 0, ctx.Err()
+		newerSeq = headerSeq
+		if len(fileEntries) > 0 {
+			for i := range fileEntries {
+				seen[fileEntries[i].pubkey] = struct{}{}
 			}
-			r := &man.Records[i]
-			if r.OwnerSlot > 0 && r.OwnerSlot <= baseSlot {
-				continue
-			}
-			if _, ok := seen[r.Pubkey]; ok {
-				continue
-			}
-			seen[r.Pubkey] = struct{}{}
-			byFile[fi] = append(byFile[fi], fileOffsetPubkey{offset: r.Offset, pubkey: r.Pubkey})
-		}
-		if len(byFile[fi]) > 0 {
+			byFile[fi] = fileEntries
 			paths = append(paths, fi)
 		}
 	}
@@ -660,6 +683,127 @@ func writeFullAccounts(
 		return readResult{data: out, pool: bp}
 	}
 
+	dirCache := newAppendVecDirCache()
+	defer dirCache.Close()
+
+	var copyBuf [256 << 10]byte
+	var tarHdr tar.Header
+	var nameBuf [64]byte
+	const fadviseBatchBytes = 4 << 20
+	const minFadviseFileBytes = 64 << 10
+	streamLargeNonSparse := func(src accountsdb.AppendVecSourceFile) error {
+		st, oerr := dirCache.OpenAndStat(src.Path)
+		if oerr != nil {
+			return fmt.Errorf("snapshot writer: open %s: %w", src.Path, oerr)
+		}
+		size := st.size
+		if size == 0 {
+			st.Close()
+			return nil
+		}
+		if size > maxAppendVecTarBytes {
+			st.Close()
+			return fmt.Errorf("snapshot writer: %s size %d exceeds max member size %d", src.Path, size, maxAppendVecTarBytes)
+		}
+		if src.ExpectedSize > 0 && size != src.ExpectedSize {
+			st.Close()
+			return fmt.Errorf("snapshot writer: %s size mismatch: expected %d, actual %d", src.Path, src.ExpectedSize, size)
+		}
+		if size > int64(len(copyBuf)) {
+			st.HintSequential()
+		}
+		nb := append(nameBuf[:0], "accounts/"...)
+		nb = strconv.AppendUint(nb, src.Slot, 10)
+		nb = append(nb, '.')
+		nb = strconv.AppendUint(nb, src.FileId, 10)
+		tarHdr = tar.Header{
+			Name:   string(nb),
+			Mode:   0o644,
+			Size:   size,
+			Format: tar.FormatGNU,
+		}
+		if herr := tw.WriteHeader(&tarHdr); herr != nil {
+			st.Close()
+			return herr
+		}
+		var crcHash io.Writer
+		var ieee interface{ Sum32() uint32 }
+		if src.DataCRC != 0 {
+			h := crc32.NewIEEE()
+			crcHash = h
+			ieee = h
+		}
+		var written int64
+		var droppedUpTo int64
+		for written < size {
+			toRead := int(min(int64(len(copyBuf)), size-written))
+			if err := pacer.wait(ctx, int64(toRead)); err != nil {
+				st.Close()
+				return err
+			}
+			n, rerr := st.ReadFull(copyBuf[:toRead])
+			if rerr != nil {
+				st.Close()
+				return fmt.Errorf("snapshot writer: stream %s: %w", src.Path, rerr)
+			}
+			if crcHash != nil {
+				_, _ = crcHash.Write(copyBuf[:n])
+			}
+			if _, werr := tw.Write(copyBuf[:n]); werr != nil {
+				st.Close()
+				return werr
+			}
+			written += int64(n)
+			if src.Slot+125 < boundary.ThroughSlot && size >= minFadviseFileBytes && written-droppedUpTo >= fadviseBatchBytes {
+				st.DropPages(droppedUpTo, written-droppedUpTo)
+				droppedUpTo = written
+			}
+		}
+		if src.Slot+125 < boundary.ThroughSlot && size >= minFadviseFileBytes && written > droppedUpTo {
+			st.DropPages(droppedUpTo, written-droppedUpTo)
+		}
+		st.Close()
+		if ieee != nil && ieee.Sum32() != src.DataCRC {
+			return fmt.Errorf("snapshot writer: %s CRC32 mismatch: expected 0x%08x, got 0x%08x", src.Path, src.DataCRC, ieee.Sum32())
+		}
+		*rawBytes += size
+		filesWritten++
+		return nil
+	}
+
+	// Single-worker fused path: avoids spawning producer + reader goroutines,
+	// extra locked OS threads, buffer pools, and per-file channel handoffs.
+	if opts.ReadWorkers <= 1 {
+		for i, n := 0, boundary.FileCount(); i < n; i++ {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			src := boundary.FileAt(i)
+			if src.Size == 0 && !src.IsSparse {
+				continue
+			}
+			if src.IsSparse {
+				sparseRepacked++
+				nBytes, serr := streamLargeSparseFile(ctx, tw, src, pacer)
+				if serr != nil {
+					return 0, 0, serr
+				}
+				if nBytes > 0 {
+					*rawBytes += nBytes
+					filesWritten++
+				}
+			} else {
+				if serr := streamLargeNonSparse(src); serr != nil {
+					return 0, 0, serr
+				}
+			}
+			if snapshotWriterBetweenFilesHookForTest != nil {
+				snapshotWriterBetweenFilesHookForTest(filesWritten)
+			}
+		}
+		return filesWritten, sparseRepacked, nil
+	}
+
 	pipeCtx, cancelPipe := context.WithCancel(ctx)
 	defer cancelPipe()
 
@@ -695,11 +839,12 @@ func writeFullAccounts(
 		defer prodWG.Done()
 		defer close(pipeCh)
 		defer close(readJobs)
-		for _, src := range boundary.Files {
+		for i, n := 0, boundary.FileCount(); i < n; i++ {
 			if err := pipeCtx.Err(); err != nil {
 				prodErrCh <- err
 				return
 			}
+			src := boundary.FileAt(i)
 			if src.Size == 0 && !src.IsSparse {
 				continue
 			}
@@ -737,75 +882,6 @@ func writeFullAccounts(
 		prodWG.Wait()
 		readerWG.Wait()
 	}()
-
-	var copyBuf [1 << 20]byte
-	streamLargeNonSparse := func(src accountsdb.AppendVecSourceFile) error {
-		f, oerr := os.Open(src.Path)
-		if oerr != nil {
-			return fmt.Errorf("snapshot writer: open %s: %w", src.Path, oerr)
-		}
-		hintSequentialRead(f)
-		fi, serr := f.Stat()
-		if serr != nil {
-			f.Close()
-			return fmt.Errorf("snapshot writer: stat %s: %w", src.Path, serr)
-		}
-		size := fi.Size()
-		if size > maxAppendVecTarBytes {
-			f.Close()
-			return fmt.Errorf("snapshot writer: %s size %d exceeds max member size %d", src.Path, size, maxAppendVecTarBytes)
-		}
-		if src.ExpectedSize > 0 && size != src.ExpectedSize {
-			f.Close()
-			return fmt.Errorf("snapshot writer: %s size mismatch: expected %d, actual %d", src.Path, src.ExpectedSize, size)
-		}
-		name := fmt.Sprintf("accounts/%d.%d", src.Slot, src.FileId)
-		if herr := tw.WriteHeader(&tar.Header{
-			Name:   name,
-			Mode:   0o644,
-			Size:   size,
-			Format: tar.FormatGNU,
-		}); herr != nil {
-			f.Close()
-			return herr
-		}
-		var crcHash io.Writer
-		var ieee interface{ Sum32() uint32 }
-		if src.DataCRC != 0 {
-			h := crc32.NewIEEE()
-			crcHash = h
-			ieee = h
-		}
-		var written int64
-		for written < size {
-			toRead := int(min(int64(len(copyBuf)), size-written))
-			if err := pacer.wait(ctx, int64(toRead)); err != nil {
-				f.Close()
-				return err
-			}
-			n, rerr := io.ReadFull(f, copyBuf[:toRead])
-			if rerr != nil {
-				f.Close()
-				return fmt.Errorf("snapshot writer: stream %s: %w", src.Path, rerr)
-			}
-			if crcHash != nil {
-				_, _ = crcHash.Write(copyBuf[:n])
-			}
-			if _, werr := tw.Write(copyBuf[:n]); werr != nil {
-				f.Close()
-				return werr
-			}
-			dropColdAfterRead(f, src, written, int64(n))
-			written += int64(n)
-		}
-		f.Close()
-		if ieee != nil && ieee.Sum32() != src.DataCRC {
-			return fmt.Errorf("snapshot writer: %s CRC32 mismatch: expected 0x%08x, got 0x%08x", src.Path, src.DataCRC, ieee.Sum32())
-		}
-		*rawBytes += size
-		filesWritten++
-		return nil
-	}
 	for entry := range pipeCh {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
@@ -1099,6 +1175,37 @@ func (p *writePacer) wait(ctx context.Context, nextBytes int64) error {
 			return nil
 		}
 	}
+}
+
+type pacedChunkWriter struct {
+	ctx   context.Context
+	dst   io.Writer
+	pacer *writePacer
+	chunk int
+}
+
+func (w *pacedChunkWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	chunk := w.chunk
+	if chunk <= 0 {
+		chunk = 256 << 10
+	}
+	var total int
+	for len(p) > 0 {
+		n := min(len(p), chunk)
+		if err := w.pacer.wait(w.ctx, int64(n)); err != nil {
+			return total, err
+		}
+		nw, err := w.dst.Write(p[:n])
+		total += nw
+		if err != nil {
+			return total, err
+		}
+		p = p[n:]
+	}
+	return total, nil
 }
 
 type countingWriter struct {

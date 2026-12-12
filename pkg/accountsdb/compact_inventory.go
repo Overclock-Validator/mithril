@@ -261,6 +261,10 @@ func (db *AccountsDb) invalidateCompactionInventoryLocked() {
 	}
 	db.compactInventory = nil
 	db.compactPinCache = nil
+	db.snapshotBootstrapFiles = nil
+	db.snapshotBootstrapDirs = nil
+	db.snapshotBootstrapRemoved = nil
+	db.snapshotBootstrapHigh = 0
 }
 
 // verifyManifestCRC checks a manifest's whole body against its CRC trailer, as
@@ -330,10 +334,19 @@ func (db *AccountsDb) trackAllocatedLocked(name string, allocated int64) {
 // trackRemovedLocked drops a data file and its manifest after a successful
 // removeSourceFiles.
 func (db *AccountsDb) trackRemovedLocked(dataPath, manifestPath string) {
+	baseData := filepath.Base(dataPath)
 	if inv := db.compactInventory; inv != nil {
-		delete(inv.data, filepath.Base(dataPath))
+		delete(inv.data, baseData)
 		if manifestPath != "" {
 			delete(inv.manifests, filepath.Base(manifestPath))
+		}
+	}
+	if len(db.snapshotBootstrapFiles) > 0 {
+		if _, fileId, ok := parseDataFileName(baseData); ok && fileId <= db.snapshotBootstrapHigh {
+			if db.snapshotBootstrapRemoved == nil {
+				db.snapshotBootstrapRemoved = make(map[uint64]struct{})
+			}
+			db.snapshotBootstrapRemoved[fileId] = struct{}{}
 		}
 	}
 }

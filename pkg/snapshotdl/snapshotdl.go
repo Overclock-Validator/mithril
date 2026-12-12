@@ -183,14 +183,14 @@ func DefaultSnapshotConfig() SnapshotConfig {
 
 		// Stage 2: Sustained speed test for top candidates
 		Stage2TopK:       8,   // Test up to top 8 in waves of 4 (early-stops after wave 1 when >=2 fast peers pass)
-		Stage2WarmSec:    2,   // 2 second warmup
+		Stage2WarmSec:    1,   // 1 second warmup (drains 50-150 MiB past TCP slow-start on fast peers)
 		Stage2MeasureSec: 2,   // 2 second measurement (4x 500ms stability buckets)
 		Stage2MinRatio:   0.6, // Collapse if speed drops below 60%
 		Stage2MinAbsMBs:  0.0, // Disabled (0 = no minimum)
 
 		// Node filtering
 		MaxRTTMs:            200,     // 200ms max RTT
-		TCPTimeoutMs:        800,     // 800ms TCP precheck
+		TCPTimeoutMs:        400,     // 400ms TCP precheck (fast dead-peer pruning)
 		MinNodeVersion:      "3.0.0", // Minimum Agave 3.0.0
 		AllowedNodeVersions: nil,     // Accept all versions >= minimum
 

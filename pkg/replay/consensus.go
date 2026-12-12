@@ -35,4 +35,9 @@ type ConsensusOpts struct {
 	// SnapshotService) around fork-switch rewinds.
 	BeforeRewind func()
 	AfterRewind  func(newThrough uint64)
+
+	// OnSlotReplayState is an optional lock-free signal fired strictly in live
+	// mode around active block execution so background snapshot I/O can yield
+	// during the short ~35ms execution window and run in the ~365ms slot gap.
+	OnSlotReplayState func(executing bool)
 }

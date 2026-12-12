@@ -203,7 +203,7 @@ loop:
 			}
 			valid = append(valid, res)
 			if hedgeTimer == nil && len(eps) > 1 {
-				hedgeTimer = time.NewTimer(1200 * time.Millisecond)
+				hedgeTimer = time.NewTimer(400 * time.Millisecond)
 				hedgeCh = hedgeTimer.C
 			}
 		case <-hedgeCh:
@@ -308,7 +308,7 @@ nodesLoop:
 			}
 			succeeded++
 			if hedgeTimer == nil && len(eps) > 1 {
-				hedgeTimer = time.NewTimer(2 * time.Second)
+				hedgeTimer = time.NewTimer(800 * time.Millisecond)
 				hedgeCh = hedgeTimer.C
 			}
 			for _, cn := range res.nodes {
