@@ -115,10 +115,6 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 	if err != nil {
 		return nil, fmt.Errorf("snapshot writer: encode manifest: %w", err)
 	}
-	statusBytes, err := txstatus.EncodeAgaveSnapshot(spec.StatusCache)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot writer: encode status_cache: %w", err)
-	}
 
 	opts := normalizeWriteOptions(spec.Options, isIncr)
 
@@ -165,24 +161,28 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 	pacer := newWritePacer(opts.MaxWriteBytesPerSec, opts.IsFoldBusy)
 	var rawBytes int64
 
-	writeRawMember := func(name string, payload []byte) error {
-		if err := pacer.wait(ctx, int64(len(payload))); err != nil {
+	writeHeader := func(name string, size int64) error {
+		if err := pacer.wait(ctx, size); err != nil {
 			return err
 		}
 		if err := tw.WriteHeader(&tar.Header{
 			Name:   name,
 			Mode:   0o644,
-			Size:   int64(len(payload)),
+			Size:   size,
 			Format: tar.FormatGNU,
 		}); err != nil {
 			return fmt.Errorf("snapshot writer: tar header %s: %w", name, err)
 		}
-		if len(payload) > 0 {
-			if _, err := tw.Write(payload); err != nil {
-				return fmt.Errorf("snapshot writer: tar body %s: %w", name, err)
-			}
+		rawBytes += size
+		return nil
+	}
+	writeRawMember := func(name string, payload []byte) error {
+		if err := writeHeader(name, int64(len(payload))); err != nil {
+			return err
 		}
-		rawBytes += int64(len(payload))
+		if _, err := tw.Write(payload); err != nil {
+			return fmt.Errorf("snapshot writer: tar body %s: %w", name, err)
+		}
 		return nil
 	}
 
@@ -192,11 +192,14 @@ func WriteSnapshotArchive(ctx context.Context, spec SnapshotBuildSpec) (*Snapsho
 		_ = tmpFile.Close()
 		return nil, err
 	}
-	if err := writeRawMember(agaveStatusCacheArchiveMember, statusBytes); err != nil {
+	if err = writeHeader(agaveStatusCacheArchiveMember, txstatus.AgaveSnapshotSize(spec.StatusCache)); err == nil {
+		err = txstatus.WriteAgaveSnapshot(tw, spec.StatusCache)
+	}
+	if err != nil {
 		_ = tw.Close()
 		_ = zw.Close()
 		_ = tmpFile.Close()
-		return nil, err
+		return nil, fmt.Errorf("snapshot writer: status_cache: %w", err)
 	}
 	manifestMember := fmt.Sprintf("snapshots/%d/%d", slot, slot)
 	if err := writeRawMember(manifestMember, manifestBytes); err != nil {
@@ -313,6 +316,25 @@ func normalizeWriteOptions(opts SnapshotWriteOptions, isIncr bool) SnapshotWrite
 	return opts
 }
 
+// Fold records are requested in offset order. Read through skipped records and
+// alignment gaps so the checksum covers the same bytes as the original commit.
+type foldReader struct {
+	*bufio.Reader
+	pos int64
+}
+
+func (r *foldReader) readAt(p []byte, off int64) (int, error) {
+	if off < r.pos || int64(int(off-r.pos)) != off-r.pos {
+		return 0, fmt.Errorf("invalid fold offset %d after %d", off, r.pos)
+	}
+	if _, err := r.Discard(int(off - r.pos)); err != nil {
+		return 0, err
+	}
+	n, err := io.ReadFull(r.Reader, p)
+	r.pos = off + int64(n)
+	return n, err
+}
+
 func writeIncrementalAccounts(
 	ctx context.Context,
 	tw *tar.Writer,
@@ -323,74 +345,52 @@ func writeIncrementalAccounts(
 	pacer *writePacer,
 	rawBytes *int64,
 ) (int, int64, error) {
-	type latestLoc struct {
-		path      string
-		offset    uint64
-		pubkey    solana.PublicKey
-		batchSeq  uint64
-		ownerSlot uint64
-	}
 	type fileOffsetPubkey struct {
 		offset uint64
 		pubkey solana.PublicKey
 	}
-	dedup := make(map[[32]byte]latestLoc)
-	for _, f := range boundary.Files {
+	// CommitBatch writes one record per key in offset order. Walk the pinned
+	// sequence newest first so winners are already ordered within each file.
+	seen := make(map[[32]byte]struct{})
+	byFile := make([][]fileOffsetPubkey, len(boundary.Files))
+	paths := make([]int, 0, len(boundary.Files))
+	var newerSeq uint64
+	for fi := len(boundary.Files) - 1; fi >= 0; fi-- {
+		f := boundary.Files[fi]
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
-		}
-		if f.ManifestPath == "" {
-			return 0, 0, fmt.Errorf("snapshot writer: incremental source %s lacks manifest", f.Path)
 		}
 		man, err := accountsdb.ReadSegmentManifest(f.ManifestPath)
 		if err != nil {
 			return 0, 0, fmt.Errorf("snapshot writer: read manifest %s: %w", f.ManifestPath, err)
 		}
+		if man.Kind != accountsdb.ManifestKindFold || man.BatchSeq == 0 || (newerSeq != 0 && man.BatchSeq != newerSeq-1) ||
+			man.FileId != f.FileId || man.ThroughSlot != f.Slot || man.DataCRC != f.DataCRC || int64(man.DataLen) != f.ExpectedSize {
+			return 0, 0, fmt.Errorf("snapshot writer: inconsistent fold manifest %s", f.ManifestPath)
+		}
+		newerSeq = man.BatchSeq
 		for i := range man.Records {
-			if i&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return 0, 0, err
-				}
+			if i&4095 == 0 && ctx.Err() != nil {
+				return 0, 0, ctx.Err()
 			}
 			r := &man.Records[i]
-			// If baseSlot falls inside an existing fold span, skip writes recorded
-			// at or below baseSlot unless test/synthetic callers omitted OwnerSlot.
-			if baseSlot > 0 && r.OwnerSlot > 0 && r.OwnerSlot <= baseSlot {
+			if r.OwnerSlot > 0 && r.OwnerSlot <= baseSlot {
 				continue
 			}
-			prev, ok := dedup[r.Pubkey]
-			if !ok || man.BatchSeq > prev.batchSeq || (man.BatchSeq == prev.batchSeq && r.OwnerSlot >= prev.ownerSlot) {
-				dedup[r.Pubkey] = latestLoc{
-					path:      f.Path,
-					offset:    r.Offset,
-					pubkey:    solana.PublicKey(r.Pubkey),
-					batchSeq:  man.BatchSeq,
-					ownerSlot: r.OwnerSlot,
-				}
+			if _, ok := seen[r.Pubkey]; ok {
+				continue
 			}
+			seen[r.Pubkey] = struct{}{}
+			byFile[fi] = append(byFile[fi], fileOffsetPubkey{offset: r.Offset, pubkey: r.Pubkey})
+		}
+		if len(byFile[fi]) > 0 {
+			paths = append(paths, fi)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return 0, 0, err
+	if len(paths) == 0 {
+		return 0, 0, ctx.Err()
 	}
-	if len(dedup) == 0 {
-		return 0, 0, nil
-	}
-
-	byFile := make(map[string][]fileOffsetPubkey)
-	for _, loc := range dedup {
-		byFile[loc.path] = append(byFile[loc.path], fileOffsetPubkey{offset: loc.offset, pubkey: loc.pubkey})
-	}
-	paths := make([]string, 0, len(byFile))
-	for p := range byFile {
-		if err := ctx.Err(); err != nil {
-			return 0, 0, err
-		}
-		paths = append(paths, p)
-		items := byFile[p]
-		sort.Slice(items, func(i, j int) bool { return items[i].offset < items[j].offset })
-	}
-	sort.Strings(paths)
+	sort.Slice(paths, func(i, j int) bool { return boundary.Files[paths[i]].Path < boundary.Files[paths[j]].Path })
 
 	chunkLimit := int(min(opts.IncrementalChunkBytes, maxAppendVecTarBytes))
 	if chunkLimit <= 0 {
@@ -440,7 +440,11 @@ func writeIncrementalAccounts(
 	}
 
 	var recScratch []byte
-	for _, p := range paths {
+	stream := &foldReader{Reader: bufio.NewReaderSize(nil, 256<<10)}
+	checksum := crc32.NewIEEE()
+	for _, fi := range paths {
+		src := boundary.Files[fi]
+		p := src.Path
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
@@ -451,7 +455,10 @@ func writeIncrementalAccounts(
 		if err != nil {
 			return 0, 0, fmt.Errorf("snapshot writer: open %s: %w", p, err)
 		}
-		items := byFile[p]
+		checksum.Reset()
+		stream.Reset(io.TeeReader(f, checksum))
+		stream.pos = 0
+		items := byFile[fi]
 		for i, item := range items {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -459,7 +466,7 @@ func writeIncrementalAccounts(
 					return 0, 0, err
 				}
 			}
-			rec, rerr := readAlignedAppendVecRecordInto(f, item.offset, item.pubkey, true, &hdr, &recScratch)
+			rec, rerr := readAlignedAppendVecRecordInto(stream.readAt, item.offset, item.pubkey, &hdr, &recScratch)
 			if rerr != nil {
 				f.Close()
 				return 0, 0, fmt.Errorf("snapshot writer: read %s@%d: %w", p, item.offset, rerr)
@@ -477,7 +484,14 @@ func writeIncrementalAccounts(
 			chunkBuf = append(chunkBuf, rec...)
 			acctsWritten++
 		}
+		tail, err := io.Copy(io.Discard, stream.Reader)
 		f.Close()
+		if err != nil {
+			return 0, 0, fmt.Errorf("snapshot writer: finish fold %s: %w", p, err)
+		}
+		if stream.pos+tail != src.ExpectedSize || checksum.Sum32() != src.DataCRC {
+			return 0, 0, fmt.Errorf("snapshot writer: fold size or CRC32 mismatch: %s", p)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -598,7 +612,7 @@ func writeFullAccounts(
 		bp := getBuf(min(maxPooledTarFileBytes, max(4096, len(recs)*256)))
 		out := (*bp)[:0]
 		for _, r := range recs {
-			rec, rerr := readAlignedAppendVecRecordInto(f, r.offset, r.pubkey, true, &hdr, &scratch)
+			rec, rerr := readAlignedAppendVecRecordInto(f.ReadAt, r.offset, r.pubkey, &hdr, &scratch)
 			if rerr != nil {
 				putBuf(bp)
 				return readResult{err: rerr}
@@ -888,7 +902,7 @@ func streamLargeSparseFile(ctx context.Context, tw *tar.Writer, src accountsdb.A
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		rec, rerr := readAlignedAppendVecRecordInto(f, r.offset, r.pubkey, true, &hdr, &scratch)
+		rec, rerr := readAlignedAppendVecRecordInto(f.ReadAt, r.offset, r.pubkey, &hdr, &scratch)
 		if rerr != nil {
 			return 0, rerr
 		}
@@ -902,16 +916,12 @@ func streamLargeSparseFile(ctx context.Context, tw *tar.Writer, src accountsdb.A
 	return packedSize, nil
 }
 
-func readAlignedAppendVecRecordInto(f *os.File, off uint64, expectedPubkey solana.PublicKey, checkPubkey bool, hdr *[appendVecRecordHeaderLen]byte, scratch *[]byte) ([]byte, error) {
-	if _, err := f.ReadAt(hdr[:], int64(off)); err != nil {
+func readAlignedAppendVecRecordInto(readAt func([]byte, int64) (int, error), off uint64, expectedPubkey solana.PublicKey, hdr *[appendVecRecordHeaderLen]byte, scratch *[]byte) ([]byte, error) {
+	if _, err := readAt(hdr[:], int64(off)); err != nil {
 		return nil, err
 	}
-	if checkPubkey {
-		var gotPK solana.PublicKey
-		copy(gotPK[:], hdr[16:48])
-		if gotPK != expectedPubkey {
-			return nil, fmt.Errorf("appendvec record pubkey mismatch at offset %d (manifest=%s disk=%s)", off, expectedPubkey, gotPK)
-		}
+	if gotPK := solana.PublicKey(hdr[16:48]); gotPK != expectedPubkey {
+		return nil, fmt.Errorf("appendvec record pubkey mismatch at offset %d (manifest=%s disk=%s)", off, expectedPubkey, gotPK)
 	}
 	dataLen := binary.LittleEndian.Uint64(hdr[8:16])
 	alignedLen := util.AlignUp(dataLen, 8)
@@ -925,7 +935,7 @@ func readAlignedAppendVecRecordInto(f *os.File, off uint64, expectedPubkey solan
 	buf := (*scratch)[:totalLen]
 	copy(buf[:appendVecRecordHeaderLen], hdr[:])
 	if dataLen > 0 {
-		if _, err := f.ReadAt(buf[appendVecRecordHeaderLen:appendVecRecordHeaderLen+int(dataLen)], int64(off+appendVecRecordHeaderLen)); err != nil {
+		if _, err := readAt(buf[appendVecRecordHeaderLen:appendVecRecordHeaderLen+int(dataLen)], int64(off+appendVecRecordHeaderLen)); err != nil {
 			return nil, err
 		}
 	}

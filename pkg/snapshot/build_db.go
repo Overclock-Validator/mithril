@@ -307,6 +307,68 @@ func prepareSnapshotIndexWorkDir(accountsDbDir string) (string, func(), error) {
 	return logsDir, cleanup, nil
 }
 
+// Validate the supplied manifests in a staging directory before clearing any
+// leftover import. The incremental manifest, if supplied, is the resume seed.
+func prepareSnapshotImport(ctx context.Context, paths []string, fullFile, incrFile string, expectedSlot int) (*SnapshotManifest, *SnapshotManifest, error) {
+	if err := os.MkdirAll(paths[0], 0775); err != nil {
+		return nil, nil, err
+	}
+	stage, err := os.MkdirTemp(paths[0], ".snapshot-manifest-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.RemoveAll(stage)
+	mlog.Log.Infof("Parsing full snapshot manifest...")
+	full, err := UnmarshalManifestFromSnapshot(ctx, fullFile, stage)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading snapshot manifest: %w", err)
+	}
+	if full.Bank == nil {
+		return nil, nil, fmt.Errorf("full snapshot manifest missing Bank section")
+	}
+	if p := full.BankIncrementalSnapshotPersistence; p != nil {
+		return nil, nil, fmt.Errorf("full snapshot unexpectedly contains BankIncrementalSnapshotPersistence (base slot %d)", p.FullSlot)
+	}
+	name := snapshotArchiveBaseName(fullFile)
+	if strings.HasPrefix(name, "incremental-snapshot-") || strings.HasPrefix(name, "incremental-snapshot.tar.") {
+		return nil, nil, fmt.Errorf("full snapshot expected, got incremental snapshot filename")
+	}
+	if rest, ok := strings.CutPrefix(name, "snapshot-"); ok {
+		if raw, _, ok := strings.Cut(rest, "-"); ok {
+			if slot, err := strconv.ParseUint(raw, 10, 64); err == nil && slot != full.Bank.Slot {
+				return nil, nil, fmt.Errorf("full snapshot filename slot %d does not match manifest slot %d", slot, full.Bank.Slot)
+			}
+		}
+	}
+	if expectedSlot > 1 && full.Bank.Slot != uint64(expectedSlot) {
+		return nil, nil, fmt.Errorf("full snapshot manifest slot %d does not match expected slot %d", full.Bank.Slot, expectedSlot)
+	}
+	var incr *SnapshotManifest
+	if incrFile != "" {
+		incr, err = UnmarshalManifestFromSnapshot(ctx, incrFile, stage)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading incremental snapshot manifest: %w", err)
+		}
+		if err := validateIncrementalAgainstFull(full, incr, 0, 0, incrFile); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	CleanAccountsDbDirs(paths)
+	if err := os.Rename(filepath.Join(stage, "manifest"), filepath.Join(paths[0], "manifest")); err != nil {
+		return nil, nil, err
+	}
+	if OnFullSnapshotManifestParsed != nil {
+		OnFullSnapshotManifestParsed(full)
+	}
+	if incr != nil && OnIncrementalManifestParsed != nil {
+		OnIncrementalManifestParsed(incr)
+	}
+	return full, incr, nil
+}
+
 func BuildAccountsDbPaths(
 	ctx context.Context,
 	snapshotFile string,
@@ -319,40 +381,12 @@ func BuildAccountsDbPaths(
 	}
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
-	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
-	CleanAccountsDbDirs(accountsPaths)
-
-	mlog.Log.Infof("Parsing full snapshot manifest...")
-	manifest, err := UnmarshalManifestFromSnapshot(ctx, snapshotFile, accountsDbDir)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	manifest, incrementalManifest, err := prepareSnapshotImport(ctx, accountsPaths, snapshotFile, incrementalSnapshotFile, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading snapshot manifest: %v", err)
-	}
-	if manifest.Bank == nil {
-		return nil, nil, fmt.Errorf("full snapshot manifest missing Bank section")
-	}
-	if manifest.BankIncrementalSnapshotPersistence != nil {
-		return nil, nil, fmt.Errorf("full snapshot %s unexpectedly contains BankIncrementalSnapshotPersistence (base slot %d)",
-			snapshotFile, manifest.BankIncrementalSnapshotPersistence.FullSlot)
-	}
-	mlog.Log.Infof("Parsed full snapshot manifest")
-	if OnFullSnapshotManifestParsed != nil {
-		OnFullSnapshotManifestParsed(manifest)
-	}
-
-	var incrementalManifest *SnapshotManifest
-	if incrementalSnapshotFile != "" {
-		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
-		incrementalManifest, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotFile, accountsDbDir)
-		if err != nil {
-			return nil, nil, fmt.Errorf("reading incremental snapshot manifest: %v", err)
-		}
-		if err := validateIncrementalAgainstFull(manifest, incrementalManifest, 0, 0, incrementalSnapshotFile); err != nil {
-			return nil, nil, err
-		}
-		mlog.Log.FileOnlyf("Parsed incremental snapshot manifest")
-		if OnIncrementalManifestParsed != nil {
-			OnIncrementalManifestParsed(incrementalManifest)
-		}
+		return nil, nil, err
 	}
 
 	start := time.Now()
@@ -776,15 +810,15 @@ func parseAppendVecTarName(headerName string) (uint64, uint64, error) {
 	return slot, origFileId, nil
 }
 
-func validateAppendVecSizeAgainstManifest(header *tar.Header, opts readTarOptions) error {
-	slot, origFileId, err := parseAppendVecTarName(header.Name)
-	if err != nil {
-		return err
-	}
+func (opts readTarOptions) inheritedStorage(slot uint64) bool {
+	return opts.isIncremental && opts.fallbackManifest != nil && opts.fallbackManifest.Bank != nil && slot <= opts.fallbackManifest.Bank.Slot
+}
+
+func validateAppendVecSizeAgainstManifest(header *tar.Header, opts readTarOptions, slot, origFileId uint64) error {
 	if opts.manifest != nil && opts.manifest.Bank != nil && opts.manifest.Bank.Slot > 0 && slot > opts.manifest.Bank.Slot {
 		return fmt.Errorf("appendvec %s slot %d exceeds manifest slot %d", header.Name, slot, opts.manifest.Bank.Slot)
 	}
-	if opts.isIncremental && opts.fallbackManifest != nil && opts.fallbackManifest.Bank != nil && slot <= opts.fallbackManifest.Bank.Slot {
+	if opts.inheritedStorage(slot) {
 		return fmt.Errorf("incremental appendvec %s is not newer than full snapshot slot %d", header.Name, opts.fallbackManifest.Bank.Slot)
 	}
 	if opts.manifest == nil || opts.manifest.AccountsDb == nil || len(opts.manifest.AccountsDb.Storages) == 0 {
@@ -1002,11 +1036,14 @@ func readTar(
 			cleanupPartial("invalid tar entry size")
 			return fmt.Errorf("invalid tar entry size %d for %s (max %d)", header.Size, header.Name, maxAppendVecTarBytes)
 		}
-		if verr := validateAppendVecSizeAgainstManifest(header, options); verr != nil {
+		avSlot, avID, verr := parseAppendVecTarName(header.Name)
+		if verr == nil {
+			verr = validateAppendVecSizeAgainstManifest(header, options, avSlot, avID)
+		}
+		if verr != nil {
 			cleanupPartial("invalid appendvec tar header")
 			return verr
 		}
-		avSlot, avID, _ := parseAppendVecTarName(header.Name)
 		seenStorages[slotFileKey{slot: avSlot, id: avID}] = struct{}{}
 		appendVecCount++
 
@@ -1058,7 +1095,7 @@ func readTar(
 		if options.manifest.AccountsDb != nil && len(options.manifest.AccountsDb.Storages) > 0 {
 			for slot, sav := range options.manifest.AccountsDb.Storages {
 				// Legacy incremental manifests also list storage inherited from the full snapshot.
-				if options.isIncremental && options.fallbackManifest != nil && options.fallbackManifest.Bank != nil && slot <= options.fallbackManifest.Bank.Slot {
+				if options.inheritedStorage(slot) {
 					continue
 				}
 				for _, av := range sav.AcctVecs {
