@@ -44,6 +44,12 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	require.Equal(t, replay.SnapshotTimingTandem, cfg.timingMode)
 	require.Equal(t, int64(400), cfg.throttleMBps)
 
+	svc, err := configureSnapshotService(t.Context(), nil, nil, nil, outDir)
+	require.NoError(t, err)
+	require.NotNil(t, svc)
+	svc.Drain()
+	require.DirExists(t, svc.OutputDir())
+
 	// Invalid timing warns and falls back to tandem
 	viper.Set("snapshot.export.timing", "bogus")
 	viper.Set("snapshot.export.throttle_mbps", 0)
@@ -158,6 +164,14 @@ func TestSaveReadyStateForBootstrapRecordsIncrementalProvenance(t *testing.T) {
 	require.NotNil(t, reloaded.IncrSnapshot)
 	seed := replay.NewSnapshotSeedTemplate(man, reloaded)
 	require.True(t, seed.InitialBaseIsDelta)
+	require.Equal(t, man.BootstrapIncrementalPath, reloaded.IncrSnapshot.Path)
+
+	man.BootstrapIncrementalPath = "https://example.test/private/token?key=sentinel"
+	_, err = saveReadyStateForBootstrap(dir, man, "snapshot", "mainnet", st.GenesisHash)
+	require.NoError(t, err)
+	reloaded, err = state.LoadState(dir)
+	require.NoError(t, err)
+	require.Equal(t, "https://example.test", reloaded.IncrSnapshot.Path)
 }
 
 func TestParseSlotNamesSupportsGenesisSlotZero(t *testing.T) {

@@ -35,7 +35,7 @@ func TestSnapshotServiceEndToEndFolds(t *testing.T) {
 	defer db.CloseDb()
 
 	seed := NewSnapshotSeedTemplate(nil, nil)
-	seed.InitialSlot = 1
+	seed.InitialSlot = 10
 	seed.InitialCapitalization = 1000
 	outDir := t.TempDir()
 
@@ -175,7 +175,17 @@ func TestSnapshotServiceEndToEndFolds(t *testing.T) {
 	a2, err := restoredDb.GetAccount(20, solana.PublicKey{2})
 	require.NoError(t, err)
 	require.Equal(t, uint64(222), a2.Lamports)
-	_ = txstatus.SnapshotSeedFileName
+
+	// Rebuilding the seed slot must not leave an extra hold after both drains.
+	for _, slot := range []uint64{30, 40} {
+		_, err = db.CommitBatch([]accounts.SlotDelta{{
+			Slot: slot, Delta: []*accounts.Account{{Key: solana.PublicKey{1}, Lamports: slot, Owner: solana.PublicKey{9}}},
+		}}, slot, map[uint64][32]byte{slot: {byte(slot)}}, []byte(`{}`))
+		require.NoError(t, err)
+	}
+	stats, err := db.CompactOnce(accountsdb.CompactionConfig{RewindHorizonBatches: 1, MinDeadFraction: 0.1})
+	require.NoError(t, err)
+	require.Positive(t, stats.FilesDeleted+stats.FilesCompacted)
 }
 
 func TestSnapshotServiceSlotIntervalAlignment(t *testing.T) {
@@ -415,6 +425,11 @@ func TestSnapshotServiceRegressionGuards(t *testing.T) {
 	require.NoFileExists(t, full15Path, "KeepFull=1 must prune older service-owned full on rotation")
 	require.FileExists(t, full20Path)
 	require.FileExists(t, unrelated)
+
+	// The incremental worker may finish after a full has retired its base.
+	late := &snapshot.SnapshotWriteStats{IsIncremental: true, BaseSlot: 15, Slot: 18}
+	svc2.archives = append(svc2.archives, late)
+	require.Equal(t, []*snapshot.SnapshotWriteStats{late}, svc2.pruneRetainedArchivesLocked())
 
 	// H3: rewind below 20 removes service-owned archive at slot 20 but preserves unrelated file.
 	svc2.AbortForRewind()

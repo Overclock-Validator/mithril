@@ -3,7 +3,9 @@ package txstatus
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -253,6 +255,25 @@ func TestEncodeAgaveSnapshotRoundTrip(t *testing.T) {
 	}
 	if got[0].Statuses[0].Keys[0] != k1 || got[0].Statuses[0].Keys[1] != k2 {
 		t.Fatalf("keys mismatch: %+v", got[0].Statuses[0].Keys)
+	}
+
+	// Cross a buffer boundary with a partial final batch.
+	keys := make([][CachedKeySize]byte, 3001)
+	keys[len(keys)-1] = k2
+	in[0].Statuses[0].Keys = keys
+	raw, err = EncodeAgaveSnapshot(in)
+	if err != nil || int64(len(raw)) != AgaveSnapshotSize(in) {
+		t.Fatalf("encoded size=%d, err=%v", len(raw), err)
+	}
+	got, err = DecodeAgaveSnapshot(raw)
+	if err != nil || len(got) != 2 || len(got[1].Statuses) != 1 || !slices.Equal(got[1].Statuses[0].Keys, keys) {
+		t.Fatalf("streamed keys mismatch: %v", err)
+	}
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	if err := WriteAgaveSnapshot(w, in); err != io.ErrClosedPipe {
+		t.Fatalf("write failure: got %v", err)
 	}
 
 	if _, err := EncodeAgaveSnapshot([]SnapshotSlotDelta{{

@@ -189,12 +189,13 @@ func TestIncrementalFinderPrefersIncOnlyFreshMirrorTestsIncURLAndUsesPeerCache(t
 		t.Fatalf("clusterNodesCalls = %d, want 1", clusterNodesCalls.Load())
 	}
 
-	// 2) Trigger incremental fallback (point fullSnapshotURL at unrelated closed host so same-source skips):
+	// 2) The preferred peer's incremental is 450 slots old, outside the configured band.
 	//    Must hit peer cache WITHOUT calling getClusterNodes a second time,
 	//    must NOT filter out inc-only peer2 (FullSlot==0),
 	//    and must select fresher+faster peer2 while testing IncURL (never FullURL for inc!).
 	beforeFullGets := peer1FullGets.Load()
-	incURL, base, end, err := GetIncrementalSnapshotURLFromSource(ctx, "", "http://127.0.0.1:1/snapshot-1000-X.tar.zst", 1550, 1000, snapCfg)
+	snapCfg.IncrementalThreshold = 100
+	incURL, base, end, err := GetIncrementalSnapshotURLFromSource(ctx, peer1.URL, info.URL, 1550, 1000, snapCfg)
 	if err != nil {
 		t.Fatalf("GetIncrementalSnapshotURL failed: %v", err)
 	}
