@@ -52,8 +52,8 @@ type TransactionStatusCheckpointHooks struct {
 // defaultFoldBatchSlots is the fold chunk size K when none is configured:
 // rooted slots fold to disk K at a time (union-deduped), and a trailing
 // partial chunk stays in RAM (bounded by K) until it fills or flush() runs.
-// 125 is an exact divisor of the standard 1,000-slot incremental snapshot rhythm (8*125 = 1,000).
-const defaultFoldBatchSlots = 125
+// Opt-in storage.fold_batch_slots=125 aligns 8 folds directly with 1,000-slot incremental snapshots.
+const defaultFoldBatchSlots = 128
 
 // FoldBatchSlots is the configured fold chunk size (storage.fold_batch_slots),
 // set by node startup before ReplayBlocks. Zero uses the default. Larger K =

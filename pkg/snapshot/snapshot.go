@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -31,7 +32,7 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 		return nil, err
 	}
 
-	tarReader, closer, err := newSnapshotReader(ctx, filename)
+	tarReader, bmr, closer, err := newSnapshotReaderWithProgress(ctx, filename, "")
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +79,12 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 	err = manifest.UnmarshalWithDecoder(decoder)
 	if err != nil {
 		return nil, err
+	}
+	rawBytes := writer.Bytes()
+	manifest.RawManifestSHA256 = sha256.Sum256(rawBytes)
+	manifest.HasRawManifestSHA256 = true
+	if bmr != nil && bmr.strongValidator != "" {
+		manifest.SourceValidator = bmr.strongValidator
 	}
 	if manifestSlotStr != "" && manifest.Bank != nil {
 		pathSlot, perr := strconv.ParseUint(manifestSlotStr, 10, 64)
@@ -173,6 +180,76 @@ func newSnapshotReader(ctx context.Context, filename string) (*tar.Reader, io.Cl
 	return newSnapshotReaderWithSave(ctx, filename, "")
 }
 
+// snapshotStreamCloser aborts the underlying transport before closing the
+// decompressor (Wait() on background decoder goroutines) and finally closes
+// the buffered output / file reader so stalled HTTP reads never block teardown
+// and TeeReader never races flushedFileCloser.
+type snapshotStreamCloser struct {
+	bmr    *bufmonreader
+	decomp io.Closer
+}
+
+func (sc *snapshotStreamCloser) Close() error {
+	var firstErr error
+	if sc.bmr != nil {
+		sc.bmr.AbortStream()
+	}
+	if sc.decomp != nil {
+		if err := sc.decomp.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if sc.bmr != nil {
+		if err := sc.bmr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// tarStreamTracker tracks bytes pulled from the decompressor stream and records
+// a sliding window of the final 1024 bytes so readTar can verify positive
+// tar end-of-archive zero trailer blocks even when Reader.Next sees EOF.
+type tarStreamTracker struct {
+	r       io.Reader
+	n       int64
+	last1K  [1024]byte
+	lastLen int
+}
+
+func (t *tarStreamTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		t.n += int64(n)
+		chunk := p[:n]
+		if len(chunk) >= len(t.last1K) {
+			copy(t.last1K[:], chunk[len(chunk)-len(t.last1K):])
+			t.lastLen = len(t.last1K)
+		} else if t.lastLen+len(chunk) <= len(t.last1K) {
+			copy(t.last1K[t.lastLen:], chunk)
+			t.lastLen += len(chunk)
+		} else {
+			keep := len(t.last1K) - len(chunk)
+			copy(t.last1K[:keep], t.last1K[t.lastLen-keep:t.lastLen])
+			copy(t.last1K[keep:], chunk)
+			t.lastLen = len(t.last1K)
+		}
+	}
+	return n, err
+}
+
+func (t *tarStreamTracker) trailingAllZero1K() bool {
+	if t.lastLen < len(t.last1K) {
+		return false
+	}
+	for _, b := range t.last1K {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // newSnapshotReaderWithSave creates a tar reader for a snapshot file or HTTP URL.
 // If filename is an HTTP URL and savePath is non-empty, the data will be saved
 // to disk while streaming (using io.TeeReader for parallel download+processing+saving).
@@ -189,9 +266,14 @@ func newSnapshotReaderWithSave(ctx context.Context, filename string, savePath st
 // newSnapshotReaderWithProgress creates a tar reader and also returns the bufmonreader
 // for progress tracking. Use bufmonreader.SetProgressCallback() to receive progress updates.
 func newSnapshotReaderWithProgress(ctx context.Context, filename string, savePath string) (*tar.Reader, *bufmonreader, io.Closer, error) {
+	tarReader, bmr, _, closer, err := newSnapshotReaderTracked(ctx, filename, savePath)
+	return tarReader, bmr, closer, err
+}
+
+func newSnapshotReaderTracked(ctx context.Context, filename string, savePath string) (*tar.Reader, *bufmonreader, *tarStreamTracker, io.Closer, error) {
 	snapshotType, typeErr := parseSnapshotType(filename)
 	if typeErr != nil && !errors.Is(typeErr, errExtensionlessSnapshotType) {
-		return nil, nil, nil, typeErr
+		return nil, nil, nil, nil, typeErr
 	}
 	var bmr *bufmonreader
 	var err error
@@ -201,7 +283,7 @@ func newSnapshotReaderWithProgress(ctx context.Context, filename string, savePat
 		var snapshotFile *os.File
 		snapshotFile, err = os.Open(filename)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("open %s: %w", filename, err)
+			return nil, nil, nil, nil, fmt.Errorf("open %s: %w", filename, err)
 		}
 		bmr, err = NewBufMonReaderFromFile(snapshotFile)
 		if err != nil {
@@ -209,7 +291,7 @@ func newSnapshotReaderWithProgress(ctx context.Context, filename string, savePat
 		}
 	}
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	var src io.Reader = bmr
@@ -217,25 +299,29 @@ func newSnapshotReaderWithProgress(ctx context.Context, filename string, savePat
 		br := bufio.NewReaderSize(bmr, 64*1024)
 		peek, perr := br.Peek(4)
 		if perr != nil && len(peek) < 4 {
+			bmr.AbortStream()
 			_ = bmr.Close()
-			return nil, nil, nil, fmt.Errorf("sniff snapshot compression for %s: %w", filename, perr)
+			return nil, nil, nil, nil, fmt.Errorf("sniff snapshot compression for %s: %w", filename, perr)
 		}
 		snapshotType, typeErr = detectSnapshotTypeFromMagic(peek)
 		if typeErr != nil {
+			bmr.AbortStream()
 			_ = bmr.Close()
-			return nil, nil, nil, fmt.Errorf("%s: %w", filename, typeErr)
+			return nil, nil, nil, nil, fmt.Errorf("%s: %w", filename, typeErr)
 		}
 		src = br
 	}
 
 	reader, err := readerForCompressionType(snapshotType, src)
 	if err != nil {
+		bmr.AbortStream()
 		_ = bmr.Close()
-		return nil, nil, nil, fmt.Errorf("opening compression reader: %v", err)
+		return nil, nil, nil, nil, fmt.Errorf("opening compression reader: %v", err)
 	}
 
-	closer := &multiCloser{closers: []io.Closer{reader, bmr}}
-	return tar.NewReader(reader), bmr, closer, nil
+	tracker := &tarStreamTracker{r: reader}
+	closer := &snapshotStreamCloser{bmr: bmr, decomp: reader}
+	return tar.NewReader(tracker), bmr, tracker, closer, nil
 }
 
 func LoadManifestFromFile(filename string) (*SnapshotManifest, error) {

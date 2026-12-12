@@ -318,14 +318,14 @@ func (va *VoteAccount) MarshalWithEncoder(encoder *bin.Encoder) error {
 		return err
 	}
 
-	collector := va.NodePubkey
-	if va.BlockRevenueCollector != nil {
-		collector = *va.BlockRevenueCollector
+	if va.BlockRevenueCollector == nil {
+		return fmt.Errorf("manifest encoder: missing historical BlockRevenueCollector for vote node %s", va.NodePubkey)
 	}
-	var comm uint16
-	if va.InflationRewardsCommissionBps != nil {
-		comm = *va.InflationRewardsCommissionBps
+	if va.InflationRewardsCommissionBps == nil {
+		return fmt.Errorf("manifest encoder: missing historical InflationRewardsCommissionBps for vote node %s", va.NodePubkey)
 	}
+	collector := *va.BlockRevenueCollector
+	comm := *va.InflationRewardsCommissionBps
 	vs := sealevel.VoteStateVersions{
 		Type: sealevel.VoteStateVersionV4,
 		V4: sealevel.VoteState4{
@@ -437,7 +437,7 @@ func (s *Stake) MarshalWithEncoder(encoder *bin.Encoder) error {
 	}
 	for _, k := range keys {
 		sp := s.StakeDelegations[k]
-		if err := encoder.WriteBytes(sp.Account[:], false); err != nil {
+		if err := encoder.WriteBytes(k[:], false); err != nil {
 			return err
 		}
 		if err := sp.Stake.Delegation.MarshalWithEncoder(encoder); err != nil {

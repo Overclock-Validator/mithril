@@ -12,6 +12,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/snapshot"
@@ -33,6 +34,9 @@ func TestSnapshotServiceDeltaBaseWaitsForFull(t *testing.T) {
 	defer db.CloseDb()
 
 	txCache := NewTransactionStatusCache()
+	prevStatusSlot := uint64(0)
+	revCollector := solana.PublicKey{2}
+	zeroComm := uint16(0)
 	seed := NewSnapshotSeedTemplate(nil, nil)
 	seed.InitialSlot = 100
 	seed.InitialCapitalization = 1000
@@ -65,6 +69,9 @@ func TestSnapshotServiceDeltaBaseWaitsForFull(t *testing.T) {
 			Slot: slot, Delta: []*accounts.Account{{Key: solana.PublicKey{byte(slot % 255)}, Lamports: slot, Owner: solana.PublicKey{9}}},
 		}}, slot, map[uint64][32]byte{slot: bh}, []byte(`{}`))
 		require.NoError(t, err)
+		require.NoError(t, txCache.CommitBlock(&b.Block{Slot: slot, ParentSlot: prevStatusSlot}))
+		txCache.Root(slot)
+		prevStatusSlot = slot
 		snap, err := txCache.CaptureSnapshotThrough(slot)
 		require.NoError(t, err)
 		txc := slot
@@ -79,8 +86,13 @@ func TestSnapshotServiceDeltaBaseWaitsForFull(t *testing.T) {
 			},
 			EpochStakes: []epochstakes.Snapshot{{
 				Epoch: 0, TotalStake: 100,
-				Stakes:       map[solana.PublicKey]uint64{{1}: 100},
-				VoteAccounts: map[solana.PublicKey]*epochstakes.VoteAccount{{1}: {Lamports: 10, NodePubkey: solana.PublicKey{2}}},
+				Stakes: map[solana.PublicKey]uint64{{1}: 100},
+				VoteAccounts: map[solana.PublicKey]*epochstakes.VoteAccount{{1}: {
+					Lamports:                      10,
+					NodePubkey:                    solana.PublicKey{2},
+					BlockRevenueCollector:         &revCollector,
+					InflationRewardsCommissionBps: &zeroComm,
+				}},
 			}},
 			StatusSnapshot: snap,
 		})

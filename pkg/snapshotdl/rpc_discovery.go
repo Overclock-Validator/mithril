@@ -26,11 +26,12 @@ const (
 )
 
 var snapshotRPCHTTPClient = &http.Client{
+	CheckRedirect: SafeRedirectPolicy,
 	Transport: &http.Transport{
-		DialContext: (&net.Dialer{
+		DialContext: SafeSnapshotDialContext(&net.Dialer{
 			Timeout:   8 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}),
 		TLSHandshakeTimeout:   8 * time.Second,
 		ResponseHeaderTimeout: 12 * time.Second,
 		MaxIdleConns:          32,
@@ -84,9 +85,10 @@ func callSolanaJSONRPC(ctx context.Context, endpoint, method string, out any) er
 		return err
 	}
 
+	ctx = ContextForSnapshotURL(ctx, endpoint)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("build %s request for %s: %s", method, RedactURL(endpoint), SanitizeURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -94,49 +96,43 @@ func callSolanaJSONRPC(ctx context.Context, endpoint, method string, out any) er
 
 	resp, err := snapshotRPCHTTPClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("call %s on %s: %s", method, RedactURL(endpoint), SanitizeURLError(err))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("read %s response from %s: %w", method, endpoint, err)
+		return fmt.Errorf("read %s response from %s: %s", method, RedactURL(endpoint), SanitizeURLError(err))
 	}
 	if len(body) > maxRPCResponseBytes {
-		return fmt.Errorf("%s response from %s exceeded %d bytes", method, endpoint, maxRPCResponseBytes)
+		return fmt.Errorf("%s response from %s exceeded %d bytes", method, RedactURL(endpoint), maxRPCResponseBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 120 {
-			snippet = snippet[:120] + "..."
-		}
-		if snippet != "" {
-			return fmt.Errorf("HTTP %d from %s (%s): %s", resp.StatusCode, endpoint, method, snippet)
-		}
-		return fmt.Errorf("HTTP %d from %s (%s)", resp.StatusCode, endpoint, method)
+		return fmt.Errorf("HTTP %d from %s (%s)", resp.StatusCode, RedactURL(endpoint), method)
 	}
 
 	var envelope jsonRPCResponse
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return fmt.Errorf("decode %s envelope from %s: %w", method, endpoint, err)
+		return fmt.Errorf("decode %s envelope from %s: %v", method, RedactURL(endpoint), err)
 	}
 	if envelope.Error != nil {
-		return fmt.Errorf("RPC error %d from %s (%s): %s", envelope.Error.Code, endpoint, method, envelope.Error.Message)
+		return fmt.Errorf("RPC error %d from %s (%s): %s", envelope.Error.Code, RedactURL(endpoint), method, envelope.Error.Message)
 	}
 	if err := json.Unmarshal(envelope.Result, out); err != nil {
-		return fmt.Errorf("decode %s result from %s: %w", method, endpoint, err)
+		return fmt.Errorf("decode %s result from %s: %v", method, RedactURL(endpoint), err)
 	}
 	return nil
 }
 
-// fetchClusterReferenceSlot queries all configured RPC endpoints in parallel
-// and returns the highest observed chain slot alongside the fastest/freshest
-// responding endpoint.
+// fetchClusterReferenceSlot queries configured RPC endpoints in parallel
+// and returns the upper-median slot across >= 3 RPCs (or highest valid
+// slot for 1-2 RPCs), preferring the lowest-RTT endpoint at that slot.
 func fetchClusterReferenceSlot(ctx context.Context, endpoints []string) (int, string, error) {
 	eps := uniqueRPCEndpoints(endpoints...)
 	if len(eps) == 0 {
 		return 0, "", fmt.Errorf("no RPC endpoints configured")
 	}
+	ctx = WithAllowedPrivateHosts(ctx, eps...)
 
 	type slotOutcome struct {
 		idx      int
@@ -158,10 +154,17 @@ func fetchClusterReferenceSlot(ctx context.Context, endpoints []string) (int, st
 			reqCtx, cancel := context.WithTimeout(qCtx, 8*time.Second)
 			defer cancel()
 			start := time.Now()
+			var slotPtr *uint64
+			err := callSolanaJSONRPC(reqCtx, endpoint, "getSlot", &slotPtr)
+			if err == nil && slotPtr == nil {
+				err = fmt.Errorf("RPC %s returned null getSlot result", RedactURL(endpoint))
+			}
 			var slot uint64
-			err := callSolanaJSONRPC(reqCtx, endpoint, "getSlot", &slot)
+			if slotPtr != nil {
+				slot = *slotPtr
+			}
 			if err == nil && slot > math.MaxInt64 {
-				err = fmt.Errorf("RPC %s returned slot overflow %d", endpoint, slot)
+				err = fmt.Errorf("RPC %s returned slot overflow %d", RedactURL(endpoint), slot)
 			}
 			ch <- slotOutcome{
 				idx:      idx,
@@ -219,14 +222,22 @@ loop:
 		return valid[i].rtt < valid[j].rtt
 	})
 
-	// When >= 3 RPCs responded, take the upper median to resist a single rogue
-	// RPC advertising a huge slot; for 1-2 RPCs pick the freshest valid slot.
-	chosen := valid[len(valid)-1]
+	// Upper median across >= 3 RPCs (highest valid slot for 1-2 RPCs), then
+	// select the lowest-RTT endpoint matching that slot.
+	targetIdx := len(valid) - 1
 	if len(valid) >= 3 {
-		chosen = valid[len(valid)/2]
+		targetIdx = len(valid) / 2
+	}
+	targetSlot := valid[targetIdx].slot
+	chosen := valid[targetIdx]
+	for _, cand := range valid {
+		if cand.slot == targetSlot {
+			chosen = cand // sorted by rtt ascending within each slot
+			break
+		}
 	}
 	if len(errs) > 0 {
-		mlog.Log.Infof("getSlot succeeded via %s (slot=%d); %d other RPC(s) failed: %v", chosen.endpoint, chosen.slot, len(errs), errors.Join(errs...))
+		mlog.Log.Infof("getSlot succeeded via %s (slot=%d); %d other RPC(s) failed: %v", RedactURL(chosen.endpoint), chosen.slot, len(errs), errors.Join(errs...))
 	}
 	return chosen.slot, chosen.endpoint, nil
 }
@@ -243,6 +254,7 @@ func fetchClusterSnapshotNodes(
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("no RPC endpoints configured")
 	}
+	ctx = WithAllowedPrivateHosts(ctx, eps...)
 
 	type nodesOutcome struct {
 		endpoint string

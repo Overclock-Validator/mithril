@@ -64,6 +64,13 @@ func BuildAccountsDbAuto(
 	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
 		return nil, nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Attach operator-configured RPC/source endpoints to ctx so HTTP downloads
+	// enforce public-only dialing and redirect policies against unapproved peers.
+	ctx = snapshotdl.WithAllowedPrivateHosts(ctx, append(append([]string(nil), snapCfg.RPCAddresses...), snapCfg.PreferredFullSourceRPC)...)
+	ctx = snapshotdl.WithSnapshotDownloadRedirectPolicy(ctx, snapCfg)
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
 	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
@@ -156,17 +163,24 @@ func BuildAccountsDbAuto(
 		dp.Start()
 	}
 
+	fullFinalize := &readTarDeferredCommit{}
 	err = readTar(ctx, wg, fullSnapshotFile, pools, readTarOptions{
 		savePath:        fullSavePath,
 		progress:        dp,
 		statusCachePath: retainedStatusCachePath(accountsDbDir),
 		manifest:        manifest,
+		deferFinalize:   fullFinalize,
 	})
 	// A successful archive read is not a successful build until all three
 	// worker stages have drained without error.
 	workerErr := waitForSnapshotWorkers(wg, pools)
 	if err == nil {
 		err = workerErr
+	}
+	if err == nil {
+		err = fullFinalize.Commit()
+	} else {
+		fullFinalize.Abort()
 	}
 	if err != nil {
 		if dp != nil {
@@ -192,7 +206,7 @@ func BuildAccountsDbAuto(
 	// callers' initial reference may even be the full slot itself — against
 	// which any incremental looks fresh and the staleness gate never fires
 	// (the bug that bootstrapped 81k slots behind on the Alpenglow cluster).
-	if fresh, rerr := snapshotdl.GetReferenceSlot(snapCfg); rerr == nil && fresh > referenceSlot {
+	if fresh, rerr := snapshotdl.GetReferenceSlotWithContext(ctx, snapCfg); rerr == nil && fresh > referenceSlot {
 		if referenceSlot > 0 && fresh > referenceSlot+1000 {
 			mlog.Log.Infof("refreshed incremental freshness reference: %d -> %d (tip advanced during full snapshot build)", referenceSlot, fresh)
 		}
@@ -204,7 +218,7 @@ func BuildAccountsDbAuto(
 	// Get incremental snapshot URL (tries same source first, then searches if needed)
 	mlog.Log.Infof("finding incremental snapshot matching full slot %d...", fullSnapshotSlot)
 	incrSnapshotDlStart := time.Now()
-	incrementalSnapshotPath, _, incrSlot, err := snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
+	incrementalSnapshotPath, incrBase, incrSlot, err := snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
 	if err != nil {
 		// Return error instead of fatal exit so caller can handle gracefully
 		errMsg := fmt.Sprintf("failed to find incremental snapshot: %v", err)
@@ -218,7 +232,7 @@ func BuildAccountsDbAuto(
 		}
 		return nil, nil, fmt.Errorf("%s", errMsg)
 	}
-	mlog.Log.Debugf("found incremental snapshot URL in %s: %s", fmtDuration(time.Since(incrSnapshotDlStart)), incrementalSnapshotPath)
+	mlog.Log.Debugf("found incremental snapshot URL in %s: %s", fmtDuration(time.Since(incrSnapshotDlStart)), snapshotdl.RedactURL(incrementalSnapshotPath))
 
 	// Retry loop for incremental snapshot download
 	// If download fails mid-way (not context cancellation), re-discover sources and retry
@@ -230,12 +244,12 @@ func BuildAccountsDbAuto(
 		if incrAttempt > 0 {
 			// Re-discover incremental snapshot URL (sources may have changed)
 			mlog.Log.Infof("Incremental download failed, re-discovering sources (attempt %d/%d)...", incrAttempt+1, maxIncrRetries)
-			incrementalSnapshotPath, _, incrSlot, err = snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
+			incrementalSnapshotPath, incrBase, incrSlot, err = snapshotdl.GetIncrementalSnapshotURLFromSource(ctx, snapCfg.PreferredFullSourceRPC, fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
 			if err != nil {
 				mlog.Log.Errorf("Failed to re-discover incremental snapshot: %v", err)
 				continue
 			}
-			mlog.Log.Infof("Found new incremental snapshot URL: %s (slot %d)", incrementalSnapshotPath, incrSlot)
+			mlog.Log.Infof("Found new incremental snapshot URL: %s (slot %d)", snapshotdl.RedactURL(incrementalSnapshotPath), incrSlot)
 		}
 
 		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
@@ -245,20 +259,8 @@ func BuildAccountsDbAuto(
 			mlog.Log.Errorf("reading incremental snapshot manifest: %v", err)
 			continue
 		}
-		if incrementalManifestCopy.Bank == nil {
-			err = fmt.Errorf("incremental snapshot %s has invalid manifest (nil Bank)", incrementalSnapshotPath)
-			mlog.Log.Errorf("%v", err)
-			continue
-		}
-		if incrementalManifestCopy.Bank.Slot <= manifest.Bank.Slot {
-			err = fmt.Errorf("incremental snapshot slot %d must exceed full snapshot slot %d", incrementalManifestCopy.Bank.Slot, manifest.Bank.Slot)
-			mlog.Log.Errorf("%v", err)
-			continue
-		}
-		if incrementalManifestCopy.BankIncrementalSnapshotPersistence != nil &&
-			incrementalManifestCopy.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
-			err = fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
-				incrementalManifestCopy.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
+		if verr := validateIncrementalAgainstFull(manifest, incrementalManifestCopy, uint64(incrBase), uint64(incrSlot), incrementalSnapshotPath); verr != nil {
+			err = verr
 			mlog.Log.Errorf("%v", err)
 			continue
 		}
@@ -283,21 +285,28 @@ func BuildAccountsDbAuto(
 			}
 		}
 
+		incrFinalize := &readTarDeferredCommit{}
 		err = readTar(ctx, wg, incrementalSnapshotPath, pools, readTarOptions{
 			savePath:         incrSavePath,
 			isIncremental:    true,
 			statusCachePath:  retainedStatusCachePath(accountsDbDir),
 			manifest:         incrementalManifest,
 			fallbackManifest: manifest,
+			deferFinalize:    incrFinalize,
 		})
 		workerErr = waitForSnapshotWorkers(wg, pools)
 		if workerErr != nil {
+			incrFinalize.Abort()
 			return nil, nil, fmt.Errorf("processing incremental snapshot workers: %w", workerErr)
 		}
-		// Do not retry a second incremental into already-dirty ShardLogger / appendVecDirs;
-		// fail out cleanly so caller resets AccountsDB dirs if falling back to another source.
 		if err != nil {
-			return nil, nil, fmt.Errorf("streaming incremental snapshot %s: %w", incrementalSnapshotPath, err)
+			incrFinalize.Abort()
+			// Do not retry a second incremental into already-dirty ShardLogger / appendVecDirs;
+			// fail out cleanly so caller resets AccountsDB dirs if falling back to another source.
+			return nil, nil, fmt.Errorf("streaming incremental snapshot %s: %w", snapshotdl.RedactURL(incrementalSnapshotPath), err)
+		}
+		if err := incrFinalize.Commit(); err != nil {
+			return nil, nil, fmt.Errorf("finalizing incremental snapshot %s: %w", snapshotdl.RedactURL(incrementalSnapshotPath), err)
 		}
 		break
 	}
@@ -351,11 +360,6 @@ func BuildAccountsDbAuto(
 		return nil, nil, err
 	}
 
-	if incrementalManifest.BankIncrementalSnapshotPersistence != nil &&
-		incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot != manifest.Bank.Slot {
-		return nil, nil, fmt.Errorf("incremental snapshot base slot %d does not match full snapshot slot %d",
-			incrementalManifest.BankIncrementalSnapshotPersistence.FullSlot, manifest.Bank.Slot)
-	}
 	bankHashOutputFileName := filepath.Join(accountsDbDir, "bank_hash")
 	if err := os.WriteFile(bankHashOutputFileName, incrementalManifest.Bank.Hash[:], 0644); err != nil {
 		mlog.Log.Errorf("error writing bank hash=%x to file=%s: %s", incrementalManifest.Bank.Hash, bankHashOutputFileName, err)
@@ -384,7 +388,7 @@ func BuildAccountsDbAuto(
 	}
 
 	var latestSlot uint64
-	if refSlot, rerr := snapshotdl.GetReferenceSlot(snapCfg); rerr == nil && refSlot > 0 {
+	if refSlot, rerr := snapshotdl.GetReferenceSlotWithContext(ctx, snapCfg); rerr == nil && refSlot > 0 {
 		latestSlot = uint64(refSlot)
 	} else {
 		err = rerr

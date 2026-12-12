@@ -45,6 +45,7 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 		return nil, err
 	}
 	endpoints := uniqueRPCEndpoints(append([]string{preferredRPC}, cfg.RPCAddresses...)...)
+	ctx = WithAllowedPrivateHosts(ctx, endpoints...)
 	if !sc.OnlyKnownRPC {
 		nodes, err := fetchClusterSnapshotNodes(ctx, endpoints, nil, false)
 		if err != nil {
@@ -64,16 +65,29 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 	}
 
 	nodes, lastErr := fetchClusterSnapshotNodes(ctx, endpoints, known, true)
-	seenAddr := make(map[string]struct{}, len(nodes))
+	seenKeys := make(map[string]struct{}, len(nodes)*2)
 	for _, n := range nodes {
-		seenAddr[n.Address] = struct{}{}
+		for _, k := range snapshotEndpointKeys(n.Address) {
+			seenKeys[k] = struct{}{}
+		}
 	}
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if _, exists := seenAddr[endpoint]; exists {
+		epKeys := snapshotEndpointKeys(endpoint)
+		alreadySeen := false
+		for _, k := range epKeys {
+			if _, exists := seenKeys[k]; exists {
+				alreadySeen = true
+				break
+			}
+		}
+		if alreadySeen {
 			continue
+		}
+		for _, k := range epKeys {
+			seenKeys[k] = struct{}{}
 		}
 		node, err := configuredKnownValidatorRPCNode(ctx, endpoint, known)
 		if err != nil {
@@ -83,7 +97,6 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 			continue
 		}
 		nodes = append(nodes, node)
-		seenAddr[node.Address] = struct{}{}
 	}
 	if len(nodes) > 0 {
 		mlog.Log.Infof("Restricted snapshot discovery to %d known-validator RPC node(s)", len(nodes))
@@ -96,6 +109,7 @@ func discoverSnapshotRPCNodes(ctx context.Context, sc SnapshotConfig, cfg config
 }
 
 func configuredKnownValidatorRPCNode(ctx context.Context, endpoint string, known map[solana.PublicKey]struct{}) (rpc.RPCNode, error) {
+	ctx = WithAllowedPrivateHosts(ctx, endpoint)
 	requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var identity struct {

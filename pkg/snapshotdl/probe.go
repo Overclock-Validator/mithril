@@ -1,12 +1,12 @@
 package snapshotdl
 
 import (
-	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -17,28 +17,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/solana-snapshot-finder-go/pkg/config"
 	"github.com/Overclock-Validator/solana-snapshot-finder-go/pkg/rpc"
 )
 
 var (
-	fullSnapshotNameRe = regexp.MustCompile(`^snapshot-(\d+)-([a-zA-Z0-9]+)\.tar\.(zst|bz2|gz|xz)$`)
-	incSnapshotNameRe  = regexp.MustCompile(`^incremental-snapshot-(\d+)-(\d+)-([a-zA-Z0-9]+)\.tar\.(zst|bz2|gz|xz)$`)
+	fullSnapshotNameRe = regexp.MustCompile(`^snapshot-(\d+)-([a-zA-Z0-9]+)\.tar\.(zst|lz4)$`)
+	incSnapshotNameRe  = regexp.MustCompile(`^incremental-snapshot-(\d+)-(\d+)-([a-zA-Z0-9]+)\.tar\.(zst|lz4)$`)
 
 	probeFullPaths = []string{
 		"/snapshot.tar.zst",
+		"/snapshot.tar.lz4",
 		"/snapshot.tar.bz2",
-		"/snapshot.tar.gz",
-		"/snapshot.tar.xz",
 	}
 	probeIncPaths = []string{
 		"/incremental-snapshot.tar.zst",
+		"/incremental-snapshot.tar.lz4",
 		"/incremental-snapshot.tar.bz2",
-		"/incremental-snapshot.tar.gz",
-		"/incremental-snapshot.tar.xz",
 	}
 
 	probeHeadTransport = &http.Transport{
@@ -91,10 +89,11 @@ func probeTCPConnect(ctx context.Context, addr string, timeoutMs int) (float64, 
 	if timeoutMs <= 0 {
 		timeoutMs = rpc.DefaultTCPTimeoutMs
 	}
+	dialCtx := ContextForSnapshotURL(ctx, addr)
 	hostPort := extractAddrHostPort(addr)
-	d := net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	dialFn := SafeSnapshotDialContext(&net.Dialer{Timeout: time.Duration(timeoutMs) * time.Millisecond})
 	start := time.Now()
-	conn, err := d.DialContext(ctx, "tcp", hostPort)
+	conn, err := dialFn(dialCtx, "tcp", hostPort)
 	if err != nil {
 		return 0, false
 	}
@@ -206,20 +205,29 @@ func isRedirectStatus(code int) bool {
 func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, allowGenericStatic bool) (resolvedEndpoint, error) {
 	base, err := url.Parse(baseURLStr)
 	if err != nil {
-		return resolvedEndpoint{}, err
+		return resolvedEndpoint{}, fmt.Errorf("invalid base URL: %s", SanitizeURLError(err))
 	}
 	target, err := url.Parse(relPath)
 	if err != nil {
-		return resolvedEndpoint{}, err
+		return resolvedEndpoint{}, fmt.Errorf("invalid relative path: %s", SanitizeURLError(err))
 	}
-	currURL := base.ResolveReference(target).String()
+	currParsedURL := base.ResolveReference(target)
+	if verr := ValidateSnapshotURLTransition(ctx, base, currParsedURL); verr != nil {
+		return resolvedEndpoint{}, verr
+	}
+	currURL := currParsedURL.String()
 	ctx = ContextForSnapshotURL(ctx, currURL)
 	var hop1RTT float64
+
+	hasUnsupportedExt := func(name string) bool {
+		l := strings.ToLower(strings.TrimSpace(name))
+		return strings.HasSuffix(l, ".bz2") || strings.HasSuffix(l, ".gz") || strings.HasSuffix(l, ".xz")
+	}
 
 	for hop := 0; hop < 4; hop++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodHead, currURL, nil)
 		if err != nil {
-			return resolvedEndpoint{}, err
+			return resolvedEndpoint{}, fmt.Errorf("build HEAD %s: %s", RedactURL(currURL), SanitizeURLError(err))
 		}
 		req.Header.Set("User-Agent", snapshotHTTPUserAgent)
 		start := time.Now()
@@ -229,7 +237,7 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 			hop1RTT = rttMs
 		}
 		if err != nil {
-			return resolvedEndpoint{}, err
+			return resolvedEndpoint{}, fmt.Errorf("HEAD %s: %s", RedactURL(currURL), SanitizeURLError(err))
 		}
 
 		// Fall back once to a 1-byte Range GET if the server rejects HEAD (405/501).
@@ -237,7 +245,7 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 			_ = resp.Body.Close()
 			gReq, gErr := http.NewRequestWithContext(ctx, http.MethodGet, currURL, nil)
 			if gErr != nil {
-				return resolvedEndpoint{}, gErr
+				return resolvedEndpoint{}, fmt.Errorf("build GET %s: %s", RedactURL(currURL), SanitizeURLError(gErr))
 			}
 			gReq.Header.Set("User-Agent", snapshotHTTPUserAgent)
 			gReq.Header.Set("Range", "bytes=0-0")
@@ -248,15 +256,18 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 				hop1RTT = rttMs
 			}
 			if err != nil {
-				return resolvedEndpoint{}, err
+				return resolvedEndpoint{}, fmt.Errorf("GET %s: %s", RedactURL(currURL), SanitizeURLError(err))
 			}
 		}
 
 		status := resp.StatusCode
 		statusStr := resp.Status
 		loc := strings.TrimSpace(resp.Header.Get("Location"))
-		cl := parseTotalSizeFromContentRange(resp.Header.Get("Content-Range"))
-		if cl <= 0 && status != http.StatusPartialContent && !isRedirectStatus(status) {
+		var cl int64 = -1
+		if status == http.StatusPartialContent {
+			cl = parseTotalSizeFromContentRange(resp.Header.Get("Content-Range"))
+		}
+		if cl <= 0 && !isRedirectStatus(status) {
 			cl = resp.ContentLength
 		}
 		fn := filenameFromResponse(currURL, resp)
@@ -269,7 +280,7 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 			currParsed, perr := url.Parse(currURL)
 			locParsed, lerr := url.Parse(loc)
 			if perr != nil || lerr != nil {
-				return resolvedEndpoint{}, fmt.Errorf("invalid redirect URL %q", loc)
+				return resolvedEndpoint{}, fmt.Errorf("invalid redirect URL from %s", RedactURL(currURL))
 			}
 			nextParsed := currParsed.ResolveReference(locParsed)
 			if verr := ValidateSnapshotURLTransition(ctx, currParsed, nextParsed); verr != nil {
@@ -280,6 +291,12 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 			nextFn := filenameFromResponse(nextURL, nil)
 			_, isFull := parseFullSnapshotFilename(nextFn)
 			_, _, isInc := parseIncrementalSnapshotFilename(nextFn)
+			if hasUnsupportedExt(nextFn) {
+				return resolvedEndpoint{}, &probeStatusError{
+					statusCode: http.StatusNotFound,
+					msg:        fmt.Sprintf("unsupported snapshot archive format %q", nextFn),
+				}
+			}
 			if isFull || isInc || allowGenericStatic {
 				// Return immediately in 1 RTT for versioned redirect targets, and never
 				// leak the 3xx HTML body length (e.g. 55B) into ContentLength/sizeHints.
@@ -297,6 +314,12 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 		if status == http.StatusOK || status == http.StatusPartialContent {
 			_, isFull := parseFullSnapshotFilename(fn)
 			_, _, isInc := parseIncrementalSnapshotFilename(fn)
+			if hasUnsupportedExt(fn) {
+				return resolvedEndpoint{}, &probeStatusError{
+					statusCode: http.StatusNotFound,
+					msg:        fmt.Sprintf("unsupported snapshot archive format %q", fn),
+				}
+			}
 			if isFull || isInc || allowGenericStatic {
 				return resolvedEndpoint{
 					URL:           currURL,
@@ -310,7 +333,7 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 
 		return resolvedEndpoint{}, &probeStatusError{statusCode: status, msg: fmt.Sprintf("status=%s", statusStr)}
 	}
-	return resolvedEndpoint{}, fmt.Errorf("too many snapshot redirects from %s", currURL)
+	return resolvedEndpoint{}, fmt.Errorf("too many snapshot redirects from %s", RedactURL(currURL))
 }
 
 func parseTotalSizeFromContentRange(cr string) int64 {
@@ -396,7 +419,10 @@ func evaluateNodesFast(ctx context.Context, nodes []rpc.RPCNode, cfg config.Conf
 	if workers <= 0 {
 		workers = 100
 	}
-	sem := make(chan struct{}, workers)
+	if workers > len(nodes) {
+		workers = len(nodes)
+	}
+	jobs := make(chan rpc.RPCNode)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	results := make([]rpc.NodeResult, 0, len(nodes))
@@ -423,179 +449,193 @@ func evaluateNodesFast(ctx context.Context, nodes []rpc.RPCNode, cfg config.Conf
 		stats.RecordIncremental(hasInc, incUsable)
 	}
 
-	for _, node := range nodes {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		go func(node rpc.RPCNode) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
+	processNode := func(node rpc.RPCNode) {
+		baseURL := normalizeHTTPBase(node.Address)
 
-			baseURL := normalizeHTTPBase(node.Address)
-
-			if node.IsStatic {
-				pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				defer cancel()
-				res := rpc.NodeResult{RPC: baseURL}
-				var incEp, fullEp resolvedEndpoint
-				var incErr, fullErr error
-				var pwg sync.WaitGroup
-				pwg.Add(2)
-				go func() {
-					defer pwg.Done()
-					incEp, incErr = probeSnapshotPathsFast(pCtx, baseURL, probeIncPaths, 1200*time.Millisecond, true)
-				}()
-				go func() {
-					defer pwg.Done()
-					fullEp, fullErr = probeSnapshotPathsFast(pCtx, baseURL, probeFullPaths, 1200*time.Millisecond, true)
-				}()
-				pwg.Wait()
-
-				if incErr == nil && incEp.URL != "" {
-					res.IncURL = incEp.URL
-					res.HasInc = true
-					res.IncUsable = true
-					if b, s, ok := parseIncrementalSnapshotFilename(incEp.Filename); ok {
-						res.IncBase = b
-						res.IncSlot = s
-					}
-					res.Latency = incEp.HeadRTTMs
-				}
-				unversionedStatic := false
-				if fullErr == nil && fullEp.URL != "" {
-					res.FullURL = fullEp.URL
-					if s, ok := parseFullSnapshotFilename(fullEp.Filename); ok {
-						res.FullSlot = s
-					} else {
-						res.FullSlot = 1
-						unversionedStatic = true
-					}
-					if res.Latency == 0 || fullEp.HeadRTTMs < res.Latency {
-						res.Latency = fullEp.HeadRTTMs
-					}
-				}
-				stats.RecordRTT(res.Latency)
-				hasSnap := res.FullSlot > 0 || res.FullURL != "" || res.HasInc
-				recordResult(node, res, hasSnap, res.HasInc, res.IncUsable, unversionedStatic,
-					[2]any{incEp.URL, incEp.ContentLength},
-					[2]any{fullEp.URL, fullEp.ContentLength},
-				)
-				return
-			}
-
-			tcpTimeout := cfg.TCPTimeoutMs
-			if tcpTimeout <= 0 {
-				tcpTimeout = rpc.DefaultTCPTimeoutMs
-			}
-			tcpRTTMs, alive := probeTCPConnect(ctx, baseURL, tcpTimeout)
-			if !alive {
-				stats.RecordTCPFailed()
-				stats.RecordProbeResult(false, false, true)
-				return
-			}
-
-			perReq := time.Duration(max(700.0, tcpRTTMs*3.5)) * time.Millisecond
-			if perReq > 1500*time.Millisecond {
-				perReq = 1500 * time.Millisecond
-			}
-			nodeCtx, cancel := context.WithTimeout(ctx, perReq*2)
+		if node.IsStatic {
+			pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer cancel()
-
-			res := rpc.NodeResult{
-				RPC:     baseURL,
-				Latency: tcpRTTMs, // Clean TCP connect RTT baseline; updated with best valid HEAD RTT if lower/present.
-			}
-
+			res := rpc.NodeResult{RPC: baseURL}
 			var incEp, fullEp resolvedEndpoint
 			var incErr, fullErr error
 			var pwg sync.WaitGroup
 			pwg.Add(2)
 			go func() {
 				defer pwg.Done()
-				reqCtx, rc := context.WithTimeout(nodeCtx, perReq)
-				defer rc()
-				incEp, incErr = resolveSnapshotHTTPURL(reqCtx, baseURL, probeIncPaths[0], false)
+				incEp, incErr = probeSnapshotPathsFast(pCtx, baseURL, probeIncPaths, 1200*time.Millisecond, true)
 			}()
 			go func() {
 				defer pwg.Done()
-				reqCtx, rc := context.WithTimeout(nodeCtx, perReq)
-				defer rc()
-				fullEp, fullErr = resolveSnapshotHTTPURL(reqCtx, baseURL, probeFullPaths[0], false)
+				fullEp, fullErr = probeSnapshotPathsFast(pCtx, baseURL, probeFullPaths, 1200*time.Millisecond, true)
 			}()
 			pwg.Wait()
 
-			// Only probe legacy .bz2/.gz/.xz paths when BOTH .tar.zst endpoints returned 404/410
-			// (avoiding 3 wasted round trips on timeouts, 403, 429, or 5xx).
-			if isProbeNotFoundErr(incErr) && isProbeNotFoundErr(fullErr) && nodeCtx.Err() == nil {
-				var lwg sync.WaitGroup
-				lwg.Add(2)
+			if incErr == nil && incEp.URL != "" {
+				res.IncURL = incEp.URL
+				res.HasInc = true
+				res.IncUsable = true
+				if b, s, ok := parseIncrementalSnapshotFilename(incEp.Filename); ok {
+					res.IncBase = b
+					res.IncSlot = s
+				}
+				res.Latency = incEp.HeadRTTMs
+			}
+			unversionedStatic := false
+			if fullErr == nil && fullEp.URL != "" {
+				res.FullURL = fullEp.URL
+				if s, ok := parseFullSnapshotFilename(fullEp.Filename); ok {
+					res.FullSlot = s
+				} else {
+					res.FullSlot = 1
+					unversionedStatic = true
+				}
+				if res.Latency == 0 || fullEp.HeadRTTMs < res.Latency {
+					res.Latency = fullEp.HeadRTTMs
+				}
+			}
+			stats.RecordRTT(res.Latency)
+			hasSnap := res.FullSlot > 0 || res.FullURL != "" || res.HasInc
+			recordResult(node, res, hasSnap, res.HasInc, res.IncUsable, unversionedStatic,
+				[2]any{incEp.URL, incEp.ContentLength},
+				[2]any{fullEp.URL, fullEp.ContentLength},
+			)
+			return
+		}
+
+		tcpTimeout := cfg.TCPTimeoutMs
+		if tcpTimeout <= 0 {
+			tcpTimeout = rpc.DefaultTCPTimeoutMs
+		}
+		tcpRTTMs, alive := probeTCPConnect(ctx, baseURL, tcpTimeout)
+		if !alive {
+			stats.RecordTCPFailed()
+			stats.RecordProbeResult(false, false, true)
+			return
+		}
+
+		perReq := time.Duration(max(700.0, tcpRTTMs*3.5)) * time.Millisecond
+		if perReq > 1500*time.Millisecond {
+			perReq = 1500 * time.Millisecond
+		}
+		nodeCtx, cancel := context.WithTimeout(ctx, perReq*2)
+		defer cancel()
+
+		res := rpc.NodeResult{
+			RPC:     baseURL,
+			Latency: tcpRTTMs, // Clean TCP connect RTT baseline; updated with best valid HEAD RTT if lower/present.
+		}
+
+		var incEp, fullEp resolvedEndpoint
+		var incErr, fullErr error
+		var pwg sync.WaitGroup
+		pwg.Add(2)
+		go func() {
+			defer pwg.Done()
+			reqCtx, rc := context.WithTimeout(nodeCtx, perReq)
+			defer rc()
+			incEp, incErr = resolveSnapshotHTTPURL(reqCtx, baseURL, probeIncPaths[0], false)
+		}()
+		go func() {
+			defer pwg.Done()
+			reqCtx, rc := context.WithTimeout(nodeCtx, perReq)
+			defer rc()
+			fullEp, fullErr = resolveSnapshotHTTPURL(reqCtx, baseURL, probeFullPaths[0], false)
+		}()
+		pwg.Wait()
+
+		// Probe alternate archive paths independently per missing kind when 404/410/405/501 occurs.
+		needIncFallback := isProbeNotFoundErr(incErr) && len(probeIncPaths) > 1
+		needFullFallback := isProbeNotFoundErr(fullErr) && len(probeFullPaths) > 1
+		if (needIncFallback || needFullFallback) && nodeCtx.Err() == nil {
+			var lwg sync.WaitGroup
+			if needIncFallback {
+				lwg.Add(1)
 				go func() {
 					defer lwg.Done()
 					incEp, incErr = probeSnapshotPathsFast(nodeCtx, baseURL, probeIncPaths[1:], perReq, false)
 				}()
+			}
+			if needFullFallback {
+				lwg.Add(1)
 				go func() {
 					defer lwg.Done()
 					fullEp, fullErr = probeSnapshotPathsFast(nodeCtx, baseURL, probeFullPaths[1:], perReq, false)
 				}()
-				lwg.Wait()
 			}
+			lwg.Wait()
+		}
 
-			// Keep clean TCP RTT unless a valid HEAD completed even faster.
-			if incErr == nil && incEp.HeadRTTMs > 0 && incEp.HeadRTTMs < res.Latency {
-				res.Latency = incEp.HeadRTTMs
-			}
-			if fullErr == nil && fullEp.HeadRTTMs > 0 && fullEp.HeadRTTMs < res.Latency {
-				res.Latency = fullEp.HeadRTTMs
-			}
-			stats.RecordRTT(res.Latency)
+		// Keep clean TCP RTT unless a valid HEAD completed even faster.
+		if incErr == nil && incEp.HeadRTTMs > 0 && incEp.HeadRTTMs < res.Latency {
+			res.Latency = incEp.HeadRTTMs
+		}
+		if fullErr == nil && fullEp.HeadRTTMs > 0 && fullEp.HeadRTTMs < res.Latency {
+			res.Latency = fullEp.HeadRTTMs
+		}
+		stats.RecordRTT(res.Latency)
 
-			if incErr == nil && incEp.URL != "" {
-				if incBase, incSlot, ok := parseIncrementalSnapshotFilename(incEp.Filename); ok && incSlot > 0 {
-					res.IncURL = incEp.URL
-					res.IncBase = incBase
-					res.IncSlot = incSlot
-					res.HasInc = true
-					stats.RecordIncrementalDistance(int64(defaultSlot) - incSlot)
-				}
+		if incErr == nil && incEp.URL != "" {
+			if incBase, incSlot, ok := parseIncrementalSnapshotFilename(incEp.Filename); ok && incSlot > 0 {
+				res.IncURL = incEp.URL
+				res.IncBase = incBase
+				res.IncSlot = incSlot
+				res.HasInc = true
+				stats.RecordIncrementalDistance(int64(defaultSlot) - incSlot)
 			}
-			if fullErr == nil && fullEp.URL != "" {
-				if fullSlot, ok := parseFullSnapshotFilename(fullEp.Filename); ok {
-					res.FullURL = fullEp.URL
-					res.FullSlot = fullSlot
-				}
+		}
+		if fullErr == nil && fullEp.URL != "" {
+			if fullSlot, ok := parseFullSnapshotFilename(fullEp.Filename); ok {
+				res.FullURL = fullEp.URL
+				res.FullSlot = fullSlot
 			}
+		}
 
-			if res.HasInc && res.IncBase == res.FullSlot && (res.FullSlot > 0 || res.FullURL != "") {
-				incDist := int64(defaultSlot) - res.IncSlot
-				if incDist < 0 {
-					incDist = -incDist
-				}
-				if cfg.IncrementalThreshold <= 0 || incDist < int64(cfg.IncrementalThreshold) {
-					res.IncUsable = true
-				}
+		if res.HasInc && res.IncBase == res.FullSlot && (res.FullSlot > 0 || res.FullURL != "") {
+			incDist := int64(defaultSlot) - res.IncSlot
+			if incDist < 0 {
+				incDist = -incDist
 			}
+			if cfg.IncrementalThreshold <= 0 || incDist < int64(cfg.IncrementalThreshold) {
+				res.IncUsable = true
+			}
+		}
 
-			targetSlot := res.FullSlot
-			if res.HasInc && res.IncSlot > 0 {
-				targetSlot = res.IncSlot
-			}
-			if targetSlot > 0 || (res.FullURL != "" && res.FullSlot == 0) {
-				res.SlotDiff = int64(defaultSlot) - targetSlot
-			}
+		targetSlot := res.FullSlot
+		if res.HasInc && res.IncSlot > 0 {
+			targetSlot = res.IncSlot
+		}
+		if targetSlot > 0 || (res.FullURL != "" && res.FullSlot == 0) {
+			res.SlotDiff = int64(defaultSlot) - targetSlot
+		}
 
-			hasSnap := res.FullSlot > 0 || res.FullURL != "" || res.HasInc
-			recordResult(node, res, hasSnap, res.HasInc, res.IncUsable, false,
-				[2]any{incEp.URL, incEp.ContentLength},
-				[2]any{fullEp.URL, fullEp.ContentLength},
-			)
-		}(node)
+		hasSnap := res.FullSlot > 0 || res.FullURL != "" || res.HasInc
+		recordResult(node, res, hasSnap, res.HasInc, res.IncUsable, false,
+			[2]any{incEp.URL, incEp.ContentLength},
+			[2]any{fullEp.URL, fullEp.ContentLength},
+		)
 	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for node := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				processNode(node)
+			}
+		}()
+	}
+sendLoop:
+	for _, node := range nodes {
+		select {
+		case jobs <- node:
+		case <-ctx.Done():
+			break sendLoop
+		}
+	}
+	close(jobs)
 	wg.Wait()
 
 	sort.Slice(results, func(i, j int) bool {
@@ -642,20 +682,20 @@ func fastRangeSample(ctx context.Context, urlStr string, sizeHint int64, cfg con
 			win = maxInt64(1, (total-warm)/int64(windows))
 		}
 	}
-	if total <= 0 {
+	if total <= 0 || win <= 0 {
 		return rpc.FastSample{Err: "bad sample sizing"}
 	}
 
 	req, err := http.NewRequestWithContext(tCtx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return rpc.FastSample{Err: err.Error()}
+		return rpc.FastSample{Err: SanitizeURLError(err)}
 	}
 	req.Header.Set("User-Agent", snapshotHTTPUserAgent)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", total-1))
 
 	resp, err := probeSampleClient.Do(req)
 	if err != nil {
-		return rpc.FastSample{Timeout: errors.Is(err, context.DeadlineExceeded), Err: err.Error()}
+		return rpc.FastSample{Timeout: errors.Is(err, context.DeadlineExceeded), Err: SanitizeURLError(err)}
 	}
 	defer resp.Body.Close()
 
@@ -663,30 +703,33 @@ func fastRangeSample(ctx context.Context, urlStr string, sizeHint int64, cfg con
 		return rpc.FastSample{Err: fmt.Sprintf("status=%s", resp.Status)}
 	}
 
-	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	copyBuf := make([]byte, 64*1024)
 	if warm > 0 {
-		n, rerr := io.CopyN(io.Discard, br, warm)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return rpc.FastSample{Timeout: errors.Is(rerr, context.DeadlineExceeded), Err: rerr.Error()}
+		n, rerr := io.CopyBuffer(io.Discard, io.LimitReader(resp.Body, warm), copyBuf)
+		if rerr != nil {
+			return rpc.FastSample{Timeout: errors.Is(rerr, context.DeadlineExceeded), Err: SanitizeURLError(rerr)}
 		}
-		if n == 0 && errors.Is(rerr, io.EOF) {
-			return rpc.FastSample{Err: "empty response"}
+		if n < warm {
+			if n == 0 {
+				return rpc.FastSample{Err: "empty response"}
+			}
+			return rpc.FastSample{Err: "short stream during warmup"}
 		}
 	}
 
 	bps := make([]float64, 0, windows)
 	for i := 0; i < windows; i++ {
 		start := time.Now()
-		n, rerr := io.CopyN(io.Discard, br, win)
+		n, rerr := io.CopyBuffer(io.Discard, io.LimitReader(resp.Body, win), copyBuf)
 		secs := time.Since(start).Seconds()
 		if n > 0 && secs > 0 {
 			bps = append(bps, float64(n)/secs)
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			return rpc.FastSample{Timeout: errors.Is(rerr, context.DeadlineExceeded), Err: rerr.Error()}
+			return rpc.FastSample{Timeout: errors.Is(rerr, context.DeadlineExceeded), Err: SanitizeURLError(rerr)}
+		}
+		if n < win {
+			break
 		}
 	}
 	if len(bps) == 0 {
@@ -846,18 +889,18 @@ func stage2ConfirmURLs(ctx context.Context, ranked []rpc.RankedNode, pickURL fun
 
 func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, warm, measure time.Duration) rpc.Stage2Sample {
 	ctx = ContextForSnapshotURL(ctx, urlStr)
-	tCtx, cancel := context.WithTimeout(ctx, warm+measure+5*time.Second)
-	defer cancel()
+	readCtx, readCancel := context.WithTimeout(ctx, warm+measure+150*time.Millisecond)
+	defer readCancel()
 
-	// Allow up to 2 GiB range window (clamped by Content-Length when smaller)
+	// Allow up to 8 GiB range window (clamped by Content-Length when smaller)
 	// so fast gigabit+ mirrors never exhaust capBytes before measurement ends.
-	capBytes := int64(2 << 30)
+	capBytes := int64(8 << 30)
 	if sizeHint > 0 && sizeHint < capBytes {
 		capBytes = sizeHint
 	}
-	req, err := http.NewRequestWithContext(tCtx, http.MethodGet, urlStr, nil)
+	req, err := http.NewRequestWithContext(readCtx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return rpc.Stage2Sample{ConnFail: true, Err: err.Error()}
+		return rpc.Stage2Sample{ConnFail: true, Err: SanitizeURLError(err)}
 	}
 	req.Header.Set("User-Agent", snapshotHTTPUserAgent)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", capBytes-1))
@@ -866,31 +909,23 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 	resp, err := probeSampleClient.Do(req)
 	connSec := time.Since(connStart).Seconds()
 	if err != nil {
-		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Timeout: errors.Is(err, context.DeadlineExceeded), Err: err.Error()}
+		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Timeout: errors.Is(err, context.DeadlineExceeded), Err: SanitizeURLError(err)}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Err: fmt.Sprintf("status=%s", resp.Status)}
 	}
 	if sizeHint <= 0 {
-		if total := parseTotalSizeFromContentRange(resp.Header.Get("Content-Range")); total > 0 {
-			sizeHint = total
+		if resp.StatusCode == http.StatusPartialContent {
+			if total := parseTotalSizeFromContentRange(resp.Header.Get("Content-Range")); total > 0 {
+				sizeHint = total
+			}
 		} else if resp.ContentLength > 0 && resp.ContentLength < capBytes {
 			sizeHint = resp.ContentLength
 		}
 	}
 
-	br := bufio.NewReaderSize(resp.Body, 128*1024)
 	buf := make([]byte, 64*1024)
-
-	// Strictly bound total warmup+measurement read stalls to warm + measure + 150ms
-	// rather than waiting up to the 5s fallback HTTP context timeout.
-	var deadlineFired atomic.Bool
-	deadlineTimer := time.AfterFunc(warm+measure+150*time.Millisecond, func() {
-		deadlineFired.Store(true)
-		_ = resp.Body.Close()
-	})
-	defer deadlineTimer.Stop()
 
 	// Drain warmup using both duration and byte cap. On large real snapshots
 	// (> 256 MiB), require at least 1.5s warmup (clamped to warm) and 96 MiB so
@@ -904,18 +939,20 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 	} else if sizeHint > 0 && maxWarmBytes > sizeHint/2 {
 		maxWarmBytes = sizeHint / 2
 	}
+	var totalStreamBytes int64
 	if warm > 0 {
 		var warmRead int64
 		wStart := time.Now()
 		wEnd := wStart.Add(warm)
-		for time.Now().Before(wEnd) && (warmRead < maxWarmBytes || time.Since(wStart) < minWarm) && tCtx.Err() == nil {
-			n, rerr := br.Read(buf)
+		for time.Now().Before(wEnd) && (warmRead < maxWarmBytes || time.Since(wStart) < minWarm) && readCtx.Err() == nil {
+			n, rerr := resp.Body.Read(buf)
 			warmRead += int64(n)
+			totalStreamBytes += int64(n)
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
 					break
 				}
-				return rpc.Stage2Sample{ConnSec: connSec, Timeout: errors.Is(rerr, context.DeadlineExceeded), Err: rerr.Error()}
+				return rpc.Stage2Sample{ConnSec: connSec, Timeout: errors.Is(rerr, context.DeadlineExceeded) || readCtx.Err() != nil, Err: SanitizeURLError(rerr)}
 			}
 		}
 	}
@@ -927,34 +964,60 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 	bStart := mStart
 	var totalBytes, bBytes int64
 	var buckets []float64
+	cleanEOF := false
 
-	for time.Now().Before(mEnd) && tCtx.Err() == nil {
-		n, rerr := br.Read(buf)
-		if n > 0 {
-			totalBytes += int64(n)
-			bBytes += int64(n)
-		}
-		if time.Since(bStart) >= bucketDur {
-			if bs := time.Since(bStart).Seconds(); bs > 0 && bBytes > 0 {
-				buckets = append(buckets, (float64(bBytes)/bs)/1_000_000.0)
-			}
-			bStart = time.Now()
+	advanceBuckets := func(now time.Time) {
+		for !now.Before(bStart.Add(bucketDur)) {
+			buckets = append(buckets, (float64(bBytes)/bucketDur.Seconds())/1_000_000.0)
+			bStart = bStart.Add(bucketDur)
 			bBytes = 0
 		}
+	}
+
+	for time.Now().Before(mEnd) && readCtx.Err() == nil {
+		n, rerr := resp.Body.Read(buf)
+		now := time.Now()
+		if n > 0 {
+			totalBytes += int64(n)
+			totalStreamBytes += int64(n)
+			bBytes += int64(n)
+		}
+		advanceBuckets(now)
 		if rerr != nil {
-			// If our measurement deadline closed resp.Body cleanly (or time elapsed), stop loop with collected bytes.
-			if errors.Is(rerr, io.EOF) || !time.Now().Before(mEnd) || (deadlineFired.Load() && totalBytes > 0) {
+			if errors.Is(rerr, io.EOF) {
+				if sizeHint > 0 && totalStreamBytes >= sizeHint {
+					cleanEOF = true
+				}
 				break
 			}
-			return rpc.Stage2Sample{ConnSec: connSec, Timeout: errors.Is(rerr, context.DeadlineExceeded) || deadlineFired.Load(), Err: rerr.Error()}
+			if !now.Before(mEnd) && totalBytes > 0 {
+				break
+			}
+			if (errors.Is(rerr, context.DeadlineExceeded) || readCtx.Err() != nil) && totalBytes > 0 {
+				break
+			}
+			return rpc.Stage2Sample{ConnSec: connSec, Timeout: errors.Is(rerr, context.DeadlineExceeded) || readCtx.Err() != nil, Err: SanitizeURLError(rerr)}
 		}
 	}
-	if bs := time.Since(bStart).Seconds(); bs > 0.05 && bBytes > 0 {
-		buckets = append(buckets, (float64(bBytes)/bs)/1_000_000.0)
+
+	if !cleanEOF {
+		// Account for every elapsed bucket up to min(now, mEnd), including idle
+		// zero-throughput buckets when a stream stalls mid-measurement (M16).
+		endAt := time.Now()
+		if endAt.After(mEnd) {
+			endAt = mEnd
+		}
+		advanceBuckets(endAt)
+		if rem := endAt.Sub(bStart); rem >= 50*time.Millisecond {
+			buckets = append(buckets, (float64(bBytes)/rem.Seconds())/1_000_000.0)
+		}
+	} else if rem := time.Since(bStart); rem >= 50*time.Millisecond && bBytes > 0 {
+		buckets = append(buckets, (float64(bBytes)/rem.Seconds())/1_000_000.0)
 	}
+
 	elapsed := time.Since(mStart).Seconds()
 	if elapsed <= 0 || totalBytes == 0 {
-		return rpc.Stage2Sample{ConnSec: connSec, Timeout: tCtx.Err() != nil, Err: "no measured data"}
+		return rpc.Stage2Sample{ConnSec: connSec, Timeout: readCtx.Err() != nil, Err: "no measured data"}
 	}
 	avg := (float64(totalBytes) / elapsed) / 1_000_000.0
 	minB, maxB := avg, avg
@@ -1017,7 +1080,14 @@ func compareSemver(v1, v2 string) int {
 	return 0
 }
 
-func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config.Config, stats *rpc.ProbeStats, referenceSlot int, sizeHints map[string]int64, unversionedStaticFull map[string]bool) ([]string, []rpc.RankedNode) {
+func absInt64Diff(a, b int64) int64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
+func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config.Config, stats *rpc.ProbeStats, referenceSlot int, sizeHints map[string]int64, unversionedStaticFull map[string]bool, bestIncEndByBase map[int64]int64) ([]string, []rpc.RankedNode) {
 	if len(results) == 0 {
 		return nil, nil
 	}
@@ -1065,8 +1135,8 @@ func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config
 			afterFull = append(afterFull, r)
 			continue
 		}
-		dist := math.Abs(float64(int64(referenceSlot) - fullSlot))
-		if cfg.FullThreshold <= 0 || int64(dist) <= int64(cfg.FullThreshold) {
+		dist := absInt64Diff(int64(referenceSlot), fullSlot)
+		if cfg.FullThreshold <= 0 || dist <= int64(cfg.FullThreshold) {
 			afterFull = append(afterFull, r)
 		}
 	}
@@ -1077,14 +1147,23 @@ func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config
 	var afterInc []rpc.NodeResult
 	for _, r := range afterFull {
 		fullSlot, _ := fullSnapshotSlotForMatch(r)
-		// Re-evaluate incremental freshness against active cfg.IncrementalThreshold
-		// so relaxed filter retries accept wider-threshold matches properly.
-		if r.HasInc && r.IncBase == fullSlot && cfg.IncrementalThreshold > 0 {
-			diff := int64(referenceSlot) - r.IncSlot
-			if diff < 0 {
-				diff = -diff
+		// Evaluate incremental freshness using cluster-best matching incremental
+		// for this base slot (so a valid full-only host paired with a fresh
+		// incremental on peer B is not rejected by host A's stale local delta, M13).
+		effectiveIncSlot := int64(0)
+		hasEffectiveInc := false
+		if r.HasInc && r.IncBase == fullSlot {
+			effectiveIncSlot = r.IncSlot
+			hasEffectiveInc = true
+		}
+		if bestIncEndByBase != nil {
+			if bestEnd, ok := bestIncEndByBase[fullSlot]; ok && (!hasEffectiveInc || bestEnd > effectiveIncSlot) {
+				effectiveIncSlot = bestEnd
+				hasEffectiveInc = true
 			}
-			if diff > int64(cfg.IncrementalThreshold) {
+		}
+		if hasEffectiveInc && cfg.IncrementalThreshold > 0 && referenceSlot > 0 {
+			if absInt64Diff(int64(referenceSlot), effectiveIncSlot) > int64(cfg.IncrementalThreshold) {
 				continue
 			}
 		}
@@ -1126,6 +1205,7 @@ func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config
 		return r.IncURL
 	}, sizeHints, cfg)
 	if len(final) == 0 {
+		mlog.Log.Warnf("Stage 2 sustained throughput check eliminated all %d Stage 1 candidate(s); falling back to Stage 1 ordering", len(ranked))
 		final = ranked
 	}
 
@@ -1147,6 +1227,9 @@ func rankIncrementalNodesFast(
 	minSpeedMBs float64,
 	sizeHints map[string]int64,
 ) []rpc.RankedNode {
+	if ctx.Err() != nil {
+		return nil
+	}
 	filterThreshold := func(threshold int) []rpc.NodeResult {
 		var eligible []rpc.NodeResult
 		for _, r := range baseMatching {
@@ -1157,11 +1240,7 @@ func rankIncrementalNodesFast(
 				continue
 			}
 			if threshold > 0 && referenceSlot > 0 && r.IncSlot > 0 {
-				diff := int64(referenceSlot) - r.IncSlot
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > int64(threshold) {
+				if absInt64Diff(int64(referenceSlot), r.IncSlot) > int64(threshold) {
 					continue
 				}
 			}
@@ -1197,6 +1276,9 @@ func rankIncrementalNodesFast(
 	ranked := stage1TriageURLs(ctx, candidates, func(r rpc.NodeResult) string {
 		return r.IncURL
 	}, sizeHints, cfg)
+	if ctx.Err() != nil {
+		return nil
+	}
 	if len(ranked) == 0 {
 		// If Stage 1 failed (e.g. hosts disallowing Range), retain candidates with synthetic speed 0.
 		for _, c := range candidates {
@@ -1236,8 +1318,9 @@ var (
 )
 
 const (
-	peerCacheTTL      = 90 * time.Minute
-	peerCacheMaxNodes = 128
+	peerCacheTTL        = 90 * time.Minute
+	peerCacheMaxNodes   = 128
+	peerCacheMaxEntries = 32
 )
 
 func peerCacheKey(sc SnapshotConfig) string {
@@ -1245,12 +1328,28 @@ func peerCacheKey(sc SnapshotConfig) string {
 	sort.Strings(rpcs)
 	known := append([]string(nil), sc.KnownValidators...)
 	sort.Strings(known)
-	return fmt.Sprintf("only=%t|known=%s|rpcs=%s", sc.OnlyKnownRPC, strings.Join(known, ","), strings.Join(rpcs, ","))
+	raw := fmt.Sprintf("only=%t|known=%s|rpcs=%s", sc.OnlyKnownRPC, strings.Join(known, ","), strings.Join(rpcs, ","))
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 func rememberSnapshotPeers(sc SnapshotConfig, results []rpc.NodeResult, matchBaseSlot int64) {
-	if len(results) == 0 {
+	if sc.OnlyKnownRPC || len(results) == 0 {
 		return
+	}
+	staticKeys := make(map[string]struct{}, len(sc.RPCAddresses)*2)
+	for _, ep := range sc.RPCAddresses {
+		for _, k := range snapshotEndpointKeys(ep) {
+			staticKeys[k] = struct{}{}
+		}
+	}
+	isStaticAddr := func(addr string) bool {
+		for _, k := range snapshotEndpointKeys(addr) {
+			if _, ok := staticKeys[k]; ok {
+				return true
+			}
+		}
+		return false
 	}
 	var matching, healthy []rpc.NodeResult
 	for _, r := range results {
@@ -1274,8 +1373,9 @@ func rememberSnapshotPeers(sc SnapshotConfig, results []rpc.NodeResult, matchBas
 		}
 		seen[r.RPC] = true
 		nodes = append(nodes, rpc.RPCNode{
-			Address: r.RPC,
-			Version: r.Version,
+			Address:  r.RPC,
+			Version:  r.Version,
+			IsStatic: isStaticAddr(r.RPC),
 		})
 	}
 	for _, r := range matching {
@@ -1288,19 +1388,83 @@ func rememberSnapshotPeers(sc SnapshotConfig, results []rpc.NodeResult, matchBas
 		return
 	}
 
+	now := time.Now()
+	key := peerCacheKey(sc)
 	peerCacheMu.Lock()
-	peerCache[peerCacheKey(sc)] = cachedPeerEntry{
-		expiresAt: time.Now().Add(peerCacheTTL),
+	for k, e := range peerCache {
+		if now.After(e.expiresAt) {
+			delete(peerCache, k)
+		}
+	}
+	for len(peerCache) >= peerCacheMaxEntries {
+		if _, exists := peerCache[key]; exists {
+			break
+		}
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range peerCache {
+			if oldestKey == "" || e.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(peerCache, oldestKey)
+	}
+	peerCache[key] = cachedPeerEntry{
+		expiresAt: now.Add(peerCacheTTL),
 		nodes:     nodes,
 	}
 	peerCacheMu.Unlock()
 }
 
-func lookupCachedSnapshotPeers(sc SnapshotConfig) []rpc.RPCNode {
+func invalidateCachedSnapshotPeer(sc SnapshotConfig, rpcAddr string) {
+	if rpcAddr == "" {
+		return
+	}
 	key := peerCacheKey(sc)
 	peerCacheMu.Lock()
+	defer peerCacheMu.Unlock()
 	ent, ok := peerCache[key]
-	if ok && time.Now().After(ent.expiresAt) {
+	if !ok {
+		return
+	}
+	drop := make(map[string]struct{})
+	for _, k := range snapshotEndpointKeys(rpcAddr) {
+		drop[k] = struct{}{}
+	}
+	filtered := make([]rpc.RPCNode, 0, len(ent.nodes))
+	for _, n := range ent.nodes {
+		matched := false
+		for _, k := range snapshotEndpointKeys(n.Address) {
+			if _, ok := drop[k]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			filtered = append(filtered, n)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(peerCache, key)
+	} else {
+		ent.nodes = filtered
+		peerCache[key] = ent
+	}
+}
+
+func lookupCachedSnapshotPeers(sc SnapshotConfig) []rpc.RPCNode {
+	if sc.OnlyKnownRPC {
+		return nil
+	}
+	key := peerCacheKey(sc)
+	now := time.Now()
+	peerCacheMu.Lock()
+	ent, ok := peerCache[key]
+	if ok && now.After(ent.expiresAt) {
 		delete(peerCache, key)
 		ok = false
 	}

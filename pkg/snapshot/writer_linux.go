@@ -58,29 +58,36 @@ func (w *pageCacheWindowWriter) Write(p []byte) (int, error) {
 	n, err := w.f.Write(p)
 	w.written += int64(n)
 	if w.written-w.lastSync >= writeSyncWindowBytes {
-		w.flushWindow()
+		if ferr := w.flushWindow(); ferr != nil && err == nil {
+			return n, ferr
+		}
 	}
 	return n, err
 }
 
-func (w *pageCacheWindowWriter) flushWindow() {
+func (w *pageCacheWindowWriter) flushWindow() error {
 	curEnd := w.written &^ pageMask
 	if curEnd <= w.lastSync {
-		return
+		return nil
 	}
 	if w.hasPrevWin && w.prevLen > 0 {
-		_ = unix.SyncFileRange(w.fd, w.prevStart, w.prevLen, unix.SYNC_FILE_RANGE_WAIT_BEFORE)
+		if err := unix.SyncFileRange(w.fd, w.prevStart, w.prevLen, unix.SYNC_FILE_RANGE_WAIT_BEFORE); !isBenignSyncErr(err) {
+			return err
+		}
 		_ = unix.Fadvise(w.fd, w.prevStart, w.prevLen, unix.FADV_DONTNEED)
 	}
 	curStart := w.lastSync &^ pageMask
 	curLen := curEnd - curStart
 	if curLen > 0 {
-		_ = unix.SyncFileRange(w.fd, curStart, curLen, unix.SYNC_FILE_RANGE_WRITE)
+		if err := unix.SyncFileRange(w.fd, curStart, curLen, unix.SYNC_FILE_RANGE_WRITE); !isBenignSyncErr(err) {
+			return err
+		}
 		w.prevStart = curStart
 		w.prevLen = curLen
 		w.hasPrevWin = true
 	}
 	w.lastSync = curEnd
+	return nil
 }
 
 type pendingAppendVecEvict struct {

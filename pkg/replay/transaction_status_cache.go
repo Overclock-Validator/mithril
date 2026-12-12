@@ -246,11 +246,10 @@ func NewTransactionStatusCacheFromSnapshot(data []byte) (*TransactionStatusCache
 	return cache, nil
 }
 
-// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
-// from Agave's snapshots/status_cache member. Root deltas are serialized from
-// a HashSet and therefore sorted here; non-root fork deltas are deliberately
-// excluded from the canonical parent lineage.
-func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
+// ValidateAgaveStatusSnapshotDeltas verifies that deltas represent a single
+// replay-eligible rooted lineage ending at expectedRoot with complete coverage
+// (maxTransactionStatusRoots roots, or rooted genesis 0). Returns sorted roots.
+func ValidateAgaveStatusSnapshotDeltas(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) ([]txstatus.SnapshotSlotDelta, error) {
 	roots := make([]txstatus.SnapshotSlotDelta, 0, len(deltas))
 	for _, delta := range deltas {
 		if delta.IsRoot {
@@ -277,6 +276,18 @@ func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDe
 	if len(roots) != maxTransactionStatusRoots && roots[0].Slot != 0 {
 		return nil, fmt.Errorf("Agave transaction status snapshot has only %d rooted bank deltas and does not retain genesis root 0; need %d for complete coverage",
 			len(roots), maxTransactionStatusRoots)
+	}
+	return roots, nil
+}
+
+// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
+// from Agave's snapshots/status_cache member. Root deltas are serialized from
+// a HashSet and therefore sorted here; non-root fork deltas are deliberately
+// excluded from the canonical parent lineage.
+func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
+	roots, err := ValidateAgaveStatusSnapshotDeltas(deltas, expectedRoot)
+	if err != nil {
+		return nil, err
 	}
 
 	cache := NewTransactionStatusCache()
@@ -797,7 +808,13 @@ func (s *transactionStatusSnapshot) MarshalBinary() ([]byte, error) {
 // ToAgaveSlotDeltas converts an immutable transaction-status snapshot into Agave's
 // SnapshotSlotDelta representation for encoding snapshots/status_cache.
 func (s *transactionStatusSnapshot) ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta {
-	if s == nil || len(s.nodes) == 0 {
+	if s == nil {
+		return nil
+	}
+	if len(s.nodes) == 0 {
+		if s.coverageFromGenesis {
+			return []txstatus.SnapshotSlotDelta{{Slot: 0, IsRoot: true}}
+		}
 		return nil
 	}
 	hasSlot0 := false

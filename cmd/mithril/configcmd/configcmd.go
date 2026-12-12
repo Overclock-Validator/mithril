@@ -209,9 +209,9 @@ accounts = %q             # AccountsDB — put on the fastest NVMe
 shredstore = %q           # Received-shred storage
 snapshots = %q            # Downloaded full + incremental snapshots
 logs = %q                 # Log files (created if missing)
-fold_batch_slots = 125    # Rooted slots folded to disk per segment (32..512; 125 aligns 8 folds = 1,000-slot incremental cadence)
+fold_batch_slots = 128    # Rooted slots folded to disk per segment (32..512; 125 aligns 8 folds = 1,000-slot incremental cadence)
 index_wal = true          # Account-index Pebble WAL (keep true until soaked)
-rewind_horizon_batches = 64 # Fold batches of undo pointers kept actionable (~53 min of chain at K=125)
+rewind_horizon_batches = 64 # Fold batches of undo pointers kept actionable (~55 min of chain at K=128)
 
 # ── Network ──────────────────────────────────────────────────────────────
 [network]
@@ -405,8 +405,20 @@ func runConfigSet(key, value string) {
 		}
 	}
 
+	rendered := strings.Join(result, "\n")
+	v := viper.New()
+	v.SetConfigType("toml")
+	if err := v.ReadConfig(strings.NewReader(rendered)); err != nil {
+		fmt.Printf("Error validating updated config TOML: %v\n", err)
+		os.Exit(1)
+	}
+	if !v.IsSet(key) {
+		fmt.Printf("Error validating updated config: key %q not present after edit\n", key)
+		os.Exit(1)
+	}
+
 	// Write back
-	err = tui.AtomicWriteFile(configFile, []byte(strings.Join(result, "\n")), 0600)
+	err = tui.AtomicWriteFile(configFile, []byte(rendered), 0600)
 	if err != nil {
 		fmt.Printf("Error writing config file: %v\n", err)
 		os.Exit(1)
@@ -441,8 +453,13 @@ func parseConfigKey(key string) (section, field string, err error) {
 
 func parseTOMLSectionHeader(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "[[") {
+	if !strings.HasPrefix(trimmed, "[") {
 		return "", false
+	}
+	if strings.HasPrefix(trimmed, "[[") {
+		// Terminate any active [section] when entering an [[array]] table so
+		// edits in the preceding section cannot spill into the array element.
+		return "", true
 	}
 	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
 		trimmed = strings.TrimSpace(trimmed[:idx])
@@ -460,6 +477,45 @@ func parseTOMLSectionHeader(line string) (string, bool) {
 // formatTOMLValue formats a value appropriately for TOML.
 // Returns the canonical form of the parsed value to prevent injection
 // via newlines or other control characters in the raw input.
+func stripTOMLInlineComment(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return strings.TrimSpace(trimmed[:i])
+		}
+	}
+	return trimmed
+}
+
 func formatTOMLValue(value string) string {
 	trimmed := strings.TrimSpace(value)
 	if strings.ContainsAny(value, "\n\r") {
@@ -530,14 +586,7 @@ func runConfigGet(key string) {
 			pattern := fmt.Sprintf(`^\s*%s\s*=\s*(.+)$`, regexp.QuoteMeta(field))
 			re := regexp.MustCompile(pattern)
 			if matches := re.FindStringSubmatch(line); len(matches) > 1 {
-				value := strings.TrimSpace(matches[1])
-				// Remove inline comments
-				if idx := strings.Index(value, "#"); idx > 0 {
-					// Check it's not inside a string
-					if !strings.Contains(value[:idx], `"`) || strings.Count(value[:idx], `"`)%2 == 0 {
-						value = strings.TrimSpace(value[:idx])
-					}
-				}
+				value := stripTOMLInlineComment(matches[1])
 				fmt.Println(value)
 				return
 			}
