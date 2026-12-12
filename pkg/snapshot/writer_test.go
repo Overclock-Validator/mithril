@@ -228,6 +228,25 @@ func TestWriteFullAndIncrementalSnapshotSelfRestore(t *testing.T) {
 	scDeltas, err := txstatus.DecodeAgaveSnapshot(scBytes)
 	require.NoError(t, err)
 	require.Equal(t, uint64(30), scDeltas[1].Slot)
+
+	// A changed payload can still have a valid pubkey and record length.
+	pin, err := db.PinFoldSegmentsSince(10, 30)
+	require.NoError(t, err)
+	defer pin.Release()
+	f, err := os.OpenFile(pin.Files[len(pin.Files)-1].Path, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{0xff}, appendVecRecordHeaderLen)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	badDir := t.TempDir()
+	_, err = WriteSnapshotArchive(ctx, SnapshotBuildSpec{
+		Manifest: incrMan, Boundary: pin, StatusCache: makeTestStatusCache(30),
+		IncrementalBaseSlot: 10, OutputDir: badDir,
+	})
+	require.ErrorContains(t, err, "CRC32")
+	left, err := os.ReadDir(badDir)
+	require.NoError(t, err)
+	require.Empty(t, left)
 }
 
 func TestWriteFullSnapshotPipelineCancelNoDeadlock(t *testing.T) {
@@ -313,6 +332,18 @@ func TestBuildAccountsDbAcceptsMainnetIsDeltaTrueFullAndRejectsPersistence(t *te
 	_, _, err = BuildAccountsDbPaths(ctx, stats.Path, "", []string{t.TempDir()}, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "BankIncrementalSnapshotPersistence")
+
+	// Recent incrementals can omit persistence. Reject a mislabeled input
+	// before replacing even the existing manifest or account files.
+	for _, name := range []string{"incremental-snapshot-5-10-ABC.tar.zst", "snapshot-11-ABC.tar.zst"} {
+		file := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.Link(fullStats.Path, file))
+		keep := filepath.Join(dstDir, "accounts", "keep")
+		require.NoError(t, os.WriteFile(keep, nil, 0600))
+		_, _, err = BuildAccountsDbPaths(ctx, file, "", []string{dstDir}, nil)
+		require.ErrorContains(t, err, "filename")
+		require.FileExists(t, keep)
+	}
 
 	spec.Boundary.BaseSlot = 6
 	_, err = WriteSnapshotArchive(ctx, spec)
