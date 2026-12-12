@@ -388,3 +388,60 @@ func TestSnapshotExportSafetyRegressions(t *testing.T) {
 	err = ava.Unmarshal(bytes.NewReader(short))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
+
+func TestWarmSnapshotInventoryAndPrewarmedResolve(t *testing.T) {
+	db, _ := newMultiDirTestDb(t, 2, 2)
+	defer db.CloseDb()
+
+	writeBootstrapAppendVec(t, db, 5, 1, []*accounts.Account{foldAcct(1, 10, []byte("b1"))}, 0)
+	writeBootstrapAppendVec(t, db, 6, 2, []*accounts.Account{foldAcct(2, 20, []byte("b2"))}, 0)
+
+	// Pre-warm before any folds
+	require.NoError(t, db.WarmSnapshotInventory(context.Background()))
+	db.foldMu.Lock()
+	require.Len(t, db.snapshotBootstrapFiles, 2)
+	db.foldMu.Unlock()
+
+	// Commit a fold after pre-warming
+	_, err := db.CommitBatch([]accounts.SlotDelta{
+		{Slot: 10, Delta: []*accounts.Account{foldAcct(3, 30, []byte("f10"))}},
+	}, 10, map[uint64][32]byte{10: {10}}, []byte(`{}`))
+	require.NoError(t, err)
+
+	// Resolve via pre-warmed fast path must include both bootstrap files and the new fold segment
+	b, err := db.BeginFullSnapshotPin(10)
+	require.NoError(t, err)
+	require.NoError(t, b.Resolve(context.Background()))
+	require.Equal(t, 3, b.FileCount())
+	require.Equal(t, uint64(5), b.FileAt(0).Slot)
+	require.Equal(t, uint64(6), b.FileAt(1).Slot)
+	require.Equal(t, uint64(10), b.FileAt(2).Slot)
+	require.FileExists(t, b.FileAt(0).Path)
+	require.FileExists(t, b.FileAt(2).Path)
+	b.Release()
+
+	// Simulate compaction removing bootstrap fileId 1
+	db.foldMu.Lock()
+	db.trackRemovedLocked(db.appendVecPath(5, 1), "")
+	db.foldMu.Unlock()
+
+	b2, err := db.BeginFullSnapshotPin(10)
+	require.NoError(t, err)
+	require.NoError(t, b2.Resolve(context.Background()))
+	require.Equal(t, 2, b2.FileCount())
+	require.Equal(t, uint64(6), b2.FileAt(0).Slot)
+	require.Equal(t, uint64(10), b2.FileAt(1).Slot)
+	b2.Release()
+
+	// Invalidation clears pre-warmed cache and Resolve falls back to directory scan cleanly
+	db.foldMu.Lock()
+	db.invalidateCompactionInventoryLocked()
+	require.Nil(t, db.snapshotBootstrapFiles)
+	db.foldMu.Unlock()
+
+	b3, err := db.BeginFullSnapshotPin(10)
+	require.NoError(t, err)
+	require.NoError(t, b3.Resolve(context.Background()))
+	require.Equal(t, 3, b3.FileCount())
+	b3.Release()
+}

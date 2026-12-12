@@ -99,9 +99,16 @@ type AccountsDb struct {
 	compactCRCBuf           []byte         // reused to stream retained manifests through their CRC
 	snapshotPinnedFiles     map[uint64]int // refcounted fileIds pinned by active snapshot exports (guarded by foldMu)
 	snapshotPinnedFullSlots map[uint64]int // refcounted full-snapshot ThroughSlot pins blocking compaction on slot <= pinSlot (guarded by foldMu)
-	snapshotPinnedIncrBases map[uint64]int // refcounted incremental base slots protecting fold segments >= baseSlot from sparsification (guarded by foldMu)
-	rewindPending           bool           // guarded by foldMu until lowered state is saved
-	rewindHooks             rewindTestHooks
+	// Pre-warmed pointer-free bootstrap file inventory for zero-getdents64
+	// full-snapshot Resolve() during replay. Guarded by foldMu; invalidated
+	// alongside compactInventory on rewind/recovery and updated on compaction removal.
+	snapshotBootstrapFiles   []compactAppendVecFile
+	snapshotBootstrapDirs    []string
+	snapshotBootstrapRemoved map[uint64]struct{}
+	snapshotBootstrapHigh    uint64
+	snapshotPinnedIncrBases  map[uint64]int // refcounted incremental base slots protecting fold segments >= baseSlot from sparsification (guarded by foldMu)
+	rewindPending            bool           // guarded by foldMu until lowered state is saved
+	rewindHooks              rewindTestHooks
 }
 
 // silentLogger suppresses informational messages while retaining errors and fatal failures.

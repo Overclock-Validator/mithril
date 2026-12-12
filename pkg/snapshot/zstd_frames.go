@@ -76,8 +76,7 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 				dst,
 				zstd.WithEncoderLevel(level),
 				zstd.WithEncoderConcurrency(1),
-				zstd.WithLowerEncoderMem(true),
-				zstd.WithWindowSize(2<<20),
+				zstd.WithWindowSize(1<<20),
 			)
 			if err != nil {
 				return nil, err
@@ -97,7 +96,6 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 			nil,
 			zstd.WithEncoderLevel(level),
 			zstd.WithEncoderConcurrency(1),
-			zstd.WithLowerEncoderMem(true),
 			zstd.WithWindowSize(2<<20),
 		)
 		if err != nil {

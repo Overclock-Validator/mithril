@@ -549,8 +549,18 @@ type SnapshotService struct {
 	fullInFlight         atomic.Bool
 	incrInFlight         atomic.Bool
 	aborted              atomic.Bool
+	replayBusy           atomic.Bool
 	pinnedIncrBase       uint64
 	hasPinnedIncrBase    bool
+}
+
+// SetReplayBusy toggles the lock-free live-replay execution signal so staggered
+// snapshot writes yield during live ~35ms block execution windows and run in
+// the ~365ms idle gaps between slots.
+func (s *SnapshotService) SetReplayBusy(busy bool) {
+	if s != nil {
+		s.replayBusy.Store(busy)
+	}
 }
 
 // NewSnapshotService starts background workers configured by cfg. Call Drain()
@@ -753,7 +763,11 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 }
 
 func (s *SnapshotService) runWorker(ch <-chan queuedSnapshotJob, inFlight *atomic.Bool) {
-	snapshot.LowerBackgroundThreadPriority()
+	if s.cfg.TimingMode == SnapshotTimingUnthrottled {
+		snapshot.LowerBackgroundThreadPriority()
+	} else {
+		snapshot.LowerAndPinSingleBackgroundThread()
+	}
 	defer s.wg.Done()
 	for job := range ch {
 		s.executeJob(job)
@@ -993,8 +1007,8 @@ func (s *SnapshotService) buildWriteOptions(isIncr bool) snapshot.SnapshotWriteO
 			opts.ReadWorkers = 4
 		}
 	case SnapshotTimingStaggered:
-		if s.cfg.AcctsDb != nil {
-			opts.IsFoldBusy = s.cfg.AcctsDb.IsFoldDiskBusy
+		opts.IsFoldBusy = func() bool {
+			return s.replayBusy.Load() || (s.cfg.AcctsDb != nil && s.cfg.AcctsDb.IsFoldDiskBusy())
 		}
 		opts.ZstdConcurrency = 1
 		if !isIncr && opts.ReadWorkers <= 0 {

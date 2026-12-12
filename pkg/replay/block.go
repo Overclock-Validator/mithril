@@ -2359,9 +2359,16 @@ func ReplayBlocks(
 	defer func() { trackedStakeTotals = nil }()
 	var checkpointAfterCommit func(*state.TransactionStatusCheckpointRef) error
 	var onRootedFoldCommitted func(FoldCommitEvent)
+	var onSlotReplayState func(bool)
 	if consensusOpts != nil {
 		checkpointAfterCommit = consensusOpts.TransactionStatusCheckpointAfterCommit
 		onRootedFoldCommitted = consensusOpts.OnRootedFoldCommitted
+		if isLive {
+			onSlotReplayState = consensusOpts.OnSlotReplayState
+		}
+	}
+	if onSlotReplayState != nil {
+		defer onSlotReplayState(false)
 	}
 	if onRootedFoldCommitted != nil {
 		unrootedTailState.retainSnapshotStatus = true
@@ -3657,6 +3664,9 @@ func ReplayBlocks(
 			record.FullToReady.AddTiming(ingressTimings.FullToReady)
 		}
 		start := time.Now()
+		if onSlotReplayState != nil {
+			onSlotReplayState(true)
+		}
 		foldBusyAtStart := promoter.busyThrough(start)
 
 		// Notify block source we're starting execution - in near-tip mode this
@@ -4215,6 +4225,9 @@ func ReplayBlocks(
 		// Stop before per-slot logging, summary generation, and metric export so
 		// PostProcessBlock accounts only for execution-critical state publication.
 		slotReplayEnd := time.Now()
+		if onSlotReplayState != nil {
+			onSlotReplayState(false)
+		}
 		metrics.GlobalBlockReplay.CompletedUnixNano = slotReplayEnd.UnixNano()
 		metrics.GlobalBlockReplay.PostProcessBlock.AddTiming(slotReplayEnd.Sub(postProcessBlockStart))
 		slotReplayDuration := slotReplayEnd.Sub(start)

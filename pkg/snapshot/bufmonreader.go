@@ -220,8 +220,9 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 			_ = streamReadCloser.Close()
 			return nil, fmt.Errorf("creating save file %s: %w", partialPath, err)
 		}
-		bw := bufio.NewWriterSize(outFile, 1<<20)
-		fc := &flushedFileCloser{bw: bw, f: outFile}
+		sink := newArchiveSinkWriter(outFile)
+		bw := bufio.NewWriterSize(sink, 1<<20)
+		fc := &flushedFileCloser{bw: bw, sink: sink, f: outFile}
 		reader = io.TeeReader(streamReadCloser, bw)
 		closer = &multiCloser{closers: []io.Closer{streamReadCloser, fc}}
 	}
@@ -462,12 +463,16 @@ func (s *resumableHTTPStream) Close() error {
 }
 
 type flushedFileCloser struct {
-	bw *bufio.Writer
-	f  *os.File
+	bw   *bufio.Writer
+	sink archiveSinkWriter
+	f    *os.File
 }
 
 func (c *flushedFileCloser) Close() error {
 	err1 := c.bw.Flush()
+	if c.sink != nil {
+		c.sink.FlushAndEvict()
+	}
 	err2 := c.f.Close()
 	if err1 != nil {
 		return err1

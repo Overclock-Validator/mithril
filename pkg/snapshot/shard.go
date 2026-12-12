@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -110,23 +111,18 @@ const vlen = /*Slot*/ 8 + /*FileId*/ 8 + /*Offset*/ 8
 // processRequests handles incoming requests for a shard
 func (s *shard) processRequests(wg *sync.WaitGroup) {
 	defer wg.Done()
-	var kBytes [32]byte
-	var vBytes [vlen]byte
+	var rec [recordSize]byte
 	for req := range s.requests {
 		if s.writeErr != nil {
 			continue
 		}
-		kBytes = [32]byte(req.k)
-		if _, err := s.writer.Write(kBytes[:]); err != nil {
+		copy(rec[:32], req.k[:])
+		req.v.Marshal((*[24]byte)(rec[32:recordSize]))
+		if _, err := s.writer.Write(rec[:]); err != nil {
 			s.writeErr = err
 			continue
 		}
-		req.v.Marshal(&vBytes)
-		if _, err := s.writer.Write(vBytes[:24]); err != nil {
-			s.writeErr = err
-			continue
-		}
-		s.logSize += len(req.k) + vlen
+		s.logSize += recordSize
 	}
 }
 
@@ -189,7 +185,12 @@ type byKeySlotDesc []shardRequest
 func (p byKeySlotDesc) Len() int      { return len(p) }
 func (p byKeySlotDesc) Swap(i, j int) { p[i], p[j] = p[j], p[i] }
 func (p byKeySlotDesc) Less(i, j int) bool {
-	if c := bytes.Compare(p[i].k[:], p[j].k[:]); c != 0 {
+	ai := binary.BigEndian.Uint64(p[i].k[:8])
+	aj := binary.BigEndian.Uint64(p[j].k[:8])
+	if ai != aj {
+		return ai < aj
+	}
+	if c := bytes.Compare(p[i].k[8:], p[j].k[8:]); c != 0 {
 		return c < 0
 	}
 	if p[i].v.Slot != p[j].v.Slot {
@@ -239,11 +240,17 @@ func (sl *ShardLogger) EnqueueRequest(k solana.PublicKey, v accountsdb.AccountIn
 		mlog.Log.Errorf("unexpectedly still receiving requests after shard logger is closed!")
 		return // Already closed
 	}
+	n := len(sl.shards)
 	keyPrefix := binary.BigEndian.Uint64(k[:8])
-	shardSize := math.MaxUint64 / uint64(len(sl.shards))
-	shardIdx := int(keyPrefix / shardSize)
-	if shardIdx >= len(sl.shards) {
-		shardIdx = len(sl.shards) - 1
+	var shardIdx int
+	if n > 0 && n&(n-1) == 0 {
+		shardIdx = int(keyPrefix >> (64 - bits.TrailingZeros(uint(n))))
+	} else {
+		shardSize := math.MaxUint64 / uint64(n)
+		shardIdx = int(keyPrefix / shardSize)
+		if shardIdx >= n {
+			shardIdx = n - 1
+		}
 	}
 	sl.shards[shardIdx].requests <- shardRequest{k, v}
 }

@@ -3041,6 +3041,9 @@ postBootstrap:
 		consensusOpts.OnRootedFoldCommitted = snapSvc.OnFoldCommitted
 		consensusOpts.BeforeRewind = snapSvc.AbortForRewind
 		consensusOpts.AfterRewind = snapSvc.RestartAfterRewind
+		if !backtestMode {
+			consensusOpts.OnSlotReplayState = snapSvc.SetReplayBusy
+		}
 	}
 	cancelSnapshotsOnExit := backtestSnapshotOverride != nil && backtestSnapshotOverride.cancelOnExit
 	drainSnapshots := func() {
@@ -3351,6 +3354,11 @@ func configureSnapshotService(
 	cfg, active := resolveSnapshotExportSettings(defaultOutDir)
 	if !active {
 		return nil, nil
+	}
+	if accountsDb != nil && (cfg.fullEveryFolds > 0 || cfg.fullIntervalSlots > 0) {
+		if werr := accountsDb.WarmSnapshotInventory(ctx); werr != nil {
+			mlog.Log.Warnf("snapshot export: pre-warm bootstrap inventory failed (will fall back to directory scan): %v", werr)
+		}
 	}
 	mlog.Log.Infof("snapshot export enabled: dir=%s timing=%s throttle=%dMiB/s full_slots=%d incr_slots=%d full_folds=%d incr_folds=%d keep_full=%d",
 		cfg.outputDir, cfg.timingMode, cfg.throttleMBps, cfg.fullIntervalSlots, cfg.incrIntervalSlots, cfg.fullEveryFolds, cfg.incrEveryFolds, cfg.keepFull)

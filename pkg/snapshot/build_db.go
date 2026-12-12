@@ -737,25 +737,33 @@ func (p *tarBufPool) acquire(ctx context.Context, size int) (*tarBufRef, error) 
 	if lease > p.maxBytes {
 		return nil, fmt.Errorf("tar buffer request %d exceeds in-flight cap %d", lease, p.maxBytes)
 	}
-	var stopCancel func() bool
-	if ctx != nil {
-		stopCancel = context.AfterFunc(ctx, func() {
-			p.mu.Lock()
-			p.cond.Broadcast()
-			p.mu.Unlock()
-		})
-	}
 	p.mu.Lock()
-	for p.inFlight+lease > p.maxBytes {
-		if ctx != nil && ctx.Err() != nil {
-			err := ctx.Err()
-			p.mu.Unlock()
-			if stopCancel != nil {
-				stopCancel()
+	var stopCancel func() bool
+	if p.inFlight+lease > p.maxBytes {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				p.mu.Unlock()
+				return nil, err
 			}
-			return nil, err
+			p.mu.Unlock()
+			stopCancel = context.AfterFunc(ctx, func() {
+				p.mu.Lock()
+				p.cond.Broadcast()
+				p.mu.Unlock()
+			})
+			p.mu.Lock()
 		}
-		p.cond.Wait()
+		for p.inFlight+lease > p.maxBytes {
+			if ctx != nil && ctx.Err() != nil {
+				err := ctx.Err()
+				p.mu.Unlock()
+				if stopCancel != nil {
+					stopCancel()
+				}
+				return nil, err
+			}
+			p.cond.Wait()
+		}
 	}
 	p.inFlight += lease
 	p.mu.Unlock()
@@ -1334,7 +1342,6 @@ func initWorkerPools(
 	var seenMu sync.Mutex
 	seenMembers := make(map[slotFileKey]struct{})
 	seenFileIDs := make(map[uint64]uint64)
-	seenPaths := make(map[string]struct{})
 
 	appendVecCopyingPool, err := ants.NewPoolWithFunc(appendVecCopyingWorkers, func(i any) {
 		tasks := appendVecCopyingInProgress.Add(1)
@@ -1446,15 +1453,8 @@ func initWorkerPools(
 			workerErrors.Record(fmt.Errorf("duplicate appendvec file_id=%d across slots %d and %d", fileId, prevSlot, slot))
 			return
 		}
-		if _, dupPath := seenPaths[outPath]; dupPath {
-			seenMu.Unlock()
-			appendVecDirs.finish(dir, int(fileSize))
-			workerErrors.Record(fmt.Errorf("duplicate output appendvec path %s (file_id collision %d)", outPath, fileId))
-			return
-		}
 		seenMembers[slotFileKey{slot: slot, fileId: origFileId}] = struct{}{}
 		seenFileIDs[fileId] = slot
-		seenPaths[outPath] = struct{}{}
 		seenMu.Unlock()
 
 		err := pageFlusher.WriteFile(outPath, appendVecBytes[:fileSize])
