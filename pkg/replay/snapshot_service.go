@@ -531,6 +531,7 @@ type SnapshotService struct {
 	incrCh chan queuedSnapshotJob
 	closed bool
 
+	// Lock order: SnapshotService.mu -> AccountsDb.foldMu (never acquire mu from AccountsDb).
 	mu                   sync.Mutex
 	foldsObserved        int
 	lastFoldSlot         uint64
@@ -779,6 +780,7 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	}
 	if job.isIncr {
 		if s.ctx.Err() != nil {
+			s.rollbackTriggerWatermark(job)
 			return
 		}
 		boundary, err := s.cfg.AcctsDb.PinFoldSegmentsSince(job.baseSlot, job.event.ThroughSlot)

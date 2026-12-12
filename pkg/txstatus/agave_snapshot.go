@@ -279,8 +279,19 @@ func WriteAgaveSnapshot(dst io.Writer, deltas []SnapshotSlotDelta) error {
 
 // EncodeAgaveSnapshot returns the status cache for callers needing a byte slice.
 func EncodeAgaveSnapshot(deltas []SnapshotSlotDelta) ([]byte, error) {
+	for _, d := range deltas {
+		for i := range d.Statuses {
+			if d.Statuses[i].KeyIndex > MaxCachedKeyIndex {
+				return nil, fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, d.Statuses[i].KeyIndex, MaxCachedKeyIndex)
+			}
+		}
+	}
+	size := AgaveSnapshotSize(deltas)
+	if size < 0 || size > int64(math.MaxInt) {
+		return nil, fmt.Errorf("status cache size %d overflows int", size)
+	}
 	var buf bytes.Buffer
-	buf.Grow(int(AgaveSnapshotSize(deltas)))
+	buf.Grow(int(size))
 	if err := WriteAgaveSnapshot(&buf, deltas); err != nil {
 		return nil, err
 	}
