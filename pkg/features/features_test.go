@@ -35,7 +35,7 @@ func TestValidateChainedBlockIdFeatureGate(t *testing.T) {
 
 func TestDiscardUnexpectedDataCompleteShredsFeatureGate(t *testing.T) {
 	assert.Equal(t, "DiscardUnexpectedDataCompleteShreds", DiscardUnexpectedDataCompleteShreds.Name)
-	assert.Equal(t, base58.MustDecodeFromString("dcomRRWHXP1FVWPqi9Mm4oxJhF4ehC795SvAtUdA9os"), DiscardUnexpectedDataCompleteShreds.Address)
+	assert.Equal(t, base58.MustDecodeFromString("disCA4efguFL6Wqa4pGdG7jpjC7C5uiKzKnhEBqchBe"), DiscardUnexpectedDataCompleteShreds.Address)
 	assert.Contains(t, AllFeatureGates, DiscardUnexpectedDataCompleteShreds)
 }
 
@@ -69,7 +69,7 @@ func TestTransactionV1CompanionFeatureGates(t *testing.T) {
 		{EnableTxV1, "txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL"},
 		{DefineLtdsFeeOnlySemantics, "LTDSzjZKFJMKHYpNycG1FrWwGGTaFFwqEFjB5GGLNVD"},
 		{RelaxPostExecMinBalanceCheck, "BY4JhHLahVzS9ynfDz4exzGPbVXhFmJvEyMWsXbDBqME"},
-		{RelaxFeePayerConstraint, "FEEXbxUuKobtrt1qNK5pjtzbPQhsppBTrNNG74xu4mai"},
+		{RelaxFeePayerConstraint, "2nMPTaaS3Y2DJAyfMxzYskvn3r16zduat8gHuDfhbgRf"},
 	} {
 		assert.Equal(t, base58.MustDecodeFromString(test.addr), test.gate.Address)
 		assert.Contains(t, AllFeatureGates, test.gate)
@@ -135,7 +135,7 @@ func TestSyscallParameterAddressRestrictionsFeatureGate(t *testing.T) {
 
 func TestBlake3SyscallEnabledFeatureGate(t *testing.T) {
 	assert.Equal(t, "Blake3SyscallEnabled", Blake3SyscallEnabled.Name)
-	assert.Equal(t, base58.MustDecodeFromString("HTW2pSyErTj4BV6KBM9NZ9VBUJVxt7sacNWcf76wtzb3"), Blake3SyscallEnabled.Address)
+	assert.Equal(t, base58.MustDecodeFromString("6CSztLtGqDRdqDK5j62DyUPoz3w1yQv2VyPhWvdjJaBF"), Blake3SyscallEnabled.Address)
 	assert.Contains(t, AllFeatureGates, Blake3SyscallEnabled)
 }
 
