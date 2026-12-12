@@ -1,9 +1,11 @@
 package accountsdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/util"
@@ -117,16 +119,19 @@ func (parser *appendVecParser) parseNextAcct(pk *solana.PublicKey, a *AccountInd
 	return nil
 }
 
+const maxAppendVecAccountDataLen = 128 << 20
+
 func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
-	var err error
 	var hdrBytes [hdrLen]byte
-	_, err = buf.Read(hdrBytes[:])
-	if err != nil {
+	if _, err := io.ReadFull(buf, hdrBytes[:]); err != nil {
 		return err
 	}
 
 	acct.WriteVersion = binary.LittleEndian.Uint64(hdrBytes[:8])
 	acct.DataLen = binary.LittleEndian.Uint64(hdrBytes[8:16])
+	if acct.DataLen > maxAppendVecAccountDataLen {
+		return fmt.Errorf("appendvec account data length %d exceeds limit %d", acct.DataLen, maxAppendVecAccountDataLen)
+	}
 	copy(acct.Pubkey[:], hdrBytes[16:48])
 	acct.Lamports = binary.LittleEndian.Uint64(hdrBytes[48:56])
 	acct.RentEpoch = binary.LittleEndian.Uint64(hdrBytes[56:64])
@@ -135,10 +140,64 @@ func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
 	copy(acct.Padding[:], hdrBytes[97:104])
 	copy(acct.Hash[:], hdrBytes[104:136])
 
-	acct.Data = make([]byte, acct.DataLen)
-	_, err = buf.Read(acct.Data)
+	if acct.DataLen == 0 {
+		acct.Data = make([]byte, 0)
+		return nil
+	}
+	if rem, known := remainingReadableBytes(buf); known && rem < int64(acct.DataLen) {
+		if rem <= 0 {
+			return io.EOF
+		}
+		return io.ErrUnexpectedEOF
+	}
+	const unmarshalChunkBytes = 1 << 20
+	if acct.DataLen <= unmarshalChunkBytes {
+		acct.Data = make([]byte, acct.DataLen)
+		_, err := io.ReadFull(buf, acct.Data)
+		return err
+	}
+	// Stream large payloads in bounded chunks so corrupt headers on short streams fail
+	// before eagerly allocating up to maxAppendVecAccountDataLen bytes.
+	var data []byte
+	var chunk [unmarshalChunkBytes]byte
+	remaining := int64(acct.DataLen)
+	for remaining > 0 {
+		step := int(min(remaining, int64(len(chunk))))
+		n, err := io.ReadFull(buf, chunk[:step])
+		data = append(data, chunk[:n]...)
+		if err != nil {
+			acct.Data = data
+			return err
+		}
+		remaining -= int64(n)
+	}
+	acct.Data = data
+	return nil
+}
 
-	return err
+func remainingReadableBytes(r io.Reader) (int64, bool) {
+	switch src := r.(type) {
+	case *bytes.Reader:
+		return int64(src.Len()), true
+	case *io.SectionReader:
+		off, err := src.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, false
+		}
+		return src.Size() - off, true
+	case *os.File:
+		fi, err := src.Stat()
+		if err != nil || !fi.Mode().IsRegular() {
+			return 0, false
+		}
+		off, err := src.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, false
+		}
+		return fi.Size() - off, true
+	default:
+		return 0, false
+	}
 }
 
 var padding [2048]byte

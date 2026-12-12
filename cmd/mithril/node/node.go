@@ -126,14 +126,17 @@ var (
 	blockNearTipPollMs    int // Faster poll in near-tip mode
 	blockNearTipLookahead int // Slots ahead to schedule in near-tip
 
-	snapshotDlPath string
-	logDir         string
-	numReplaySlots int64
-	endSlot        int64
-	rewindToSlot   int64 // --rewind-to-slot: restore durable state to a fold batch boundary at startup
-	pprofPort      int64
-	blockstorePath string
-	txParallelism  int64
+	snapshotDlPath            string
+	snapshotExportFlag        bool
+	snapshotExportFlagChanged bool
+	snapshotExportDir         string
+	logDir                    string
+	numReplaySlots            int64
+	endSlot                   int64
+	rewindToSlot              int64 // --rewind-to-slot: restore durable state to a fold batch boundary at startup
+	pprofPort                 int64
+	blockstorePath            string
+	txParallelism             int64
 	// streamingMaxOpenMs is --streaming-max-open-ms; resolved into
 	// replay.StreamingExecutionCfg.MaxOpenAge with the other [replay] keys.
 	streamingMaxOpenMs int
@@ -317,6 +320,17 @@ func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.Snapshot
 		return nil, err
 	}
 	snapshot.PopulateManifestSeed(mithrilState, manifest)
+	if manifest.BootstrapFullSlot > 0 || manifest.BootstrapIncrementalPath != "" || manifest.BankIncrementalSnapshotPersistence != nil {
+		baseSlot := manifest.BootstrapFullSlot
+		if baseSlot == 0 && manifest.BankIncrementalSnapshotPersistence != nil {
+			baseSlot = manifest.BankIncrementalSnapshotPersistence.FullSlot
+		}
+		mithrilState.IncrSnapshot = &state.SnapshotInfo{
+			Path:     snapshotdl.DisplaySource(manifest.BootstrapIncrementalPath),
+			Slot:     manifest.Bank.Slot,
+			BaseSlot: baseSlot,
+		}
+	}
 	if err := mithrilState.Save(accountsPath); err != nil {
 		return nil, fmt.Errorf("save ready state: %w", err)
 	}
@@ -534,6 +548,8 @@ func init() {
 	Run.Flags().StringVar(&snapshotArchivePath, "snapshot", "", "Path to specific full snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&incrementalSnapshotFilename, "incremental-snapshot", "", "Path to specific incremental snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&snapshotDlPath, "download-snapshot-path", "", "Directory for discovered/downloaded snapshots")
+	Run.Flags().BoolVar(&snapshotExportFlag, "snapshot-export", false, "Emit Mithril-restorable .tar.zst full/incremental snapshots on fold commits (defaults: 25000 full / 1000 incr slots, tandem @ 200 MiB/s)")
+	Run.Flags().StringVar(&snapshotExportDir, "snapshot-export-dir", "", "Output directory for emitted snapshots (default: <storage.snapshots>/exports or snapshot.export.output_dir)")
 
 	// [ledger] section flags
 	Run.Flags().StringSliceVarP(&accountsPaths, "accounts-path", "o", []string{}, "Output path(s) for writing AccountsDB data to - one dir per disk shard, can specify multiple")
@@ -1194,9 +1210,8 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if snapshotDlPath == "" {
 		snapshotDlPath = config.GetString("storage.snapshots")
 	}
-	if snapshotDlPath == "" {
-		snapshotDlPath = snapshotArchivePath // Fallback to explicit path if set
-	}
+	snapshotExportFlagChanged = flagChanged("snapshot-export")
+	snapshotExportFlag = getBool("snapshot-export", "snapshot.export.enabled")
 
 	// [tuning.pprof] section (with fallback to legacy [development.pprof])
 	pprofPort = getInt64("pprof-port", "tuning.pprof.port")
@@ -1900,8 +1915,8 @@ func runLive(c *cobra.Command, args []string) error {
 		mlog.Log.Infof("Using full snapshot: %s", snapshotArchivePath)
 
 		// Parse full snapshot slot from filename for validation
-		fullSnapshotSlot := parseSlotFromSnapshotName(filepath.Base(snapshotArchivePath))
-		if fullSnapshotSlot == 0 {
+		fullSnapshotSlot, fullOK := parseSlotFromSnapshotNameOK(filepath.Base(snapshotArchivePath))
+		if !fullOK {
 			klog.Fatalf("could not parse slot from snapshot filename: %s", snapshotArchivePath)
 		}
 
@@ -1909,8 +1924,8 @@ func runLive(c *cobra.Command, args []string) error {
 			mlog.Log.Infof("Using incremental snapshot: %s", incrementalSnapshotFilename)
 
 			// Validate incremental base matches full snapshot slot
-			incrBase, incrEnd := parseSlotsFromIncrementalName(filepath.Base(incrementalSnapshotFilename))
-			if incrBase == 0 {
+			incrBase, incrEnd, incrOK := parseSlotsFromIncrementalNameOK(filepath.Base(incrementalSnapshotFilename))
+			if !incrOK {
 				klog.Fatalf("could not parse base slot from incremental snapshot filename: %s", incrementalSnapshotFilename)
 			}
 			if incrBase != fullSnapshotSlot {
@@ -2039,7 +2054,7 @@ func runLive(c *cobra.Command, args []string) error {
 			mlog.Log.Infof("Cleaning up previous AccountsDB artifacts in %s", accountsPath)
 			snapshot.CleanAccountsDbDirs(accountsPaths)
 		}
-		accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
+		accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints, true)
 		if err != nil {
 			klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
 		}
@@ -2055,6 +2070,12 @@ func runLive(c *cobra.Command, args []string) error {
 			klog.Fatalf("mode=snapshot requires a snapshot directory (set storage.snapshots or snapshot.download_path in config)")
 		}
 		mlog.Log.Infof("mode=snapshot: Will rebuild AccountsDB from snapshot")
+		fullThreshold := config.GetInt("snapshot.full_threshold")
+		if fullThreshold == 0 {
+			fullThreshold = 100000 // default
+		}
+		// Preflight local snapshot availability BEFORE cleaning previous AccountsDB (H4).
+		existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
 		if accountsPath != "" {
 			// Record rebuild in history before cleanup (history file is preserved)
 			if mithrilState != nil {
@@ -2066,24 +2087,22 @@ func runLive(c *cobra.Command, args []string) error {
 			snapshot.CleanAccountsDbDirs(accountsPaths)
 		}
 
-		// Check for existing fresh snapshot
-		fullThreshold := config.GetInt("snapshot.full_threshold")
-		if fullThreshold == 0 {
-			fullThreshold = 100000 // default
-		}
-		existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
-
 		if existingSnap != nil {
-			// Reuse existing snapshot
+			// Reuse existing snapshot (local pair when available, else BuildAccountsDbAuto)
 			mlog.Log.Infof("Reusing existing snapshot file at slot %d", existingSnap.slot)
-			accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
-		} else {
+			accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints, false)
+			if err != nil {
+				mlog.Log.Warnf("Local snapshot reuse at slot %d failed (%v); falling back to cluster download", existingSnap.slot, err)
+				existingSnap = nil
+			}
+		}
+		if existingSnap == nil {
 			// Download fresh
-			mlog.Log.Infof("no fresh snapshot file found, downloading new one")
+			mlog.Log.Infof("no fresh usable local snapshot pair found, downloading new one")
 			// Clean up old snapshot files based on retention settings
 			if snapshotDownloadPath != "" {
 				maxSnapshots := config.GetInt("snapshot.max_full_snapshots")
-				if maxSnapshots == 0 {
+				if !config.IsSet("snapshot.max_full_snapshots") {
 					maxSnapshots = 1 // default: keep 1 snapshot
 				}
 				snapshot.CleanSnapshotDownloadDir(snapshotDownloadPath, maxSnapshots)
@@ -2174,12 +2193,12 @@ func runLive(c *cobra.Command, args []string) error {
 					}
 					if existingSnap != nil {
 						mlog.Log.Infof("Reusing existing snapshot file at slot %d", existingSnap.slot)
-						accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
+						accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints, choice == 4)
 					} else {
 						// Clean up old snapshot files
 						if snapshotDownloadPath != "" {
 							maxSnapshots := config.GetInt("snapshot.max_full_snapshots")
-							if maxSnapshots == 0 {
+							if !config.IsSet("snapshot.max_full_snapshots") {
 								maxSnapshots = 1 // default: keep 1 snapshot
 							}
 							snapshot.CleanSnapshotDownloadDir(snapshotDownloadPath, maxSnapshots)
@@ -2280,11 +2299,11 @@ func runLive(c *cobra.Command, args []string) error {
 			existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
 			if existingSnap != nil {
 				mlog.Log.Infof("Reusing existing snapshot file at slot %d", existingSnap.slot)
-				accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
+				accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints, false)
 			} else {
 				// Clean up old snapshot files based on retention settings
 				maxSnapshots := config.GetInt("snapshot.max_full_snapshots")
-				if maxSnapshots == 0 {
+				if !config.IsSet("snapshot.max_full_snapshots") {
 					maxSnapshots = 1 // default: keep 1 snapshot
 				}
 				snapshot.CleanSnapshotDownloadDir(snapshotDownloadPath, maxSnapshots)
@@ -2304,6 +2323,9 @@ func runLive(c *cobra.Command, args []string) error {
 	}
 
 postBootstrap:
+	// Also release the store if snapshot configuration fails before replay.
+	defer accountsDb.CloseDb()
+
 	// Determine start slot from state file or manifest
 	var snapshotBaseSlot = manifest.Bank.Slot
 	startSlot := int64(manifest.Bank.Slot + 1)
@@ -3011,6 +3033,37 @@ postBootstrap:
 	}
 
 	consensusOpts := &replay.ConsensusOpts{Engine: consensusEngine}
+	snapSvc, err := configureSnapshotService(ctx, accountsDb, manifest, mithrilState, snapshotDownloadPath)
+	if err != nil {
+		return err
+	}
+	if snapSvc != nil {
+		consensusOpts.OnRootedFoldCommitted = snapSvc.OnFoldCommitted
+		consensusOpts.BeforeRewind = snapSvc.AbortForRewind
+		consensusOpts.AfterRewind = snapSvc.RestartAfterRewind
+		if !backtestMode {
+			consensusOpts.OnSlotReplayState = snapSvc.SetReplayBusy
+		}
+	}
+	cancelSnapshotsOnExit := backtestSnapshotOverride != nil && backtestSnapshotOverride.cancelOnExit
+	drainSnapshots := func() {
+		if snapSvc != nil {
+			var rep replay.SnapshotServiceReport
+			if cancelSnapshotsOnExit || ctx.Err() != nil {
+				rep = snapSvc.AbortAndDrain()
+			} else {
+				rep = snapSvc.Drain()
+			}
+			lastSnapshotReport = &rep
+			if len(rep.Errors) > 0 {
+				mlog.Log.Errorf("snapshot builder finished with %d error(s): %s", len(rep.Errors), rep.Errors[0])
+			} else {
+				mlog.Log.Infof("snapshot builder finished cleanly: folds=%d full=%d incr=%d", rep.FoldsObserved, rep.FullBuilt, rep.IncrBuilt)
+			}
+			snapSvc = nil
+		}
+	}
+	defer drainSnapshots()
 	consensusOpts.TransactionStatusCheckpointAfterCommit = func(selected *state.TransactionStatusCheckpointRef) error {
 		run := transactionStatusCleanupTask.Start()
 		removed, err := cleanupRetainedTransactionStatusCheckpoints(
@@ -3041,8 +3094,9 @@ postBootstrap:
 
 	startSigverifyReporter(ctx)
 	mlog.Log.Infof("storage space guard enabled (reserve=%d MiB; checked before folds and every second)", storageMinFreeBytes>>20)
+	dirs := []string{accountsPath, blockstorePath, mlog.GetLogDir(), snapSvc.OutputDir()}
 	stopSpaceGuard := startStorageSpaceGuard(ctx, func() error {
-		return checkStorageSpace([]string{accountsPath, blockstorePath, mlog.GetLogDir()}, storageMinFreeBytes, accountsdb.AvailableDiskBytes)
+		return checkStorageSpace(dirs, storageMinFreeBytes, accountsdb.AvailableDiskBytes)
 	}, cancelRun)
 	defer stopSpaceGuard()
 
@@ -3066,6 +3120,7 @@ postBootstrap:
 	result := runReplayWithRecovery(ctx, accountsDb, accountsPath, manifest, resumeState, uint64(startSlot), liveEndSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, uint16(turbineShredVersion), turbineAlpenglowAddr, validatorIdentity, blockstorePath, int(txParallelism), true, useLightbringer, useTurbine, dbgOpts, metricsWriter, slotCtxSetter, mithrilState, blockFetchOpts, consensusOpts, compactCfg.RewindHorizonBatches, replayStartTime)
 	lastReplayResult = result
 	stopCompactor() // join before shutdown closes AccountsDB
+	drainSnapshots()
 
 	if result.Error != nil {
 		if result.LastPersistedSlot == 0 {
@@ -3151,8 +3206,7 @@ postBootstrap:
 		})
 	}
 
-	mlog.Log.Infof("Done replaying, closing DB")
-	accountsDb.CloseDb()
+	mlog.Log.Infof("Done replaying")
 	return replayCommandError(result)
 }
 
@@ -3182,6 +3236,156 @@ func resolveTurbineShredVersion(configured int, entrypoint string, query turbine
 // getVersion returns the build version from the shared version package.
 func getVersion() string {
 	return version.Version
+}
+
+func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings, bool) {
+	if backtestSnapshotOverride != nil {
+		cfg := *backtestSnapshotOverride
+		if cfg.outputDir == "" {
+			cfg.outputDir = defaultOutDir
+		}
+		return cfg, cfg.enabled && cfg.outputDir != "" &&
+			(cfg.fullEveryFolds > 0 || cfg.incrEveryFolds > 0 || cfg.fullIntervalSlots > 0 || cfg.incrIntervalSlots > 0)
+	}
+	var enabled bool
+	if snapshotExportFlagChanged {
+		enabled = snapshotExportFlag
+	} else {
+		enabled = snapshotExportFlag || config.GetBool("snapshot.export.enabled")
+	}
+	if !enabled {
+		return snapshotExportSettings{}, false
+	}
+
+	const maxExportWorkers = 16
+	const maxExportThrottleMBps = int64(math.MaxInt64 >> 20)
+	nonNegInt := func(key string) int {
+		v := config.GetInt(key)
+		if v < 0 {
+			mlog.Log.Warnf("invalid negative %s=%d; ignoring and using default", key, v)
+			return 0
+		}
+		return v
+	}
+	nonNegUint64 := func(key string) uint64 {
+		v := config.GetInt64(key)
+		if v < 0 {
+			mlog.Log.Warnf("invalid negative %s=%d; ignoring and using 0", key, v)
+			return 0
+		}
+		return uint64(v)
+	}
+	throttleSet := config.IsSet("snapshot.export.throttle_mbps")
+	rawThrottle := config.GetInt64("snapshot.export.throttle_mbps")
+	if throttleSet && rawThrottle < 0 {
+		mlog.Log.Warnf("invalid negative snapshot.export.throttle_mbps=%d; using timing default", rawThrottle)
+		throttleSet = false
+		rawThrottle = 0
+	}
+	if rawThrottle > maxExportThrottleMBps {
+		mlog.Log.Warnf("capping snapshot.export.throttle_mbps=%d to %d MiB/s to avoid byte-rate overflow", rawThrottle, maxExportThrottleMBps)
+		rawThrottle = maxExportThrottleMBps
+	}
+
+	zstdConc := min(nonNegInt("snapshot.export.zstd_concurrency"), maxExportWorkers)
+	readWorkers := min(nonNegInt("snapshot.export.read_workers"), maxExportWorkers)
+
+	cfg := snapshotExportSettings{
+		enabled:           true,
+		outputDir:         snapshotExportDir,
+		fullEveryFolds:    nonNegInt("snapshot.export.full_every_folds"),
+		incrEveryFolds:    nonNegInt("snapshot.export.incr_every_folds"),
+		fullIntervalSlots: nonNegUint64("snapshot.export.full_interval_slots"),
+		incrIntervalSlots: nonNegUint64("snapshot.export.incr_interval_slots"),
+		timingMode:        strings.ToLower(strings.TrimSpace(config.GetString("snapshot.export.timing"))),
+		throttleMBps:      rawThrottle,
+		zstdConc:          zstdConc,
+		readWorkers:       readWorkers,
+		keepFull:          nonNegInt("snapshot.export.keep_full"),
+		maxIncrAgeSlots:   nonNegUint64("snapshot.export.max_incr_base_age_slots"),
+	}
+	if cfg.outputDir == "" {
+		cfg.outputDir = config.GetString("snapshot.export.output_dir")
+	}
+	if cfg.outputDir == "" && defaultOutDir != "" {
+		cfg.outputDir = filepath.Join(defaultOutDir, "exports")
+	}
+	if cfg.outputDir == "" {
+		mlog.Log.Warnf("snapshot export requested, but no output directory is set (set --snapshot-export-dir, snapshot.export.output_dir, or storage.snapshots); snapshot export disabled")
+		return cfg, false
+	}
+
+	// Default to standard Agave slot cadence (1k incremental / 25k full) when enabled without explicit schedule.
+	if cfg.fullEveryFolds <= 0 && cfg.incrEveryFolds <= 0 && cfg.fullIntervalSlots == 0 && cfg.incrIntervalSlots == 0 {
+		cfg.fullIntervalSlots = 25000
+		cfg.incrIntervalSlots = 1000
+	}
+	hasFull := cfg.fullEveryFolds > 0 || cfg.fullIntervalSlots > 0
+	hasIncr := cfg.incrEveryFolds > 0 || cfg.incrIntervalSlots > 0
+	if hasIncr && !hasFull && cfg.maxIncrAgeSlots == 0 {
+		mlog.Log.Warnf("live incremental-only snapshot export requires a full cadence or explicit snapshot.export.max_incr_base_age_slots > 0 to bound fold retention; snapshot export disabled")
+		return snapshotExportSettings{}, false
+	}
+
+	switch cfg.timingMode {
+	case "", replay.SnapshotTimingTandem, replay.SnapshotTimingStaggered, replay.SnapshotTimingUnthrottled:
+		if cfg.timingMode == "" {
+			cfg.timingMode = replay.SnapshotTimingTandem
+		}
+	default:
+		mlog.Log.Warnf("invalid snapshot.export.timing %q (expected tandem, staggered, or unthrottled); defaulting to %s",
+			cfg.timingMode, replay.SnapshotTimingTandem)
+		cfg.timingMode = replay.SnapshotTimingTandem
+	}
+
+	if (cfg.timingMode == replay.SnapshotTimingTandem || cfg.timingMode == replay.SnapshotTimingStaggered) && !throttleSet {
+		cfg.throttleMBps = 200
+	}
+	return cfg, true
+}
+
+func configureSnapshotService(
+	ctx context.Context,
+	accountsDb *accountsdb.AccountsDb,
+	manifest *snapshot.SnapshotManifest,
+	mithrilState *state.MithrilState,
+	defaultOutDir string,
+) (*replay.SnapshotService, error) {
+	cfg, active := resolveSnapshotExportSettings(defaultOutDir)
+	if !active {
+		return nil, nil
+	}
+	if accountsDb != nil && (cfg.fullEveryFolds > 0 || cfg.fullIntervalSlots > 0) {
+		if werr := accountsDb.WarmSnapshotInventory(ctx); werr != nil {
+			mlog.Log.Warnf("snapshot export: pre-warm bootstrap inventory failed (will fall back to directory scan): %v", werr)
+		}
+	}
+	mlog.Log.Infof("snapshot export enabled: dir=%s timing=%s throttle=%dMiB/s full_slots=%d incr_slots=%d full_folds=%d incr_folds=%d keep_full=%d",
+		cfg.outputDir, cfg.timingMode, cfg.throttleMBps, cfg.fullIntervalSlots, cfg.incrIntervalSlots, cfg.fullEveryFolds, cfg.incrEveryFolds, cfg.keepFull)
+	seed := replay.NewSnapshotSeedTemplate(manifest, mithrilState)
+	if seed.InitialBaseIsDelta && cfg.fullEveryFolds == 0 && cfg.fullIntervalSlots == 0 {
+		return nil, fmt.Errorf("incremental-only snapshot export needs a full snapshot base; enable a full snapshot schedule or start from a full snapshot")
+	}
+	if err := os.MkdirAll(cfg.outputDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create snapshot export directory: %w", err)
+	}
+	return replay.NewSnapshotService(ctx, replay.SnapshotScheduleConfig{
+		Enabled:             true,
+		OutputDir:           cfg.outputDir,
+		AcctsDb:             accountsDb,
+		Seed:                seed,
+		FullEveryFolds:      cfg.fullEveryFolds,
+		IncrEveryFolds:      cfg.incrEveryFolds,
+		FullIntervalSlots:   cfg.fullIntervalSlots,
+		IncrIntervalSlots:   cfg.incrIntervalSlots,
+		TimingMode:          cfg.timingMode,
+		MaxWriteMBps:        cfg.throttleMBps,
+		ZstdConcurrency:     cfg.zstdConc,
+		ReadWorkers:         cfg.readWorkers,
+		KeepFull:            cfg.keepFull,
+		MaxIncrBaseAgeSlots: cfg.maxIncrAgeSlots,
+		LogErrors:           true,
+	}), nil
 }
 
 // getCommit returns the git commit hash, preferring ldflags but falling back to
@@ -3588,7 +3792,10 @@ func detectExistingSnapshots(dir string) []snapshotInfo {
 
 		// Full snapshot: snapshot-{slot}-{hash}.tar.zst
 		if len(name) > 9 && name[:9] == "snapshot-" && filepath.Ext(name) == ".zst" {
-			slot := parseSlotFromSnapshotName(name)
+			slot, ok := parseSlotFromSnapshotNameOK(name)
+			if !ok {
+				continue
+			}
 			snapshots = append(snapshots, snapshotInfo{
 				filename: name,
 				slot:     slot,
@@ -3598,7 +3805,10 @@ func detectExistingSnapshots(dir string) []snapshotInfo {
 
 		// Incremental snapshot: incremental-snapshot-{baseSlot}-{endSlot}-{hash}.tar.zst
 		if len(name) > 21 && name[:21] == "incremental-snapshot-" && filepath.Ext(name) == ".zst" {
-			base, end := parseSlotsFromIncrementalName(name)
+			base, end, ok := parseSlotsFromIncrementalNameOK(name)
+			if !ok {
+				continue
+			}
 			snapshots = append(snapshots, snapshotInfo{
 				filename: name,
 				slot:     end,
@@ -3613,35 +3823,48 @@ func detectExistingSnapshots(dir string) []snapshotInfo {
 
 // parseSlotFromSnapshotName extracts slot from "snapshot-{slot}-{hash}.tar.zst"
 func parseSlotFromSnapshotName(name string) uint64 {
+	slot, _ := parseSlotFromSnapshotNameOK(name)
+	return slot
+}
+
+func parseSlotFromSnapshotNameOK(name string) (uint64, bool) {
 	// Remove "snapshot-" prefix and ".tar.zst" suffix
-	if len(name) <= 17 {
-		return 0
+	if !strings.HasPrefix(name, "snapshot-") || !strings.HasSuffix(name, ".tar.zst") || len(name) <= 17 {
+		return 0, false
 	}
 	trimmed := name[9 : len(name)-8] // "slot-hash"
-	// Find the first dash after the slot number
+	// Find the first dash after the slot number, ensuring non-empty slot and non-empty hash.
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] == '-' {
+			if i == 0 || i >= len(trimmed)-1 {
+				return 0, false
+			}
 			slot, err := strconv.ParseUint(trimmed[:i], 10, 64)
 			if err != nil {
-				return 0
+				return 0, false
 			}
-			return slot
+			return slot, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // parseSlotFromIncrementalName extracts end slot from "incremental-snapshot-{baseSlot}-{endSlot}-{hash}.tar.zst"
 func parseSlotFromIncrementalName(name string) uint64 {
-	_, endSlot := parseSlotsFromIncrementalName(name)
+	_, endSlot, _ := parseSlotsFromIncrementalNameOK(name)
 	return endSlot
 }
 
 // parseSlotsFromIncrementalName extracts both base and end slots from "incremental-snapshot-{baseSlot}-{endSlot}-{hash}.tar.zst"
 func parseSlotsFromIncrementalName(name string) (baseSlot, endSlot uint64) {
+	baseSlot, endSlot, _ = parseSlotsFromIncrementalNameOK(name)
+	return baseSlot, endSlot
+}
+
+func parseSlotsFromIncrementalNameOK(name string) (baseSlot, endSlot uint64, ok bool) {
 	// Remove "incremental-snapshot-" prefix and ".tar.zst" suffix
-	if len(name) <= 29 {
-		return 0, 0
+	if !strings.HasPrefix(name, "incremental-snapshot-") || !strings.HasSuffix(name, ".tar.zst") || len(name) <= 29 {
+		return 0, 0, false
 	}
 	trimmed := name[21 : len(name)-8] // "baseSlot-endSlot-hash"
 
@@ -3654,27 +3877,30 @@ func parseSlotsFromIncrementalName(name string) (baseSlot, endSlot uint64) {
 		}
 	}
 	if firstDash == -1 {
-		return 0, 0
+		return 0, 0, false
 	}
 
 	// Parse base slot
 	base, err := strconv.ParseUint(trimmed[:firstDash], 10, 64)
 	if err != nil {
-		return 0, 0
+		return 0, 0, false
 	}
 
-	// Find second dash (after endSlot)
+	// Find second dash (after endSlot), ensuring non-empty endSlot and non-empty hash.
 	remaining := trimmed[firstDash+1:]
 	for i := 0; i < len(remaining); i++ {
 		if remaining[i] == '-' {
+			if i == 0 || i >= len(remaining)-1 {
+				return base, 0, false
+			}
 			end, err := strconv.ParseUint(remaining[:i], 10, 64)
 			if err != nil {
-				return base, 0
+				return base, 0, false
 			}
-			return base, end
+			return base, end, true
 		}
 	}
-	return base, 0
+	return base, 0, false
 }
 
 // findMatchingIncremental finds a local incremental snapshot that matches the given base slot.
@@ -3936,7 +4162,7 @@ func queryLatestSnapshotSlot(ctx context.Context, rpcEndpoints []string) (uint64
 }
 
 // buildFromExistingSnapshot builds AccountsDB from an existing downloaded snapshot file.
-func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshotDir string, accountsPaths []string, blockstorePath string, rpcEndpoints []string) (*accountsdb.AccountsDb, *snapshot.SnapshotManifest, error) {
+func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshotDir string, accountsPaths []string, blockstorePath string, rpcEndpoints []string, refreshIncremental bool) (*accountsdb.AccountsDb, *snapshot.SnapshotManifest, error) {
 	snapCfg := buildSnapshotConfig(rpcEndpoints)
 
 	// Construct full path to snapshot file
@@ -3945,6 +4171,25 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 
 	// Create progress display for extract
 	dp := progress.NewDualProgress()
+
+	// Explicit refresh must fetch a new incremental even when the local pair is recent.
+	if localIncr := findMatchingIncremental(snapshotDir, snap.slot); !refreshIncremental && localIncr != nil {
+		incThreshold := config.GetInt("snapshot.incremental_threshold")
+		if incThreshold <= 0 {
+			incThreshold = 2000
+		}
+		currentSlot, cerr := queryCurrentSlot(ctx, rpcEndpoints)
+		if isLocalIncrementalFresh(currentSlot, localIncr.slot, uint64(incThreshold), cerr) {
+			incrPath := filepath.Join(snapshotDir, localIncr.filename)
+			mlog.Log.Infof("Reusing local incremental snapshot pair: %s + %s", fullSnapshotPath, incrPath)
+			accountsDb, manifest, err := snapshot.BuildAccountsDbPaths(ctx, fullSnapshotPath, incrPath, accountsPaths, dp)
+			if err == nil {
+				mlog.Log.Infof("Finished building AccountsDB from existing local snapshot pair")
+				return accountsDb, manifest, nil
+			}
+			mlog.Log.Warnf("Local incremental pair (%s) failed (%v); falling back to cluster incremental lookup", incrPath, err)
+		}
+	}
 
 	accountsDb, manifest, err := snapshot.BuildAccountsDbAuto(ctx, fullSnapshotPath, snapshotDir, int(snap.slot), int(snap.slot), accountsPaths, rpcEndpoints, blockstorePath, snapCfg, dp)
 	if err != nil {
@@ -3955,38 +4200,76 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 	return accountsDb, manifest, nil
 }
 
+// isLocalIncrementalFresh reports whether a local incremental is close enough to
+// the RPC tip to reuse. Slight RPC lag (localIncrSlot modestly ahead of tip) is
+// tolerated, while far-ahead or stale slots and failed RPC queries fall back.
+func isLocalIncrementalFresh(currentSlot, localIncrSlot, threshold uint64, rpcErr error) bool {
+	if rpcErr != nil {
+		return false
+	}
+	if currentSlot >= localIncrSlot {
+		return currentSlot-localIncrSlot <= threshold
+	}
+	return localIncrSlot-currentSlot <= threshold
+}
+
 // downloadAndBuildFromSnapshot finds, downloads, and builds AccountsDB from a snapshot
 func downloadAndBuildFromSnapshot(ctx context.Context, rpcEndpoints []string, snapshotDownloadPath string, accountsPaths []string, blockstorePath string) (*accountsdb.AccountsDb, *snapshot.SnapshotManifest, error) {
 	snapCfg := buildSnapshotConfig(rpcEndpoints)
 	fullSnapshotDlStart := time.Now()
-	fullSnapshotInfo, err := snapshotdl.GetSnapshotURLWithInfo(ctx, snapCfg)
+	candidates, err := snapshotdl.GetSnapshotCandidatesWithInfo(ctx, snapCfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error getting snapshot URL: %w", err)
 	}
-	fullSnapshotURL := fullSnapshotInfo.URL
-	fullSnapshotSlot := fullSnapshotInfo.Slot
 
-	// Print a clean summary of the selected snapshot source
-	progress.PrintSnapshotSourceSummary(
-		fullSnapshotInfo.NodeIP,
-		fullSnapshotInfo.Slot,
-		fullSnapshotInfo.ReferenceSlot,
-		fullSnapshotInfo.NodeVersion,
-		fullSnapshotInfo.SpeedMBs,
-		fullSnapshotInfo.RTTMs,
-		time.Since(fullSnapshotDlStart),
-	)
-
-	// Create progress display for snapshot download and extract
-	dp := progress.NewDualProgress()
-
-	accountsDb, manifest, err := snapshot.BuildAccountsDbAuto(ctx, fullSnapshotURL, snapshotDownloadPath, fullSnapshotSlot, fullSnapshotInfo.ReferenceSlot, accountsPaths, rpcEndpoints, blockstorePath, snapCfg, dp)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to build AccountsDB from snapshot: %w", err)
+	maxCandidates := snapCfg.MaxSnapshotURLAttempts
+	if maxCandidates <= 0 {
+		maxCandidates = len(candidates)
 	}
-	mlog.Log.Infof("Finished building AccountsDB")
+	if len(candidates) > maxCandidates {
+		candidates = candidates[:maxCandidates]
+	}
 
-	return accountsDb, manifest, nil
+	var lastErr error
+	for idx, fullSnapshotInfo := range candidates {
+		if ctx.Err() != nil {
+			return nil, nil, fmt.Errorf("failed to build AccountsDB: %w", ctx.Err())
+		}
+		if idx > 0 {
+			mlog.Log.Warnf("Full snapshot candidate #%d failed (%v); falling back to candidate #%d: %s",
+				idx, snapshotdl.SanitizeURLError(lastErr), idx+1, snapshotdl.RedactURL(fullSnapshotInfo.URL))
+		}
+
+		// Print a clean summary of the selected snapshot source
+		progress.PrintSnapshotSourceSummary(
+			fullSnapshotInfo.NodeIP,
+			fullSnapshotInfo.Slot,
+			fullSnapshotInfo.ReferenceSlot,
+			fullSnapshotInfo.NodeVersion,
+			fullSnapshotInfo.SpeedMBs,
+			fullSnapshotInfo.RTTMs,
+			time.Since(fullSnapshotDlStart),
+		)
+
+		// Create progress display for snapshot download and extract
+		dp := progress.NewDualProgress()
+		candCfg := snapCfg
+		if fullSnapshotInfo.SourceRPC != "" {
+			candCfg.PreferredFullSourceRPC = fullSnapshotInfo.SourceRPC
+		} else if fullSnapshotInfo.NodeIP != "" {
+			candCfg.PreferredFullSourceRPC = "http://" + fullSnapshotInfo.NodeIP
+		}
+
+		accountsDb, manifest, berr := snapshot.BuildAccountsDbAuto(ctx, fullSnapshotInfo.URL, snapshotDownloadPath, fullSnapshotInfo.Slot, fullSnapshotInfo.ReferenceSlot, accountsPaths, rpcEndpoints, blockstorePath, candCfg, dp)
+		if berr == nil {
+			mlog.Log.Infof("Finished building AccountsDB")
+			return accountsDb, manifest, nil
+		}
+		lastErr = berr
+	}
+
+	snapshot.CleanAccountsDbDirs(accountsPaths)
+	return nil, nil, fmt.Errorf("failed to build AccountsDB: %w", lastErr)
 }
 
 // shouldKillExistingMithril reports whether startup stops the other Mithril
@@ -4638,10 +4921,10 @@ func runReplayWithRecovery(
 			if mithrilState != nil {
 				mlog.Log.Errorf("[run:%s]   Snapshot slot: %d", runID, mithrilState.SnapshotSlot)
 				if mithrilState.FullSnapshot != nil {
-					mlog.Log.Errorf("[run:%s]   Full snapshot:  %s (slot %d)", runID, mithrilState.FullSnapshot.Path, mithrilState.FullSnapshot.Slot)
+					mlog.Log.Errorf("[run:%s]   Full snapshot:  %s (slot %d)", runID, snapshotdl.DisplaySource(mithrilState.FullSnapshot.Path), mithrilState.FullSnapshot.Slot)
 				}
 				if mithrilState.IncrSnapshot != nil {
-					mlog.Log.Errorf("[run:%s]   Incr snapshot:  %s (base %d -> slot %d)", runID, mithrilState.IncrSnapshot.Path, mithrilState.IncrSnapshot.BaseSlot, mithrilState.IncrSnapshot.Slot)
+					mlog.Log.Errorf("[run:%s]   Incr snapshot:  %s (base %d -> slot %d)", runID, snapshotdl.DisplaySource(mithrilState.IncrSnapshot.Path), mithrilState.IncrSnapshot.BaseSlot, mithrilState.IncrSnapshot.Slot)
 				}
 				if mithrilState.LastSlot > 0 {
 					mlog.Log.Errorf("[run:%s]   Last persisted: slot %d, bankhash %s", runID, mithrilState.LastSlot, mithrilState.LastBankhash)
@@ -4746,8 +5029,14 @@ func runReplayWithRecovery(
 		// (this is exactly why durable state deliberately lags and undo pointers
 		// are retained for a horizon). Beyond the horizon -> fail closed.
 		if divSlot <= mithrilState.LastRootedSlot {
+			if consensusOpts != nil && consensusOpts.BeforeRewind != nil {
+				consensusOpts.BeforeRewind()
+			}
 			if !rewindStoreBelowDivergence(accountsDbPath, accountsDb, mithrilState, divSlot, rewindHorizon, rpcServer) {
 				break
+			}
+			if consensusOpts != nil && consensusOpts.AfterRewind != nil {
+				consensusOpts.AfterRewind(mithrilState.LastRootedSlot)
 			}
 		}
 		if mithrilState.LastRootedContext == nil {

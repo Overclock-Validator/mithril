@@ -2358,8 +2358,20 @@ func ReplayBlocks(
 	trackedStakeTotals = unrootedTailState.durableStakeTotals
 	defer func() { trackedStakeTotals = nil }()
 	var checkpointAfterCommit func(*state.TransactionStatusCheckpointRef) error
+	var onRootedFoldCommitted func(FoldCommitEvent)
+	var onSlotReplayState func(bool)
 	if consensusOpts != nil {
 		checkpointAfterCommit = consensusOpts.TransactionStatusCheckpointAfterCommit
+		onRootedFoldCommitted = consensusOpts.OnRootedFoldCommitted
+		if isLive {
+			onSlotReplayState = consensusOpts.OnSlotReplayState
+		}
+	}
+	if onSlotReplayState != nil {
+		defer onSlotReplayState(false)
+	}
+	if onRootedFoldCommitted != nil {
+		unrootedTailState.retainSnapshotStatus = true
 	}
 	if hookErr := unrootedTailState.SetTransactionStatusCheckpointHooks(TransactionStatusCheckpointHooks{
 		// Pin the exact immutable view on replay. Sorting and encoding run
@@ -2504,6 +2516,18 @@ func ReplayBlocks(
 				delete(alpenglowForced, slot)
 				clearAlpenglowEvidence(mithrilState, slot)
 			}
+		}
+		if onRootedFoldCommitted != nil {
+			epochSnaps, statusSnap := unrootedTailState.takeSnapshotFoldMeta()
+			if statusSnap == nil && transactionStatuses != nil {
+				statusSnap, _ = transactionStatuses.CaptureSnapshotThrough(promotedThrough)
+			}
+			onRootedFoldCommitted(FoldCommitEvent{
+				ThroughSlot:    promotedThrough,
+				Context:        rootedCtx,
+				EpochStakes:    epochSnaps,
+				StatusSnapshot: statusSnap,
+			})
 		}
 	}
 
@@ -2700,14 +2724,21 @@ func ReplayBlocks(
 				}
 				applyFoldOutcome(&foldResult{job: job})
 			}
-			promotedThrough, rootedCtx, perr := unrootedTailState.flush(promoteThrough)
-			if perr != nil {
-				applyFoldOutcome(&foldResult{err: perr})
+			for {
+				job, jerr := unrootedTailState.buildFoldJob(promoteThrough, true)
+				if jerr != nil {
+					applyFoldOutcome(&foldResult{err: jerr})
+					return true
+				}
+				if job == nil {
+					return false
+				}
+				if err := runFoldJob(unrootedTailState.committer, job); err != nil {
+					applyFoldOutcome(&foldResult{job: job, err: err})
+					return true
+				}
+				applyFoldOutcome(&foldResult{job: job})
 			}
-			if promotedThrough > mithrilState.LastRootedSlot && rootedCtx != nil {
-				applyPromotionBookkeeping(promotedThrough, rootedCtx)
-			}
-			return perr != nil
 		}
 		// Async: one chunk in flight at a time. Enqueue the next chunk only
 		// when idle; completions are applied at the top of this function on a
@@ -3633,6 +3664,9 @@ func ReplayBlocks(
 			record.FullToReady.AddTiming(ingressTimings.FullToReady)
 		}
 		start := time.Now()
+		if onSlotReplayState != nil {
+			onSlotReplayState(true)
+		}
 		foldBusyAtStart := promoter.busyThrough(start)
 
 		// Notify block source we're starting execution - in near-tip mode this
@@ -4191,6 +4225,9 @@ func ReplayBlocks(
 		// Stop before per-slot logging, summary generation, and metric export so
 		// PostProcessBlock accounts only for execution-critical state publication.
 		slotReplayEnd := time.Now()
+		if onSlotReplayState != nil {
+			onSlotReplayState(false)
+		}
 		metrics.GlobalBlockReplay.CompletedUnixNano = slotReplayEnd.UnixNano()
 		metrics.GlobalBlockReplay.PostProcessBlock.AddTiming(slotReplayEnd.Sub(postProcessBlockStart))
 		slotReplayDuration := slotReplayEnd.Sub(start)

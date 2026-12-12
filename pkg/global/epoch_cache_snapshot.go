@@ -25,6 +25,14 @@ func CaptureEpochCaches() *EpochCacheSnapshot {
 	return view
 }
 
+// EpochStakesSnapshots returns the immutable epoch-stakes views pinned in snapshot.
+func (s *EpochCacheSnapshot) EpochStakesSnapshots() []epochstakes.Snapshot {
+	if s == nil {
+		return nil
+	}
+	return s.stakes.Epochs()
+}
+
 func RestoreEpochCaches(view *EpochCacheSnapshot) {
 	if view == nil {
 		return

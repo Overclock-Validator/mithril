@@ -101,9 +101,11 @@ func WriteStakePubkeyIndex(path string, entries []StakeIndexEntry) error {
 // - acctIdxEntries: index entries for each account
 // - stakeEntries: stake account pubkeys with their appendvec location hints
 func BuildIndexEntriesFromAppendVecs(data []byte, fileSize uint64, slot uint64, fileId uint64) ([]solana.PublicKey, []AccountIndexEntry, []StakeIndexEntry, error) {
-	pubkeys := make([]solana.PublicKey, 0, 20000)
-	acctIdxEntries := make([]AccountIndexEntry, 0, 20000)
-	stakeEntries := make([]StakeIndexEntry, 0, 1000)
+	// Each account needs at least one header, plus one scratch entry for EOF.
+	capacity := min(20000, min(uint64(len(data)), fileSize)/hdrLen+1)
+	pubkeys := make([]solana.PublicKey, 0, capacity)
+	acctIdxEntries := make([]AccountIndexEntry, 0, capacity)
+	stakeEntries := make([]StakeIndexEntry, 0, capacity/64)
 	parser := &appendVecParser{Buf: data, FileSize: fileSize, FileId: fileId, Slot: slot}
 
 	var owner solana.PublicKey

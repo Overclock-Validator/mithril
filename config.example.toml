@@ -919,7 +919,7 @@ name = "mithril"
     max_rtt_ms = 200
 
     # TCP connection timeout for pre-check (milliseconds)
-    tcp_timeout_ms = 1000
+    tcp_timeout_ms = 800
 
     # Minimum Solana version required (e.g., "0.3.0", empty = no filter).
     # Defaults to "0.3.0": the Alpenglow test cluster advertises Agave/Votor
@@ -951,7 +951,7 @@ name = "mithril"
     # -------------------------------------------------------------------------
 
     # Number of concurrent workers for node evaluation
-    worker_count = 100
+    worker_count = 256
 
     # -------------------------------------------------------------------------
     # Fallback Resilience
@@ -972,6 +972,38 @@ name = "mithril"
     # At 2 MB/s: ~8 minutes for 1GB (acceptable)
     # Set to 0 to disable speed filtering.
     min_incremental_speed_mbs = 2.0
+
+[snapshot.export]
+    # -------------------------------------------------------------------------
+    # Fold-Tandem Snapshot Export (Full & Incremental Archives)
+    # -------------------------------------------------------------------------
+    # Enable background Mithril-restorable .tar.zst snapshot emission synchronized
+    # with AccountsDB fold commits. Aligns cleanly with 1,000-slot incrementals
+    # when fold_batch_slots = 125 (opt-in; 8 folds = 1,000 slots).
+    enabled = false
+
+    # Directory where generated snapshots are written (default: <storage.snapshots>/exports)
+    # output_dir = "/mnt/mithril-ledger/snapshots/exports"
+
+    # Slot-interval schedule (recommended; resilient to early FoldMaxBytes folds)
+    full_interval_slots = 25000
+    incr_interval_slots = 1000
+    # keep_full = 2
+    # max_incr_base_age_slots = 50000
+
+    # Fold-count schedule (used if > 0; 0 disables fold-count trigger)
+    # full_every_folds = 0
+    # incr_every_folds = 0
+
+    # Timing strategy relative to folds: "tandem" (default), "staggered", or "unthrottled"
+    timing = "tandem"
+
+    # Max raw write throughput in MiB/s during export (0 = unthrottled; tandem/staggered default to 200)
+    throttle_mbps = 200
+
+    # Encoder/reader concurrency (0 = mode defaults: tandem/staggered c=1/rw=1; unthrottled c=4/rw=4)
+    zstd_concurrency = 0
+    read_workers = 0
 
 # ============================================================================
 # [log] - Logging Configuration

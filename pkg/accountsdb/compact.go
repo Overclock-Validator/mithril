@@ -267,12 +267,18 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 		if _, isPinned := pinned.whole[fileId]; isPinned {
 			continue
 		}
+		if db.snapshotPinnedFiles[fileId] > 0 || db.isSlotFullSnapshotPinnedLocked(slot) {
+			continue
+		}
 		if _, scanned := db.compactScanned[fileId]; scanned {
 			continue // no liveness or rewind-pin change since the successful scan
 		}
 		manifest, hasManifest := manifestByFileId[fileId]
 		if !hasManifest && fileId > bootstrapHigh {
 			continue // undecided orphan — recovery's to delete, not ours
+		}
+		if hasManifest && manifest.Kind == ManifestKindFold && db.isFoldNeededForIncrBaseLocked(manifest.ThroughSlot) {
+			continue // retained fold segment needed for active incremental export chain
 		}
 		allocated := file.allocated
 		if allocated < sparseCompactionMinSize && manifest.Kind != ManifestKindSparse {
@@ -610,6 +616,7 @@ func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction fl
 			return false, 0, err
 		}
 		db.trackRemovedLocked(c.path, c.manifestPath)
+		delete(db.compactLastScan, c.fileId)
 		return true, 0, nil
 	}
 	if len(plan.records) == 0 {
@@ -786,7 +793,14 @@ func recordLenAt(data []byte, off uint64) int64 {
 	for i := 0; i < 8; i++ {
 		dataLen |= uint64(data[off+dataLenOffset+uint64(i)]) << (8 * i)
 	}
-	recLen := int64(hdrLen) + int64(util.AlignUp(dataLen, 8))
+	if dataLen > 128<<20 {
+		return int64(len(data)) - int64(off)
+	}
+	alignedLen := util.AlignUp(dataLen, 8)
+	if alignedLen < dataLen {
+		return int64(len(data)) - int64(off)
+	}
+	recLen := int64(hdrLen) + int64(alignedLen)
 	if int64(off)+recLen > int64(len(data)) {
 		return int64(len(data)) - int64(off)
 	}

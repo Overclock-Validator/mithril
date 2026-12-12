@@ -246,11 +246,10 @@ func NewTransactionStatusCacheFromSnapshot(data []byte) (*TransactionStatusCache
 	return cache, nil
 }
 
-// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
-// from Agave's snapshots/status_cache member. Root deltas are serialized from
-// a HashSet and therefore sorted here; non-root fork deltas are deliberately
-// excluded from the canonical parent lineage.
-func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
+// ValidateAgaveStatusSnapshotDeltas verifies that deltas represent a single
+// replay-eligible rooted lineage ending at expectedRoot with complete coverage
+// (maxTransactionStatusRoots roots, or rooted genesis 0). Returns sorted roots.
+func ValidateAgaveStatusSnapshotDeltas(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) ([]txstatus.SnapshotSlotDelta, error) {
 	roots := make([]txstatus.SnapshotSlotDelta, 0, len(deltas))
 	for _, delta := range deltas {
 		if delta.IsRoot {
@@ -277,6 +276,18 @@ func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDe
 	if len(roots) != maxTransactionStatusRoots && roots[0].Slot != 0 {
 		return nil, fmt.Errorf("Agave transaction status snapshot has only %d rooted bank deltas and does not retain genesis root 0; need %d for complete coverage",
 			len(roots), maxTransactionStatusRoots)
+	}
+	return roots, nil
+}
+
+// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
+// from Agave's snapshots/status_cache member. Root deltas are serialized from
+// a HashSet and therefore sorted here; non-root fork deltas are deliberately
+// excluded from the canonical parent lineage.
+func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
+	roots, err := ValidateAgaveStatusSnapshotDeltas(deltas, expectedRoot)
+	if err != nil {
+		return nil, err
 	}
 
 	cache := NewTransactionStatusCache()
@@ -774,6 +785,12 @@ type TransactionStatusSnapshot interface {
 	MarshalBinary() ([]byte, error)
 }
 
+// AgaveTransactionStatusExporter is optionally implemented by TransactionStatusSnapshot
+// instances that can export Agave's snapshots/status_cache slot deltas.
+type AgaveTransactionStatusExporter interface {
+	ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta
+}
+
 type transactionStatusSnapshot struct {
 	nodes               []*transactionStatusNode
 	rootedSinceSeed     uint16
@@ -786,6 +803,67 @@ func (s *transactionStatusSnapshot) MarshalBinary() ([]byte, error) {
 		return nil, nil
 	}
 	return marshalTransactionStatusNodes(s.nodes, s.rootedSinceSeed, s.complete, s.coverageFromGenesis)
+}
+
+// ToAgaveSlotDeltas converts an immutable transaction-status snapshot into Agave's
+// SnapshotSlotDelta representation for encoding snapshots/status_cache.
+func (s *transactionStatusSnapshot) ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta {
+	if s == nil {
+		return nil
+	}
+	if len(s.nodes) == 0 {
+		if s.coverageFromGenesis {
+			return []txstatus.SnapshotSlotDelta{{Slot: 0, IsRoot: true}}
+		}
+		return nil
+	}
+	hasSlot0 := false
+	out := make([]txstatus.SnapshotSlotDelta, 0, len(s.nodes)+1)
+	for _, node := range s.nodes {
+		if node == nil {
+			continue
+		}
+		if node.slot == 0 {
+			hasSlot0 = true
+		}
+		blockhashes := make([]solana.Hash, 0, len(node.delta))
+		for bh := range node.delta {
+			blockhashes = append(blockhashes, bh)
+		}
+		sort.Slice(blockhashes, func(i, j int) bool {
+			return bytes.Compare(blockhashes[i][:], blockhashes[j][:]) < 0
+		})
+		statuses := make([]txstatus.SnapshotStatus, 0, len(blockhashes))
+		for _, bh := range blockhashes {
+			group := node.delta[bh]
+			if group == nil {
+				continue
+			}
+			keys := make([][txstatus.CachedKeySize]byte, 0, len(group.keys))
+			for k := range group.keys {
+				var kk [txstatus.CachedKeySize]byte
+				copy(kk[:], k[:])
+				keys = append(keys, kk)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				return bytes.Compare(keys[i][:], keys[j][:]) < 0
+			})
+			statuses = append(statuses, txstatus.SnapshotStatus{
+				RecentBlockhash: bh,
+				KeyIndex:        uint64(group.keyIndex),
+				Keys:            keys,
+			})
+		}
+		out = append(out, txstatus.SnapshotSlotDelta{
+			Slot:     node.slot,
+			IsRoot:   true,
+			Statuses: statuses,
+		})
+	}
+	if s.coverageFromGenesis && !hasSlot0 && len(out) < maxTransactionStatusRoots {
+		out = append([]txstatus.SnapshotSlotDelta{{Slot: 0, IsRoot: true}}, out...)
+	}
+	return out
 }
 
 // CaptureSnapshotThrough selects the exact checkpoint lineage and coverage on

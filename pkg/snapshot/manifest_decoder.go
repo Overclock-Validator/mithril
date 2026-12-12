@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"fmt"
+	"math"
 
 	//"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
@@ -12,6 +13,20 @@ import (
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 )
+
+func checkedSliceCap(name string, count, minElemBytes uint64, dec *bin.Decoder) (int, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	if minElemBytes == 0 {
+		minElemBytes = 1
+	}
+	maxPossible := uint64(dec.Remaining()) / minElemBytes
+	if count > maxPossible || count > math.MaxInt {
+		return 0, fmt.Errorf("manifest decoder: %s count %d exceeds remaining payload capacity %d", name, count, maxPossible)
+	}
+	return int(count), nil
+}
 
 type HashAge struct {
 	FeeCalculator sealevel.FeeCalculator
@@ -265,6 +280,13 @@ type SnapshotManifest struct {
 	EpochAccountHash                   [32]byte
 	VersionedEpochStakes               []VersionedEpochStakesPair
 	LtHash                             *lthash.LtHash
+
+	// Runtime-only provenance populated when an incremental snapshot was applied during build.
+	BootstrapFullSlot        uint64   `bin:"-"`
+	BootstrapIncrementalPath string   `bin:"-"`
+	RawManifestSHA256        [32]byte `bin:"-"`
+	HasRawManifestSHA256     bool     `bin:"-"`
+	SourceValidator          string   `bin:"-"`
 }
 
 func (bhv *BlockHashVec) UnmarshalWithDecoder(decoder *bin.Decoder) error {
@@ -292,7 +314,11 @@ func (bhv *BlockHashVec) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
-	bhv.HashAndAge = make([]HashAgePair, 0, numAges)
+	hashCap, err := checkedSliceCap("BlockHashVec.HashAndAge", numAges, 32, decoder)
+	if err != nil {
+		return err
+	}
+	bhv.HashAndAge = make([]HashAgePair, 0, hashCap)
 	for count := uint64(0); count < numAges; count++ {
 		var age HashAgePair
 		err = age.UnmarshalWithDecoder(decoder)
@@ -385,6 +411,9 @@ func (voteAcct *VoteAccount) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	}
 
 	if dataLen > 0 {
+		if dataLen > uint64(decoder.Remaining()) {
+			return fmt.Errorf("manifest decoder: VoteAccount dataLen %d exceeds remaining %d bytes", dataLen, decoder.Remaining())
+		}
 		positionAfter := decoder.Position() + uint(dataLen)
 
 		var voteState sealevel.VoteStateVersions
@@ -492,7 +521,11 @@ func (stakes *Stakes) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
-	stakes.VoteAccounts = make([]VoteAccountsPair, 0, numVoteAccts)
+	voteCap, err := checkedSliceCap("Stakes.VoteAccounts", numVoteAccts, 40, decoder)
+	if err != nil {
+		return err
+	}
+	stakes.VoteAccounts = make([]VoteAccountsPair, 0, voteCap)
 	for count := uint64(0); count < numVoteAccts; count++ {
 		var pair VoteAccountsPair
 		err = pair.UnmarshalWithDecoder(decoder)
@@ -508,7 +541,11 @@ func (stakes *Stakes) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
-	stakes.Delegations = make([]DelegationPair, 0, numStakeDelegations)
+	delCap, err := checkedSliceCap("Stakes.Delegations", numStakeDelegations, 64, decoder)
+	if err != nil {
+		return err
+	}
+	stakes.Delegations = make([]DelegationPair, 0, delCap)
 	for count := uint64(0); count < numStakeDelegations; count++ {
 		var delegationPair DelegationPair
 		err = delegationPair.UnmarshalWithDecoder(decoder)
@@ -585,7 +622,11 @@ func (stakes *Stake) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 		return err
 	}
 
-	stakes.VoteAccounts = make([]VoteAccountsPair, 0, numVoteAccts)
+	voteCap, err := checkedSliceCap("Stake.VoteAccounts", numVoteAccts, 40, decoder)
+	if err != nil {
+		return err
+	}
+	stakes.VoteAccounts = make([]VoteAccountsPair, 0, voteCap)
 	for count := uint64(0); count < numVoteAccts; count++ {
 		var pair VoteAccountsPair
 		err = pair.UnmarshalWithDecoder(decoder)
@@ -850,7 +891,11 @@ func (versionedEpochStakes *VersionedEpochStakes) UnmarshalWithDecoder(decoder *
 		return err
 	}
 
-	versionedEpochStakes.NodeIdToVoteAccounts = make([]NodeVoteAccountsPair, 0, numAccts)
+	nodeCap, err := checkedSliceCap("VersionedEpochStakes.NodeIdToVoteAccounts", numAccts, 40, decoder)
+	if err != nil {
+		return err
+	}
+	versionedEpochStakes.NodeIdToVoteAccounts = make([]NodeVoteAccountsPair, 0, nodeCap)
 	for count := uint64(0); count < numAccts; count++ {
 		var pair NodeVoteAccountsPair
 		err = pair.UnmarshalWithDecoder(decoder)
@@ -866,7 +911,11 @@ func (versionedEpochStakes *VersionedEpochStakes) UnmarshalWithDecoder(decoder *
 		return err
 	}
 
-	versionedEpochStakes.EpochAuthorizedVoters = make([]PubkeyPair, 0, numEpochAuthVoters)
+	authCap, err := checkedSliceCap("VersionedEpochStakes.EpochAuthorizedVoters", numEpochAuthVoters, 64, decoder)
+	if err != nil {
+		return err
+	}
+	versionedEpochStakes.EpochAuthorizedVoters = make([]PubkeyPair, 0, authCap)
 	for count := uint64(0); count < numEpochAuthVoters; count++ {
 		var pair PubkeyPair
 		err = pair.UnmarshalWithDecoder(decoder)
@@ -1128,7 +1177,11 @@ func (slotAcctVecs *SlotAcctVecs) UnmarshalWithDecoder(decoder *bin.Decoder) err
 		return err
 	}
 
-	slotAcctVecs.AcctVecs = make([]AcctVec, 0, numAcctVecs)
+	avCap, err := checkedSliceCap("SlotAccountVecs.AcctVecs", numAcctVecs, 16, decoder)
+	if err != nil {
+		return err
+	}
+	slotAcctVecs.AcctVecs = make([]AcctVec, 0, avCap)
 	for count := uint64(0); count < numAcctVecs; count++ {
 		var acctVec AcctVec
 		err = acctVec.UnmarshalWithDecoder(decoder)
@@ -1174,19 +1227,19 @@ func (info *BankHashInfo) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	var hash []byte
 	hash, err = decoder.ReadBytes(32)
 	if err != nil {
-		util.VerboseHandleError(err)
+		return err
 	}
 	copy(info.Hash[:], hash)
 
 	hash, err = decoder.ReadBytes(32)
 	if err != nil {
-		util.VerboseHandleError(err)
+		return err
 	}
 	copy(info.SnapshotHash[:], hash)
 
 	err = info.Stats.UnmarshalWithDecoder(decoder)
 	if err != nil {
-		util.VerboseHandleError(err)
+		return err
 	}
 
 	return nil
@@ -1268,8 +1321,7 @@ func (acctDbFields *AccountsDbFields) UnmarshalWithDecoder(decoder *bin.Decoder)
 
 	acctDbFields.Version, err = decoder.ReadUint64(bin.LE)
 	if err != nil {
-		util.VerboseHandleError(err)
-		//return err
+		return err
 	}
 
 	acctDbFields.Slot, err = decoder.ReadUint64(bin.LE)
@@ -1285,38 +1337,28 @@ func (acctDbFields *AccountsDbFields) UnmarshalWithDecoder(decoder *bin.Decoder)
 	var numHistoricalRoots uint64
 	numHistoricalRoots, err = decoder.ReadUint64(bin.LE)
 	if err != nil {
-		util.VerboseHandleError(err)
-		return nil
+		return err
 	}
 
-	//acctDbFields.HistoricalRoots = make([]uint64, 0, numHistoricalRoots)
 	for count := uint64(0); count < numHistoricalRoots; count++ {
-		//var historicalRoot uint64
-		/*historicalRoot*/
 		_, err = decoder.ReadUint64(bin.LE)
 		if err != nil {
-			util.VerboseHandleError(err)
-			return nil
+			return err
 		}
-		//acctDbFields.HistoricalRoots = append(acctDbFields.HistoricalRoots, historicalRoot)
 	}
 
 	var numHistoricalRootsWithHash uint64
 	numHistoricalRootsWithHash, err = decoder.ReadUint64(bin.LE)
 	if err != nil {
-		util.VerboseHandleError(err)
-		return nil
+		return err
 	}
 
-	//acctDbFields.HistoricalRootsWithHash = make([]SlotMapPair, 0)
 	for count := uint64(0); count < numHistoricalRootsWithHash; count++ {
 		var pair SlotMapPair
 		err = pair.UnmarshalWithDecoder(decoder)
 		if err != nil {
-			util.VerboseHandleError(err)
-			return nil
+			return err
 		}
-		//acctDbFields.HistoricalRootsWithHash = append(acctDbFields.HistoricalRootsWithHash, pair)
 	}
 
 	return nil
@@ -1464,7 +1506,7 @@ func (snapshot *SnapshotManifest) UnmarshalWithDecoder(decoder *bin.Decoder) err
 		snapshot.BankIncrementalSnapshotPersistence = new(BankIncrementalSnapshotPersistence)
 		err = snapshot.BankIncrementalSnapshotPersistence.UnmarshalWithDecoder(decoder)
 		if err != nil {
-			return nil
+			return err
 		}
 	}
 
@@ -1497,7 +1539,11 @@ func (snapshot *SnapshotManifest) UnmarshalWithDecoder(decoder *bin.Decoder) err
 	}
 
 	if numVersionedEpochStakes != 0 {
-		snapshot.VersionedEpochStakes = make([]VersionedEpochStakesPair, 0, numVersionedEpochStakes)
+		vesCap, err := checkedSliceCap("SnapshotManifest.VersionedEpochStakes", numVersionedEpochStakes, 32, decoder)
+		if err != nil {
+			return err
+		}
+		snapshot.VersionedEpochStakes = make([]VersionedEpochStakesPair, 0, vesCap)
 		for range numVersionedEpochStakes {
 			var pair VersionedEpochStakesPair
 			err = pair.UnmarshalWithDecoder(decoder)
