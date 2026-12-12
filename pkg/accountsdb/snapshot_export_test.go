@@ -44,7 +44,8 @@ func TestSnapshotBoundaryPinsProtectFromCompaction(t *testing.T) {
 
 	boundary, err := db.PinFullSnapshotFiles(20)
 	require.NoError(t, err)
-	require.Equal(t, 1, db.SnapshotPinCount(r1.FileId))
+	require.Equal(t, 1, db.FullSnapshotPinCount(20))
+	_ = r1
 	for _, f := range boundary.Files {
 		require.LessOrEqual(t, f.Slot, uint64(20), "boundary must exclude later fold slot 30")
 		require.NotEqual(t, r3.FileId, f.FileId)
@@ -62,7 +63,7 @@ func TestSnapshotBoundaryPinsProtectFromCompaction(t *testing.T) {
 	// Release pins: next compaction should reclaim the dead pinned file.
 	boundary.Release()
 	boundary.Release() // idempotent
-	require.Equal(t, 0, db.SnapshotPinCount(r1.FileId))
+	require.Equal(t, 0, db.FullSnapshotPinCount(20))
 
 	stats, err := db.CompactOnce(CompactionConfig{RewindHorizonBatches: 1, MinDeadFraction: 0.1})
 	require.NoError(t, err)

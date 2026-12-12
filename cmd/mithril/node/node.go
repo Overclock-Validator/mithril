@@ -548,7 +548,7 @@ func init() {
 	Run.Flags().StringVar(&snapshotArchivePath, "snapshot", "", "Path to specific full snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&incrementalSnapshotFilename, "incremental-snapshot", "", "Path to specific incremental snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&snapshotDlPath, "download-snapshot-path", "", "Directory for discovered/downloaded snapshots")
-	Run.Flags().BoolVar(&snapshotExportFlag, "snapshot-export", false, "Emit Mithril-restorable .tar.zst full/incremental snapshots on fold commits (defaults: 25000 full / 1000 incr slots, tandem @ 400 MiB/s)")
+	Run.Flags().BoolVar(&snapshotExportFlag, "snapshot-export", false, "Emit Mithril-restorable .tar.zst full/incremental snapshots on fold commits (defaults: 25000 full / 1000 incr slots, tandem @ 200 MiB/s)")
 	Run.Flags().StringVar(&snapshotExportDir, "snapshot-export-dir", "", "Output directory for emitted snapshots (default: <storage.snapshots>/exports or snapshot.export.output_dir)")
 
 	// [ledger] section flags
@@ -3335,8 +3335,8 @@ func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings
 		cfg.timingMode = replay.SnapshotTimingTandem
 	}
 
-	if cfg.timingMode == replay.SnapshotTimingTandem && !throttleSet {
-		cfg.throttleMBps = 400
+	if (cfg.timingMode == replay.SnapshotTimingTandem || cfg.timingMode == replay.SnapshotTimingStaggered) && !throttleSet {
+		cfg.throttleMBps = 200
 	}
 	return cfg, true
 }

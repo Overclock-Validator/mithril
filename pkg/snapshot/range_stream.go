@@ -12,9 +12,9 @@ import (
 
 const (
 	multiRangeMinBytes      = 16 << 20
-	multiRangeChunkBytes    = 4 << 20
-	multiRangeWorkers       = 4
-	multiRangeReadahead     = 8 // 8 * 4 MiB = 32 MiB bounded readahead
+	multiRangeChunkBytes    = 16 << 20
+	multiRangeWorkers       = 6
+	multiRangeReadahead     = 8 // 8 * 16 MiB = 128 MiB bounded readahead
 	multiRangeChunkAttempts = 3
 )
 
@@ -212,15 +212,16 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 	buf := (*bp)[:expectedLen]
 
 	nRead := 0
+	var timer *time.Timer
+	if s.idleTimeout > 0 {
+		timer = time.AfterFunc(s.idleTimeout, reqCancel)
+		defer timer.Stop()
+	}
 	for nRead < expectedLen {
-		var timer *time.Timer
-		if s.idleTimeout > 0 {
-			timer = time.AfterFunc(s.idleTimeout, reqCancel)
+		if timer != nil {
+			timer.Reset(s.idleTimeout)
 		}
 		n, rerr := resp.Body.Read(buf[nRead:])
-		if timer != nil {
-			timer.Stop()
-		}
 		nRead += n
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) && nRead == expectedLen {

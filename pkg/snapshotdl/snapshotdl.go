@@ -177,14 +177,14 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		// Stage 1: Fast parallel downloads for quick triage
 		Stage1WarmKiB:     512,  // 512 KiB warmup
 		Stage1WindowKiB:   512,  // 512 KiB measurement windows
-		Stage1Windows:     4,    // 4 windows = 2 MiB total per node
-		Stage1TimeoutMS:   3000, // 3 second timeout per node
+		Stage1Windows:     2,    // 2 windows = 1.5 MiB total per node
+		Stage1TimeoutMS:   2000, // 2 second timeout per node
 		Stage1Concurrency: 0,    // Auto (number of CPU cores)
 
 		// Stage 2: Sustained speed test for top candidates
-		Stage2TopK:       8,   // Test top 8 from stage 1 (2 full waves at conc=4)
-		Stage2WarmSec:    3,   // 3 second warmup (recommended for home internet, 1-2 for datacenter)
-		Stage2MeasureSec: 3,   // 3 second measurement (recommended for home internet, 1-2 for datacenter)
+		Stage2TopK:       8,   // Test up to top 8 in waves of 4 (early-stops after wave 1 when >=2 fast peers pass)
+		Stage2WarmSec:    2,   // 2 second warmup
+		Stage2MeasureSec: 2,   // 2 second measurement (4x 500ms stability buckets)
 		Stage2MinRatio:   0.6, // Collapse if speed drops below 60%
 		Stage2MinAbsMBs:  0.0, // Disabled (0 = no minimum)
 
@@ -206,7 +206,7 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		SafetyMarginSlots: 5000, // Warn if <5000 slots until expiration
 
 		// Workers
-		WorkerCount: 256, // Concurrent node evaluation workers
+		WorkerCount: 512, // Concurrent node evaluation workers
 
 		// Output
 		Verbose: false, // Quiet by default
@@ -744,19 +744,32 @@ func selectFullSnapshotCandidates(
 	ctx = WithAllowedPrivateHosts(ctx, cfg.RPCAddresses...)
 	ctx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg)
 
-	mlog.Log.Infof("Getting reference slot from RPC(s)...")
-	var preferredRPC string
-	referenceSlot, preferredRPC, err = fetchClusterReferenceSlot(ctx, cfg.RPCAddresses)
-	if err != nil {
-		return 0, nil, nil, nil, nil, fmt.Errorf("error getting reference slot: %w", err)
+	mlog.Log.Infof("Getting reference slot and cluster nodes from RPC(s)...")
+	var (
+		preferredRPC string
+		refErr       error
+		nodes        []rpc.RPCNode
+		nodesErr     error
+		discWG       sync.WaitGroup
+	)
+	discWG.Add(2)
+	go func() {
+		defer discWG.Done()
+		referenceSlot, preferredRPC, refErr = fetchClusterReferenceSlot(ctx, cfg.RPCAddresses)
+	}()
+	go func() {
+		defer discWG.Done()
+		nodes, nodesErr = discoverSnapshotRPCNodes(ctx, snapCfg, cfg, "")
+	}()
+	discWG.Wait()
+	if refErr != nil {
+		return 0, nil, nil, nil, nil, fmt.Errorf("error getting reference slot: %w", refErr)
 	}
 	if snapCfg.Verbose {
 		mlog.Log.Infof("Reference slot: %d (from %s)", referenceSlot, RedactURL(preferredRPC))
 	}
-
-	nodes, err := discoverSnapshotRPCNodes(ctx, snapCfg, cfg, preferredRPC)
-	if err != nil {
-		return 0, nil, nil, nil, nil, err
+	if nodesErr != nil {
+		return 0, nil, nil, nil, nil, nodesErr
 	}
 	var skipped int
 	nodes, skipped = filterSnapshotRPCNodes(nodes, blacklist)

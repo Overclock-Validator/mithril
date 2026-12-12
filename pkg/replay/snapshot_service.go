@@ -753,6 +753,7 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 }
 
 func (s *SnapshotService) runWorker(ch <-chan queuedSnapshotJob, inFlight *atomic.Bool) {
+	snapshot.LowerBackgroundThreadPriority()
 	defer s.wg.Done()
 	for job := range ch {
 		s.executeJob(job)
@@ -830,7 +831,19 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	if job.isIncr {
 		baseSlotForArchive = job.baseSlot
 	}
-	stats, err := snapshot.WriteSnapshotArchive(s.ctx, snapshot.SnapshotBuildSpec{
+	// Extract the small post-write scalars and drop references to large metadata
+	// graphs so GC does not rescan them throughout a multi-minute full export.
+	var builtBankHash [32]byte
+	var builtSnapshotHash [32]byte
+	var builtCap uint64
+	if manifest.Bank != nil {
+		builtBankHash = manifest.Bank.Hash
+		builtCap = manifest.Bank.Capitalization
+	}
+	if manifest.AccountsDb != nil {
+		builtSnapshotHash = manifest.AccountsDb.BankHashInfo.SnapshotHash
+	}
+	spec := snapshot.SnapshotBuildSpec{
 		Manifest:            manifest,
 		StatusCache:         statusDeltas,
 		Boundary:            job.boundary,
@@ -838,7 +851,14 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 		IncrementalBaseSlot: baseSlotForArchive,
 		IsIncremental:       job.isIncr,
 		Options:             opts,
-	})
+	}
+	job.event.StatusSnapshot = nil
+	job.event.EpochStakes = nil
+	job.event.Context = nil
+	manifest = nil
+	statusDeltas = nil
+	exporter = nil
+	stats, err := snapshot.WriteSnapshotArchive(s.ctx, spec)
 	if err != nil {
 		if !isCanceledExpected(err) {
 			s.rollbackTriggerWatermark(job)
@@ -854,14 +874,12 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	if !job.isIncr && (!s.hasBaseFull || stats.Slot >= s.baseFullSlot) {
 		s.hasBaseFull = true
 		s.baseFullSlot = stats.Slot
-		s.baseFullHash = manifest.Bank.Hash
-		if manifest.AccountsDb != nil {
-			s.baseFullSnapshotHash = manifest.AccountsDb.BankHashInfo.SnapshotHash
-		}
+		s.baseFullHash = builtBankHash
+		s.baseFullSnapshotHash = builtSnapshotHash
 		if s.baseFullSnapshotHash == ([32]byte{}) {
 			s.baseFullSnapshotHash = s.baseFullHash
 		}
-		s.baseFullCap = manifest.Bank.Capitalization
+		s.baseFullCap = builtCap
 		if s.lastIncrTrigSlot < stats.Slot {
 			s.lastIncrTrigSlot = stats.Slot
 		}
@@ -978,23 +996,15 @@ func (s *SnapshotService) buildWriteOptions(isIncr bool) snapshot.SnapshotWriteO
 		if s.cfg.AcctsDb != nil {
 			opts.IsFoldBusy = s.cfg.AcctsDb.IsFoldDiskBusy
 		}
-		if isIncr {
-			opts.ZstdConcurrency = 1
-		} else {
-			opts.ZstdConcurrency = 2
-			if opts.ReadWorkers <= 0 {
-				opts.ReadWorkers = 2
-			}
+		opts.ZstdConcurrency = 1
+		if !isIncr && opts.ReadWorkers <= 0 {
+			opts.ReadWorkers = 1
 		}
-	default: // tandem: rate-paced parallel execution without yielding full writes
+	default: // tandem: rate-paced single-worker parallel execution without yielding full writes
 		opts.IsFoldBusy = nil
-		if isIncr {
-			opts.ZstdConcurrency = 1
-		} else {
-			opts.ZstdConcurrency = 2
-			if opts.ReadWorkers <= 0 {
-				opts.ReadWorkers = 2
-			}
+		opts.ZstdConcurrency = 1
+		if !isIncr && opts.ReadWorkers <= 0 {
+			opts.ReadWorkers = 1
 		}
 	}
 	if s.cfg.ZstdConcurrency > 0 {
