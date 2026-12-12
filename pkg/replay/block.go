@@ -2899,8 +2899,7 @@ func ReplayBlocks(
 		if block == nil {
 			return false
 		}
-		policy := shredFeatures.atSlot(block.Slot)
-		return policy.EnforceFixedFECSet || policy.EnforceCorrectProofSize
+		return shredFeatures.atSlot(block.Slot) != turbine.ShredFeatures{}
 	})
 
 	var reception *blockstream.ReplaySession
