@@ -37,14 +37,11 @@ func (p *pooledSingleZstdWriter) Close() error {
 	return err
 }
 
-// multiFrameZstdWriter encodes independent 8 MiB zstd frames across N worker
-// goroutines when workers > 1, scaling linearly across CPU cores and emitting
-// multi-frame .tar.zst archives compatible with Agave PR #17024 & zstd -T0.
+// multiFrameZstdWriter compresses independent frames in parallel and writes them in order.
 type multiFrameZstdWriter struct {
 	dst       io.Writer
 	chunkSize int
 	buf       []byte
-	seq       int
 
 	jobs    chan zstdFrameJob
 	orderCh chan chan zstdFrameResult
@@ -59,13 +56,11 @@ type multiFrameZstdWriter struct {
 }
 
 type zstdFrameJob struct {
-	seq  int
 	data []byte
 	done chan zstdFrameResult
 }
 
 type zstdFrameResult struct {
-	seq     int
 	encoded []byte
 }
 
@@ -122,12 +117,6 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 		b := make([]byte, w.chunkSize)
 		return &b
 	}
-	w.outPool.New = func() any {
-		b := make([]byte, 0, w.chunkSize/2)
-		return &b
-	}
-	bp := w.inPool.Get().(*[]byte)
-	w.buf = (*bp)[:0]
 
 	w.seqWG.Add(1)
 	go func() {
@@ -135,8 +124,10 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 		for ch := range w.orderCh {
 			res := <-ch
 			if w.getErr() == nil && len(res.encoded) > 0 {
-				if _, err := w.dst.Write(res.encoded); err != nil {
+				if n, err := w.dst.Write(res.encoded); err != nil {
 					w.setErr(err)
+				} else if n != len(res.encoded) {
+					w.setErr(io.ErrShortWrite)
 				}
 			}
 			if res.encoded != nil {
@@ -153,11 +144,17 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 			defer w.workerWG.Done()
 			defer enc.Close()
 			for job := range w.jobs {
-				obp := w.outPool.Get().(*[]byte)
-				encoded := enc.EncodeAll(job.data, (*obp)[:0])
+				dst, _ := w.outPool.Get().(*[]byte)
+				var buf []byte
+				if dst != nil {
+					buf = (*dst)[:0]
+				} else {
+					buf = make([]byte, 0, enc.MaxEncodedSize(len(job.data)))
+				}
+				encoded := enc.EncodeAll(job.data, buf)
 				ib := job.data[:0]
 				w.inPool.Put(&ib)
-				job.done <- zstdFrameResult{seq: job.seq, encoded: encoded}
+				job.done <- zstdFrameResult{encoded: encoded}
 			}
 		}()
 	}
@@ -187,14 +184,11 @@ func (w *multiFrameZstdWriter) submitCurrentChunk() {
 	}
 	done := make(chan zstdFrameResult, 1)
 	chunk := w.buf
-	seq := w.seq
-	w.seq++
 
-	bp := w.inPool.Get().(*[]byte)
-	w.buf = (*bp)[:0]
+	w.buf = nil
 
 	w.orderCh <- done
-	w.jobs <- zstdFrameJob{seq: seq, data: chunk, done: done}
+	w.jobs <- zstdFrameJob{data: chunk, done: done}
 }
 
 func (w *multiFrameZstdWriter) Write(p []byte) (int, error) {
@@ -208,6 +202,9 @@ func (w *multiFrameZstdWriter) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		if err := w.getErr(); err != nil {
 			return total - len(p), err
+		}
+		if w.buf == nil {
+			w.buf = (*w.inPool.Get().(*[]byte))[:0]
 		}
 		avail := w.chunkSize - len(w.buf)
 		n := len(p)

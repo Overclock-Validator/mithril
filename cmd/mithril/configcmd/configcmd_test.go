@@ -83,6 +83,15 @@ func TestConfigTOMLSafetyAndHeaderParsing(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "snapshot.export", hdr)
 
+	// Array-of-tables headers must terminate the preceding section (M20).
+	hdr, ok = parseTOMLSectionHeader("[[peer]]")
+	require.True(t, ok)
+	require.Equal(t, "", hdr)
+
+	require.Equal(t, `'abc#def'`, stripTOMLInlineComment(`'abc#def' # trailing`))
+	require.Equal(t, `"abc#def"`, stripTOMLInlineComment(`"abc#def" # trailing`))
+	require.Equal(t, `400`, stripTOMLInlineComment(`400 # comment`))
+
 	// Invalid TOML numbers/arrays must be safely quoted as strings.
 	require.Equal(t, `"007"`, formatTOMLValue("007"))
 	require.Equal(t, `".5"`, formatTOMLValue(".5"))

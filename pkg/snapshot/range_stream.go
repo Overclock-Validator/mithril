@@ -171,7 +171,9 @@ func (s *multiRangeHTTPStream) fetchChunkWithRetries(start, end int64) ([]byte, 
 }
 
 func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int) ([]byte, bool, error) {
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.url, nil)
+	reqCtx, reqCancel := context.WithCancel(s.ctx)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -196,7 +198,10 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 			resp.StatusCode == http.StatusGatewayTimeout
 		return nil, retryable, fmt.Errorf("expected HTTP 206 Partial Content for range %d-%d, got %s", start, end, resp.Status)
 	}
-	if err := parseAndValidateContentRange(resp.Header.Get("Content-Range"), start, end, s.totalSize); err != nil {
+	if respETag := pickIfRangeValidator(resp.Header); respETag != "" && s.ifRangeValidator != "" && respETag != s.ifRangeValidator {
+		return nil, false, fmt.Errorf("chunk %d-%d validator mismatch (got %q, want %q)", start, end, respETag, s.ifRangeValidator)
+	}
+	if _, _, err := parseAndValidateContentRange(resp.Header.Get("Content-Range"), start, end, s.totalSize); err != nil {
 		return nil, false, fmt.Errorf("chunk %d-%d invalid Content-Range: %w", start, end, err)
 	}
 
@@ -206,18 +211,11 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 	}
 	buf := (*bp)[:expectedLen]
 
-	var timer *time.Timer
-	if s.idleTimeout > 0 {
-		timer = time.AfterFunc(s.idleTimeout, func() {
-			_ = resp.Body.Close()
-		})
-		defer timer.Stop()
-	}
-
 	nRead := 0
 	for nRead < expectedLen {
-		if timer != nil {
-			timer.Reset(s.idleTimeout)
+		var timer *time.Timer
+		if s.idleTimeout > 0 {
+			timer = time.AfterFunc(s.idleTimeout, reqCancel)
 		}
 		n, rerr := resp.Body.Read(buf[nRead:])
 		if timer != nil {
@@ -273,6 +271,12 @@ func (s *multiRangeHTTPStream) Read(p []byte) (int, error) {
 	n := copy(p, s.curChunk[s.curOff:])
 	s.curOff += n
 	return n, nil
+}
+
+func (s *multiRangeHTTPStream) Abort() {
+	if s != nil && s.cancel != nil {
+		s.cancel()
+	}
 }
 
 func (s *multiRangeHTTPStream) Close() error {

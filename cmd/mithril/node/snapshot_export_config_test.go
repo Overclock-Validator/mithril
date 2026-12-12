@@ -33,12 +33,12 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	_, ok := resolveSnapshotExportSettings(outDir)
 	require.False(t, ok)
 
-	// CLI --snapshot-export applies 25k/1k Agave slot cadence + tandem 400 MiB/s defaults
+	// CLI --snapshot-export applies 25k/1k Agave slot cadence + tandem 400 MiB/s defaults into <snapshots>/exports
 	snapshotExportFlag = true
 	snapshotExportDir = ""
 	cfg, ok := resolveSnapshotExportSettings(outDir)
 	require.True(t, ok)
-	require.Equal(t, outDir, cfg.outputDir)
+	require.Equal(t, filepath.Join(outDir, "exports"), cfg.outputDir)
 	require.Equal(t, uint64(25000), cfg.fullIntervalSlots)
 	require.Equal(t, uint64(1000), cfg.incrIntervalSlots)
 	require.Equal(t, replay.SnapshotTimingTandem, cfg.timingMode)
@@ -57,6 +57,30 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	cfg, ok = resolveSnapshotExportSettings(outDir)
 	require.True(t, ok)
 	require.Equal(t, int64(400), cfg.throttleMBps)
+
+	// Case-insensitive timing & worker/throttle caps (L3/M22)
+	viper.Set("snapshot.export.timing", " STAGGERED ")
+	viper.Set("snapshot.export.zstd_concurrency", 99)
+	viper.Set("snapshot.export.read_workers", 99)
+	viper.Set("snapshot.export.throttle_mbps", int64(1)<<50)
+	cfg, ok = resolveSnapshotExportSettings(outDir)
+	require.True(t, ok)
+	require.Equal(t, replay.SnapshotTimingStaggered, cfg.timingMode)
+	require.Equal(t, 16, cfg.zstdConc)
+	require.Equal(t, 16, cfg.readWorkers)
+	require.LessOrEqual(t, cfg.throttleMBps, int64(1<<43))
+
+	// Unbounded live incremental-only without max_incr_base_age_slots is refused (H9)
+	viper.Set("snapshot.export.full_interval_slots", 0)
+	viper.Set("snapshot.export.incr_interval_slots", 1000)
+	viper.Set("snapshot.export.max_incr_base_age_slots", 0)
+	_, ok = resolveSnapshotExportSettings(outDir)
+	require.False(t, ok)
+
+	viper.Set("snapshot.export.max_incr_base_age_slots", 5000)
+	cfg, ok = resolveSnapshotExportSettings(outDir)
+	require.True(t, ok)
+	require.Equal(t, uint64(5000), cfg.maxIncrAgeSlots)
 }
 
 func TestValidateBacktestOptionsSnapshotFlags(t *testing.T) {
@@ -66,6 +90,8 @@ func TestValidateBacktestOptionsSnapshotFlags(t *testing.T) {
 	bt.capture = "cap.zst"
 	bt.snapshot = "snap.tar.zst"
 	bt.accounts = ""
+	bt.incremental = ""
+	bt.foldBatchSlots = 0
 	bt.cache = cacheNormal
 	bt.txpar = 1
 	bt.snapshotEmitMode = "invalid_mode"
@@ -74,6 +100,40 @@ func TestValidateBacktestOptionsSnapshotFlags(t *testing.T) {
 	bt.snapshotEmitMode = "full"
 	bt.snapshotThrottleMBps = -5
 	require.ErrorContains(t, validateBacktestOptions(), "non-negative")
+
+	bt.snapshotThrottleMBps = 0
+	bt.snapshotZstdConc = 32
+	require.ErrorContains(t, validateBacktestOptions(), "<= 16")
+	bt.snapshotZstdConc = 0
+
+	bt.foldBatchSlots = 10
+	require.ErrorContains(t, validateBacktestOptions(), "--fold-batch-slots")
+	bt.foldBatchSlots = 128
+
+	// Incr-only cannot start on incremental snapshot or --accounts without full schedule (M3).
+	bt.snapshotEmitMode = "incr"
+	bt.incremental = "incr.tar.zst"
+	require.ErrorContains(t, validateBacktestOptions(), "incremental-only")
+	bt.incremental = ""
+	bt.snapshot = ""
+	bt.accounts = "/tmp/accounts"
+	require.ErrorContains(t, validateBacktestOptions(), "incremental-only")
+
+	// Mode "both" defaults full=2, incr=1 and tandem throttle=400 (M2, M10).
+	bt.accounts = ""
+	bt.snapshot = "snap.tar.zst"
+	bt.snapshotEmitMode = "both"
+	bt.snapshotTiming = " TANDEM "
+	bt.snapshotThrottleMBps = 0
+	bt.snapshotFullEveryFolds = 0
+	bt.snapshotIncrEveryFolds = 0
+	require.NoError(t, validateBacktestOptions())
+	ov := buildBacktestSnapshotOverride("/tmp/wd")
+	require.NotNil(t, ov)
+	require.Equal(t, 2, ov.fullEveryFolds)
+	require.Equal(t, 1, ov.incrEveryFolds)
+	require.Equal(t, replay.SnapshotTimingTandem, ov.timingMode)
+	require.Equal(t, int64(400), ov.throttleMBps)
 }
 
 func TestSaveReadyStateForBootstrapRecordsIncrementalProvenance(t *testing.T) {
@@ -127,4 +187,12 @@ func TestParseSlotNamesSupportsGenesisSlotZero(t *testing.T) {
 	require.Len(t, detected, 1)
 	require.Equal(t, uint64(0), detected[0].slot)
 	require.Equal(t, "snapshot-0-5vm6Pn5MXnkWtsQwxMu11XMmfDFLM9cjqQMhYVz3dR8J.tar.zst", detected[0].filename)
+
+	// H4: matching local incremental pairs with its base slot; unrelated export subdir stays isolated.
+	incrFile := "incremental-snapshot-0-42-9nEd5NpwPu4QuWdVaVKbWiUa632hLrUCsmofo7CmeZ8b.tar.zst"
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, incrFile), nil, 0o644))
+	matched := findMatchingIncremental(snapDir, 0)
+	require.NotNil(t, matched)
+	require.Equal(t, incrFile, matched.filename)
+	require.Nil(t, findMatchingIncremental(snapDir, 999))
 }

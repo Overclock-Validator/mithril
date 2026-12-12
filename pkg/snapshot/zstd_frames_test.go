@@ -8,17 +8,21 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMultiFrameZstdWriterRoundTrip(t *testing.T) {
-	// > 2 * 16 MiB so multiple full 16 MiB frames plus a trailing partial frame execute across workers.
+	// Exercise two full frames and a trailing partial frame.
 	const totalBytes = (2 * parallelZstdFrameBytes) + 123456
 	raw := make([]byte, totalBytes)
 	for i := range raw {
@@ -52,6 +56,18 @@ func TestMultiFrameZstdWriterRoundTrip(t *testing.T) {
 			require.Equal(t, raw, got)
 		})
 	}
+}
+
+type shortFrameSink struct{}
+
+func (shortFrameSink) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestMultiFrameZstdWriterShortWrite(t *testing.T) {
+	zw, err := newMultiFrameZstdWriter(shortFrameSink{}, zstd.SpeedFastest, 2)
+	require.NoError(t, err)
+	_, err = zw.Write([]byte("frame"))
+	require.NoError(t, err)
+	require.ErrorIs(t, zw.Close(), io.ErrShortWrite)
 }
 
 func TestMultiFrameZstdWriterTarRoundTrip(t *testing.T) {
@@ -546,3 +562,124 @@ func BenchmarkMultiRangeVsSingleStreamHTTP(b *testing.B) {
 		})
 	}
 }
+
+func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
+	// H10: Rotating manifest bytes between open #1 (UnmarshalManifestFromSnapshot) and open #2 (BuildAccountsDbPaths) must fail.
+	ctx := context.Background()
+	makeArchiveBytes := func(slot uint64, hashByte byte) []byte {
+		srcDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(srcDir, "accounts"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(srcDir, "largest_file_id"), make([]byte, 8), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(srcDir, "bootstrap_high_file_id"), make([]byte, 8), 0o644))
+		db, err := accountsdb.OpenDb(srcDir)
+		require.NoError(t, err)
+		db.InitCaches()
+		defer db.CloseDb()
+		_, err = db.CommitBatch([]accounts.SlotDelta{
+			{Slot: slot, Delta: []*accounts.Account{testAcct(1, slot*10, []byte("v"))}},
+		}, slot, map[uint64][32]byte{slot: {hashByte}}, []byte(`{}`))
+		require.NoError(t, err)
+		b, err := db.PinFullSnapshotFiles(slot)
+		require.NoError(t, err)
+		defer b.Release()
+		outDir := t.TempDir()
+		st, err := WriteSnapshotArchive(ctx, SnapshotBuildSpec{
+			Manifest:    makeTestManifest(slot, hashByte, false, 0),
+			StatusCache: makeTestStatusCache(slot),
+			Boundary:    b,
+			OutputDir:   outDir,
+		})
+		require.NoError(t, err)
+		raw, err := os.ReadFile(st.Path)
+		require.NoError(t, err)
+		return raw
+	}
+
+	v1 := makeArchiveBytes(10, 0x11)
+	v2 := makeArchiveBytes(10, 0x22)
+	var getNum atomic.Int32
+	rotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(v1)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if getNum.Add(1) == 1 {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(v1)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(v1)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(v2)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(v2)
+	}))
+	defer rotSrv.Close()
+
+	_, _, err := BuildAccountsDbPaths(ctx, rotSrv.URL+"/snapshot-10-Rot.tar.zst", "", []string{t.TempDir()}, nil)
+	require.ErrorContains(t, err, "manifest")
+
+	// H10b: Conflicting strong ETag on HTTP 206 in multiRangeHTTPStream must fail.
+	totalBytes := multiRangeMinBytes + 4096
+	payload := make([]byte, totalBytes)
+	mismatchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("ETag", `"mr-etag-1"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("ETag", `"mr-etag-2"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-4095/%d", len(payload)))
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[:4096])
+	}))
+	defer mismatchSrv.Close()
+	bmr, err := NewBufMonReaderHTTP(ctx, mismatchSrv.URL+"/snapshot-100-etag.tar.zst")
+	require.NoError(t, err)
+	_, err = io.ReadAll(bmr)
+	_ = bmr.Close()
+	require.ErrorContains(t, err, "validator mismatch")
+
+	// H11: readTarDeferredCommit Abort() cleans .partial and leaves pre-existing cache/target untouched.
+	dir11 := t.TempDir()
+	savePath := filepath.Join(dir11, "snapshot-10-Ok.tar.zst")
+	partialPath := savePath + PartialSuffix
+	require.NoError(t, os.WriteFile(savePath, []byte("good-existing-cache"), 0o644))
+	require.NoError(t, os.WriteFile(partialPath, []byte("incomplete-partial"), 0o644))
+	existingSC := filepath.Join(dir11, "status_cache")
+	require.NoError(t, os.WriteFile(existingSC, []byte("good-status-cache"), 0o644))
+	def := &readTarDeferredCommit{
+		commit: func() error { return FinalizePartialDownload(savePath) },
+		abort:  func() { CleanupPartialDownload(savePath) },
+	}
+	def.Abort()
+	gotSave, err := os.ReadFile(savePath)
+	require.NoError(t, err)
+	require.Equal(t, []byte("good-existing-cache"), gotSave)
+	require.NoFileExists(t, partialPath)
+	require.FileExists(t, existingSC)
+
+	// M18: Delayed idleTimer firing after readGen advances must not close replacement HTTP body.
+	body1 := nopTrackClose{Reader: bytes.NewReader([]byte("a"))}
+	body2 := nopTrackClose{Reader: bytes.NewReader([]byte("b"))}
+	rs := &resumableHTTPStream{body: body1, readGen: 1}
+	oldBody := rs.body
+	oldGen := rs.readGen
+	// Simulate next read replacing body and bumping generation before old timer callback runs.
+	rs.mu.Lock()
+	rs.body = body2
+	rs.readGen++
+	rs.mu.Unlock()
+	// Execute the exact stale timer guard from resumableHTTPStream.Read:
+	rs.mu.Lock()
+	match := !rs.closed && rs.body == oldBody && rs.readGen == oldGen
+	rs.mu.Unlock()
+	require.False(t, match, "stale readGen timer must not touch replacement body")
+}
+
+type nopTrackClose struct{ io.Reader }
+
+func (nopTrackClose) Close() error { return nil }

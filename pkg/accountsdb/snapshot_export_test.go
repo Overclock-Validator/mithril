@@ -1,7 +1,10 @@
 package accountsdb
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -308,4 +311,79 @@ func TestResolveMarksSparseManifestAndConcurrentReleaseRace(t *testing.T) {
 	fullPins := len(db.snapshotPinnedFullSlots)
 	db.foldMu.Unlock()
 	require.Zero(t, fullPins)
+}
+
+func TestSnapshotExportSafetyRegressions(t *testing.T) {
+	// !haveFold in BeginFullSnapshotPin must be rejected.
+	emptyDb, _ := newFoldTestDb(t)
+	_, err := emptyDb.BeginFullSnapshotPin(10)
+	require.Error(t, err)
+	emptyDb.CloseDb()
+
+	// H2: Missing or truncated active data file must fail Resolve().
+	db, _ := newFoldTestDb(t)
+	r10, err := db.CommitBatch([]accounts.SlotDelta{
+		{Slot: 10, Delta: []*accounts.Account{foldAcct(1, 100, make([]byte, 256))}},
+	}, 10, map[uint64][32]byte{10: {1}}, []byte(`{"slot":10}`))
+	require.NoError(t, err)
+
+	avPath := db.appendVecPath(10, r10.FileId)
+	require.NoError(t, os.Truncate(avPath, 16))
+	_, err = db.PinFullSnapshotFiles(10)
+	require.Error(t, err, "truncated active fold data file must fail Resolve")
+	require.Zero(t, db.SnapshotPinCount(r10.FileId))
+
+	require.NoError(t, os.Remove(avPath))
+	_, err = db.PinFullSnapshotFiles(10)
+	require.Error(t, err, "missing active fold data file must fail Resolve")
+	require.Zero(t, db.SnapshotPinCount(r10.FileId))
+	db.CloseDb()
+
+	// Absent bootstrap_high_file_id must not wrap StartFileID in PinFoldSegmentsSince.
+	noBootDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(noBootDir, "accounts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(noBootDir, "largest_file_id"), make([]byte, 8), 0o644))
+	noBootDb, err := OpenDb(noBootDir)
+	require.NoError(t, err)
+	noBootDb.InitCaches()
+	_, err = noBootDb.CommitBatch([]accounts.SlotDelta{
+		{Slot: 10, Delta: []*accounts.Account{foldAcct(1, 10, []byte("a"))}},
+	}, 10, map[uint64][32]byte{10: {1}}, []byte(`{}`))
+	require.NoError(t, err)
+	_, err = noBootDb.CommitBatch([]accounts.SlotDelta{
+		{Slot: 20, Delta: []*accounts.Account{foldAcct(2, 20, []byte("b"))}},
+	}, 20, map[uint64][32]byte{20: {2}}, []byte(`{}`))
+	require.NoError(t, err)
+	incB, err := noBootDb.PinFoldSegmentsSince(10, 20)
+	require.NoError(t, err)
+	require.Len(t, incB.Files, 1)
+	require.Equal(t, uint64(20), incB.Files[0].Slot)
+	incB.Release()
+	noBootDb.CloseDb()
+
+	// Multi-dir (AcctsDirs[1]) bootstrap + active fold data resolves cleanly across all shards.
+	multiDb, _ := newMultiDirTestDb(t, 2, 1)
+	defer multiDb.CloseDb()
+	writeBootstrapAppendVec(t, multiDb, 5, 1, []*accounts.Account{foldAcct(99, 55, []byte("dir1"))}, 0)
+	_, err = multiDb.CommitBatch([]accounts.SlotDelta{
+		{Slot: 10, Delta: []*accounts.Account{foldAcct(1, 10, []byte("d0"))}},
+	}, 10, map[uint64][32]byte{10: {1}}, []byte(`{}`))
+	require.NoError(t, err)
+	mb, err := multiDb.PinFullSnapshotFiles(10)
+	require.NoError(t, err)
+	require.Len(t, mb.Files, 2)
+	seenDirs := make(map[string]bool)
+	for _, f := range mb.Files {
+		seenDirs[filepath.Dir(f.Path)] = true
+	}
+	require.True(t, seenDirs[multiDb.AcctsDirs[0]] && seenDirs[multiDb.AcctsDirs[1]], "expected resolved files in both AcctsDirs shards, got %v", seenDirs)
+	mb.Release()
+
+	// AppendVecAccount.Unmarshal rejects a short stream claiming huge DataLen before 128 MiB alloc.
+	var hdr [hdrLen]byte
+	binary.LittleEndian.PutUint64(hdr[8:16], 100<<20) // DataLen = 100 MiB
+	short := append(hdr[:], make([]byte, 32)...)
+	var ava AppendVecAccount
+	err = ava.Unmarshal(bytes.NewReader(short))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }

@@ -548,8 +548,8 @@ func init() {
 	Run.Flags().StringVar(&snapshotArchivePath, "snapshot", "", "Path to specific full snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&incrementalSnapshotFilename, "incremental-snapshot", "", "Path to specific incremental snapshot file (bypasses auto-discovery)")
 	Run.Flags().StringVar(&snapshotDlPath, "download-snapshot-path", "", "Directory for discovered/downloaded snapshots")
-	Run.Flags().BoolVar(&snapshotExportFlag, "snapshot-export", false, "Emit .tar.zst full/incremental snapshots on fold commits (defaults: 25000 full / 1000 incr slots, tandem @ 400 MiB/s)")
-	Run.Flags().StringVar(&snapshotExportDir, "snapshot-export-dir", "", "Output directory for emitted snapshots (default: storage.snapshots / snapshot.export.output_dir)")
+	Run.Flags().BoolVar(&snapshotExportFlag, "snapshot-export", false, "Emit Mithril-restorable .tar.zst full/incremental snapshots on fold commits (defaults: 25000 full / 1000 incr slots, tandem @ 400 MiB/s)")
+	Run.Flags().StringVar(&snapshotExportDir, "snapshot-export-dir", "", "Output directory for emitted snapshots (default: <storage.snapshots>/exports or snapshot.export.output_dir)")
 
 	// [ledger] section flags
 	Run.Flags().StringSliceVarP(&accountsPaths, "accounts-path", "o", []string{}, "Output path(s) for writing AccountsDB data to - one dir per disk shard, can specify multiple")
@@ -2070,6 +2070,12 @@ func runLive(c *cobra.Command, args []string) error {
 			klog.Fatalf("mode=snapshot requires a snapshot directory (set storage.snapshots or snapshot.download_path in config)")
 		}
 		mlog.Log.Infof("mode=snapshot: Will rebuild AccountsDB from snapshot")
+		fullThreshold := config.GetInt("snapshot.full_threshold")
+		if fullThreshold == 0 {
+			fullThreshold = 100000 // default
+		}
+		// Preflight local snapshot availability BEFORE cleaning previous AccountsDB (H4).
+		existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
 		if accountsPath != "" {
 			// Record rebuild in history before cleanup (history file is preserved)
 			if mithrilState != nil {
@@ -2081,20 +2087,18 @@ func runLive(c *cobra.Command, args []string) error {
 			snapshot.CleanAccountsDbDirs(accountsPaths)
 		}
 
-		// Check for existing fresh snapshot
-		fullThreshold := config.GetInt("snapshot.full_threshold")
-		if fullThreshold == 0 {
-			fullThreshold = 100000 // default
-		}
-		existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
-
 		if existingSnap != nil {
-			// Reuse existing snapshot
+			// Reuse existing snapshot (local pair when available, else BuildAccountsDbAuto)
 			mlog.Log.Infof("Reusing existing snapshot file at slot %d", existingSnap.slot)
 			accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
-		} else {
+			if err != nil {
+				mlog.Log.Warnf("Local snapshot reuse at slot %d failed (%v); falling back to cluster download", existingSnap.slot, err)
+				existingSnap = nil
+			}
+		}
+		if existingSnap == nil {
 			// Download fresh
-			mlog.Log.Infof("no fresh snapshot file found, downloading new one")
+			mlog.Log.Infof("no fresh usable local snapshot pair found, downloading new one")
 			// Clean up old snapshot files based on retention settings
 			if snapshotDownloadPath != "" {
 				maxSnapshots := config.GetInt("snapshot.max_full_snapshots")
@@ -3082,7 +3086,11 @@ postBootstrap:
 	startSigverifyReporter(ctx)
 	mlog.Log.Infof("storage space guard enabled (reserve=%d MiB; checked before folds and every second)", storageMinFreeBytes>>20)
 	stopSpaceGuard := startStorageSpaceGuard(ctx, func() error {
-		return checkStorageSpace([]string{accountsPath, blockstorePath, mlog.GetLogDir()}, storageMinFreeBytes, accountsdb.AvailableDiskBytes)
+		dirs := []string{accountsPath, blockstorePath, mlog.GetLogDir()}
+		if snapSvc != nil && snapSvc.OutputDir() != "" {
+			dirs = append(dirs, snapSvc.OutputDir())
+		}
+		return checkStorageSpace(dirs, storageMinFreeBytes, accountsdb.AvailableDiskBytes)
 	}, cancelRun)
 	defer stopSpaceGuard()
 
@@ -3244,6 +3252,8 @@ func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings
 		return snapshotExportSettings{}, false
 	}
 
+	const maxExportWorkers = 16
+	const maxExportThrottleMBps = int64(math.MaxInt64 >> 20)
 	nonNegInt := func(key string) int {
 		v := config.GetInt(key)
 		if v < 0 {
@@ -3252,31 +3262,48 @@ func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings
 		}
 		return v
 	}
+	nonNegUint64 := func(key string) uint64 {
+		v := config.GetInt64(key)
+		if v < 0 {
+			mlog.Log.Warnf("invalid negative %s=%d; ignoring and using 0", key, v)
+			return 0
+		}
+		return uint64(v)
+	}
 	throttleSet := config.IsSet("snapshot.export.throttle_mbps")
-	rawThrottle := config.GetInt("snapshot.export.throttle_mbps")
+	rawThrottle := config.GetInt64("snapshot.export.throttle_mbps")
 	if throttleSet && rawThrottle < 0 {
 		mlog.Log.Warnf("invalid negative snapshot.export.throttle_mbps=%d; using timing default", rawThrottle)
 		throttleSet = false
 		rawThrottle = 0
 	}
+	if rawThrottle > maxExportThrottleMBps {
+		mlog.Log.Warnf("capping snapshot.export.throttle_mbps=%d to %d MiB/s to avoid byte-rate overflow", rawThrottle, maxExportThrottleMBps)
+		rawThrottle = maxExportThrottleMBps
+	}
+
+	zstdConc := min(nonNegInt("snapshot.export.zstd_concurrency"), maxExportWorkers)
+	readWorkers := min(nonNegInt("snapshot.export.read_workers"), maxExportWorkers)
 
 	cfg := snapshotExportSettings{
 		enabled:           true,
 		outputDir:         snapshotExportDir,
 		fullEveryFolds:    nonNegInt("snapshot.export.full_every_folds"),
 		incrEveryFolds:    nonNegInt("snapshot.export.incr_every_folds"),
-		fullIntervalSlots: uint64(nonNegInt("snapshot.export.full_interval_slots")),
-		incrIntervalSlots: uint64(nonNegInt("snapshot.export.incr_interval_slots")),
-		timingMode:        strings.TrimSpace(config.GetString("snapshot.export.timing")),
-		throttleMBps:      int64(rawThrottle),
-		zstdConc:          nonNegInt("snapshot.export.zstd_concurrency"),
-		readWorkers:       nonNegInt("snapshot.export.read_workers"),
+		fullIntervalSlots: nonNegUint64("snapshot.export.full_interval_slots"),
+		incrIntervalSlots: nonNegUint64("snapshot.export.incr_interval_slots"),
+		timingMode:        strings.ToLower(strings.TrimSpace(config.GetString("snapshot.export.timing"))),
+		throttleMBps:      rawThrottle,
+		zstdConc:          zstdConc,
+		readWorkers:       readWorkers,
+		keepFull:          nonNegInt("snapshot.export.keep_full"),
+		maxIncrAgeSlots:   nonNegUint64("snapshot.export.max_incr_base_age_slots"),
 	}
 	if cfg.outputDir == "" {
 		cfg.outputDir = config.GetString("snapshot.export.output_dir")
 	}
-	if cfg.outputDir == "" {
-		cfg.outputDir = defaultOutDir
+	if cfg.outputDir == "" && defaultOutDir != "" {
+		cfg.outputDir = filepath.Join(defaultOutDir, "exports")
 	}
 	if cfg.outputDir == "" {
 		mlog.Log.Warnf("snapshot export requested, but no output directory is set (set --snapshot-export-dir, snapshot.export.output_dir, or storage.snapshots); snapshot export disabled")
@@ -3287,6 +3314,12 @@ func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings
 	if cfg.fullEveryFolds <= 0 && cfg.incrEveryFolds <= 0 && cfg.fullIntervalSlots == 0 && cfg.incrIntervalSlots == 0 {
 		cfg.fullIntervalSlots = 25000
 		cfg.incrIntervalSlots = 1000
+	}
+	hasFull := cfg.fullEveryFolds > 0 || cfg.fullIntervalSlots > 0
+	hasIncr := cfg.incrEveryFolds > 0 || cfg.incrIntervalSlots > 0
+	if hasIncr && !hasFull && cfg.maxIncrAgeSlots == 0 {
+		mlog.Log.Warnf("live incremental-only snapshot export requires a full cadence or explicit snapshot.export.max_incr_base_age_slots > 0 to bound fold retention; snapshot export disabled")
+		return snapshotExportSettings{}, false
 	}
 
 	switch cfg.timingMode {
@@ -3317,23 +3350,29 @@ func configureSnapshotService(
 	if !active {
 		return nil
 	}
-	mlog.Log.Infof("snapshot export enabled: dir=%s timing=%s throttle=%dMiB/s full_slots=%d incr_slots=%d full_folds=%d incr_folds=%d",
-		cfg.outputDir, cfg.timingMode, cfg.throttleMBps, cfg.fullIntervalSlots, cfg.incrIntervalSlots, cfg.fullEveryFolds, cfg.incrEveryFolds)
+	mlog.Log.Infof("snapshot export enabled: dir=%s timing=%s throttle=%dMiB/s full_slots=%d incr_slots=%d full_folds=%d incr_folds=%d keep_full=%d",
+		cfg.outputDir, cfg.timingMode, cfg.throttleMBps, cfg.fullIntervalSlots, cfg.incrIntervalSlots, cfg.fullEveryFolds, cfg.incrEveryFolds, cfg.keepFull)
 	seed := replay.NewSnapshotSeedTemplate(manifest, mithrilState)
+	if seed.InitialBaseIsDelta && cfg.fullEveryFolds == 0 && cfg.fullIntervalSlots == 0 {
+		mlog.Log.Warnf("incremental-only snapshot export cannot start from an incremental/resumed store without a full snapshot schedule; snapshot export disabled")
+		return nil
+	}
 	return replay.NewSnapshotService(ctx, replay.SnapshotScheduleConfig{
-		Enabled:           true,
-		OutputDir:         cfg.outputDir,
-		AcctsDb:           accountsDb,
-		Seed:              seed,
-		FullEveryFolds:    cfg.fullEveryFolds,
-		IncrEveryFolds:    cfg.incrEveryFolds,
-		FullIntervalSlots: cfg.fullIntervalSlots,
-		IncrIntervalSlots: cfg.incrIntervalSlots,
-		TimingMode:        cfg.timingMode,
-		MaxWriteMBps:      cfg.throttleMBps,
-		ZstdConcurrency:   cfg.zstdConc,
-		ReadWorkers:       cfg.readWorkers,
-		LogErrors:         true,
+		Enabled:             true,
+		OutputDir:           cfg.outputDir,
+		AcctsDb:             accountsDb,
+		Seed:                seed,
+		FullEveryFolds:      cfg.fullEveryFolds,
+		IncrEveryFolds:      cfg.incrEveryFolds,
+		FullIntervalSlots:   cfg.fullIntervalSlots,
+		IncrIntervalSlots:   cfg.incrIntervalSlots,
+		TimingMode:          cfg.timingMode,
+		MaxWriteMBps:        cfg.throttleMBps,
+		ZstdConcurrency:     cfg.zstdConc,
+		ReadWorkers:         cfg.readWorkers,
+		KeepFull:            cfg.keepFull,
+		MaxIncrBaseAgeSlots: cfg.maxIncrAgeSlots,
+		LogErrors:           true,
 	})
 }
 
@@ -4120,6 +4159,25 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 
 	// Create progress display for extract
 	dp := progress.NewDualProgress()
+
+	// Prefer a fresh local matching incremental pair before requiring a network incremental (H4).
+	if localIncr := findMatchingIncremental(snapshotDir, snap.slot); localIncr != nil {
+		incThreshold := config.GetInt("snapshot.incremental_threshold")
+		if incThreshold <= 0 {
+			incThreshold = 2000
+		}
+		currentSlot, cerr := queryCurrentSlot(ctx, rpcEndpoints)
+		if cerr != nil || currentSlot <= localIncr.slot || currentSlot-localIncr.slot <= uint64(incThreshold) {
+			incrPath := filepath.Join(snapshotDir, localIncr.filename)
+			mlog.Log.Infof("Reusing local incremental snapshot pair: %s + %s", fullSnapshotPath, incrPath)
+			accountsDb, manifest, err := snapshot.BuildAccountsDbPaths(ctx, fullSnapshotPath, incrPath, accountsPaths, dp)
+			if err == nil {
+				mlog.Log.Infof("Finished building AccountsDB from existing local snapshot pair")
+				return accountsDb, manifest, nil
+			}
+			mlog.Log.Warnf("Local incremental pair (%s) failed (%v); falling back to cluster incremental lookup", incrPath, err)
+		}
+	}
 
 	accountsDb, manifest, err := snapshot.BuildAccountsDbAuto(ctx, fullSnapshotPath, snapshotDir, int(snap.slot), int(snap.slot), accountsPaths, rpcEndpoints, blockstorePath, snapCfg, dp)
 	if err != nil {

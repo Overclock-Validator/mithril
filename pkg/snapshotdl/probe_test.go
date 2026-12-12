@@ -56,8 +56,8 @@ func TestEvaluateNodesFastConcurrentZstAndCleanRTT(t *testing.T) {
 	if r.Latency > 120 {
 		t.Fatalf("Latency = %.1f ms, expected single-HEAD RTT <= 120ms", r.Latency)
 	}
-	if incRequests.Load() != 1 || fullRequests.Load() != 1 {
-		t.Fatalf("expected legacy extensions skipped when .tar.zst succeeded (inc=%d, full=%d)",
+	if fullRequests.Load() != 1 || incRequests.Load() != int32(len(probeIncPaths)) {
+		t.Fatalf("expected full .tar.zst single-HEAD and independent missing-inc fallback (inc=%d, full=%d)",
 			incRequests.Load(), fullRequests.Load())
 	}
 }
@@ -177,7 +177,8 @@ func TestIncrementalFinderPrefersIncOnlyFreshMirrorTestsIncURLAndUsesPeerCache(t
 	snapCfg.MinNodeVersion = "3.0.0"
 
 	// 1) Full discovery populates peer cache (clusterNodesCalls == 1).
-	info, err := GetSnapshotURLWithInfo(context.Background(), snapCfg)
+	ctx := WithAllowedPrivateHosts(context.Background(), peer1.URL, peer2.URL)
+	info, err := GetSnapshotURLWithInfo(ctx, snapCfg)
 	if err != nil {
 		t.Fatalf("GetSnapshotURLWithInfo failed: %v", err)
 	}
@@ -193,7 +194,7 @@ func TestIncrementalFinderPrefersIncOnlyFreshMirrorTestsIncURLAndUsesPeerCache(t
 	//    must NOT filter out inc-only peer2 (FullSlot==0),
 	//    and must select fresher+faster peer2 while testing IncURL (never FullURL for inc!).
 	beforeFullGets := peer1FullGets.Load()
-	incURL, base, end, err := GetIncrementalSnapshotURL("http://127.0.0.1:1/snapshot-1000-X.tar.zst", 1550, 1000, snapCfg)
+	incURL, base, end, err := GetIncrementalSnapshotURLFromSource(ctx, "", "http://127.0.0.1:1/snapshot-1000-X.tar.zst", 1550, 1000, snapCfg)
 	if err != nil {
 		t.Fatalf("GetIncrementalSnapshotURL failed: %v", err)
 	}
@@ -267,6 +268,94 @@ func TestSampleSustainedSpeedHandlesFastLinksOver64MiB(t *testing.T) {
 	s2 := sampleSustainedSpeed(context.Background(), srv.URL+"/snapshot.tar.zst", int64(len(payload)), 3*time.Second, 1*time.Second)
 	if s2.Err != "" || s2.ConnFail || s2.AvgMBs <= 0 {
 		t.Fatalf("expected valid Stage 2 speed on >64MiB stream, got %+v", s2)
+	}
+}
+
+func TestResolveFormatAdmissionCrossPeerIncrAndStallBuckets(t *testing.T) {
+	// M12: .tar.bz2 final targets rejected; .tar.lz4 & /snapshot.tar.bz2 redirect -> .tar.zst accepted.
+	fmtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/snapshot.tar.bz2":
+			http.Redirect(w, r, "/snapshot-900-HashBz2.tar.bz2", http.StatusFound)
+		case "/snapshot.tar.lz4":
+			http.Redirect(w, r, "/snapshot-900-HashLz4.tar.lz4", http.StatusFound)
+		case "/alias.tar.bz2":
+			http.Redirect(w, r, "/snapshot-900-AliasZst.tar.zst", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fmtSrv.Close()
+
+	if _, err := resolveSnapshotHTTPURL(context.Background(), fmtSrv.URL, "/snapshot.tar.bz2", false); err == nil {
+		t.Fatalf("expected direct .tar.bz2 target to be rejected (M12)")
+	}
+	epLz4, err := resolveSnapshotHTTPURL(context.Background(), fmtSrv.URL, "/snapshot.tar.lz4", false)
+	if err != nil || !strings.HasSuffix(epLz4.URL, ".tar.lz4") {
+		t.Fatalf("expected .tar.lz4 to succeed, got ep=%+v err=%v", epLz4, err)
+	}
+	epAlias, err := resolveSnapshotHTTPURL(context.Background(), fmtSrv.URL, "/alias.tar.bz2", false)
+	if err != nil || !strings.HasSuffix(epAlias.URL, ".tar.zst") {
+		t.Fatalf("expected alias redirecting to .tar.zst to succeed, got ep=%+v err=%v", epAlias, err)
+	}
+
+	// M13: Host A with full+stale-local-incr is NOT discarded when peer B has fresh incr for same base.
+	payload := bytes.Repeat([]byte("Z"), 512*1024)
+	fullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRangePayload(w, r, payload, 0)
+	}))
+	defer fullSrv.Close()
+
+	cfg := DefaultSnapshotConfig().toInternalConfig("")
+	cfg.FullThreshold = 100000
+	cfg.IncrementalThreshold = 2000
+	cfg.Stage1WarmKiB = 0
+	cfg.Stage1WindowKiB = 64
+	cfg.Stage1Windows = 1
+	cfg.Stage2WarmSec = 0
+	cfg.Stage2MeasureSec = 1
+	cfg.Stage2MinRatio = 0
+
+	hostA := normalizeHTTPBase(fullSrv.URL)
+	results := []snaprpc.NodeResult{
+		{
+			RPC:      hostA,
+			Version:  "3.1.0",
+			Latency:  10,
+			FullSlot: 90000,
+			FullURL:  hostA + "/snapshot-90000-Full.tar.zst",
+			HasInc:   true,
+			IncBase:  90000,
+			IncSlot:  91000, // 9000 behind tip 100000 (stale!)
+			IncURL:   hostA + "/incremental-snapshot-90000-91000-Stale.tar.zst",
+		},
+	}
+	bestIncEndByBase := map[int64]int64{90000: 99500} // Peer B has fresh incr within 2000 of tip 100000
+	best, _ := rankFullNodesFast(context.Background(), results, cfg, snaprpc.NewProbeStats(), 100000, nil, nil, bestIncEndByBase)
+	if len(best) != 1 || best[0] != hostA {
+		t.Fatalf("expected hostA to survive via cross-peer fresh incremental, got %v", best)
+	}
+
+	// M16: Burst-then-stall stream must yield MinMBs == 0 (never keep initial burst as min!).
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(10<<20))
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		chunk := bytes.Repeat([]byte("S"), 256*1024)
+		_, _ = w.Write(chunk)
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-time.After(3 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer stallSrv.Close()
+
+	s2Stall := sampleSustainedSpeed(context.Background(), stallSrv.URL+"/snapshot.tar.zst", 10<<20, 0, 1200*time.Millisecond)
+	if s2Stall.MinMBs != 0 {
+		t.Fatalf("expected stalled stream MinMBs == 0, got %+v", s2Stall)
 	}
 }
 

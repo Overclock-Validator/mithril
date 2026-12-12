@@ -185,7 +185,8 @@ func TestGetSnapshotCandidatesWithInfoMultiFallback(t *testing.T) {
 	cfg.Stage2MinAbsMBs = 0.001
 	cfg.MaxSnapshotURLAttempts = 2
 
-	candidates, err := GetSnapshotCandidatesWithInfo(context.Background(), cfg)
+	testCtx := WithAllowedPrivateHosts(context.Background(), s1.URL, s2.URL)
+	candidates, err := GetSnapshotCandidatesWithInfo(testCtx, cfg)
 	require.NoError(t, err)
 	require.Len(t, candidates, 2)
 }
@@ -371,16 +372,22 @@ func TestSafeRedirectPolicyChainAndDialSSRF(t *testing.T) {
 		require.Contains(t, derr.Error(), "blocked dial")
 	}
 
-	// 4. ContextForSnapshotURL marks public targets as public-only, while direct loopback stays allowed.
+	// 4. ContextForSnapshotURL marks public targets as public-only, while explicit direct loopback stays allowed,
+	//    and an allowed-private policy permits configured private endpoints while forcing unapproved ones public-only.
 	require.True(t, IsPublicDialOnly(ContextForSnapshotURL(context.Background(), "https://8.8.8.8/snapshot.tar.zst")))
 	require.False(t, IsPublicDialOnly(ContextForSnapshotURL(context.Background(), "http://127.0.0.1:8899/snapshot.tar.zst")))
+	policyCtx := WithAllowedPrivateHosts(context.Background(), "http://10.0.0.5:8899")
+	require.False(t, IsPublicDialOnly(ContextForSnapshotURL(policyCtx, "http://10.0.0.5:8899/snapshot.tar.zst")))
+	require.True(t, IsPublicDialOnly(ContextForSnapshotURL(policyCtx, "http://127.0.0.1:8899/snapshot.tar.zst")))
 
 	// 5. Non-public origin redirecting cross-host to a public host upgrades *req to public-only
-	// and tracks the target against subsequent DNS rebinding to private/loopback IPs.
+	// so follow-up dial attempts to private/loopback IPs are blocked.
 	rebindTarget, _ := http.NewRequest(http.MethodGet, "http://8.8.8.8/snapshot-100-ABC.tar.zst", nil)
 	require.NoError(t, SafeRedirectPolicy(rebindTarget, []*http.Request{hop0}))
 	require.True(t, IsPublicDialOnly(rebindTarget.Context()))
-	require.True(t, isPublicRedirectTarget("8.8.8.8"))
+	_, derr := dialFn(rebindTarget.Context(), "tcp", "127.0.0.1:8899")
+	require.Error(t, derr)
+	require.Contains(t, derr.Error(), "blocked dial")
 }
 
 func TestStaticUnversionedFullExemptFromSlotThreshold(t *testing.T) {
@@ -425,6 +432,96 @@ func TestStaticUnversionedFullExemptFromSlotThreshold(t *testing.T) {
 	require.True(t, unversionedStatic[normalizeHTTPBase(unversionedSrv.URL)])
 	require.False(t, unversionedStatic[normalizeHTTPBase(oldSlot1Srv.URL)])
 
-	best, _ := rankFullNodesFast(context.Background(), results, cfg, stats, 500000000, sizeHints, unversionedStatic)
+	best, _ := rankFullNodesFast(context.Background(), results, cfg, stats, 500000000, sizeHints, unversionedStatic, nil)
 	require.Equal(t, []string{normalizeHTTPBase(unversionedSrv.URL)}, best)
+}
+
+func TestSnapshotDLSecurityAndSlotRegressionGuards(t *testing.T) {
+	// H12: probeTCPConnect blocks unapproved private/RFC6598 targets when policy is attached,
+	// while allowing explicitly approved private hosts.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	policyCtx := WithAllowedPrivateHosts(context.Background(), "http://10.0.0.5:8899")
+	_, ok := probeTCPConnect(policyCtx, "http://"+ln.Addr().String(), 500)
+	require.False(t, ok, "unapproved loopback address must be blocked under WithAllowedPrivateHosts")
+	_, ok = probeTCPConnect(policyCtx, "http://100.64.0.1:8899", 500)
+	require.False(t, ok, "RFC 6598 100.64.0.0/10 address must be blocked")
+
+	allowedCtx := WithAllowedPrivateHosts(context.Background(), "http://"+ln.Addr().String())
+	_, ok = probeTCPConnect(allowedCtx, "http://"+ln.Addr().String(), 500)
+	require.True(t, ok, "explicitly allowlisted private host must succeed TCP probe")
+
+	// H13: OnlyKnownRPC bypasses peerCache & WithSnapshotDownloadRedirectPolicy blocks unauthorized redirects.
+	clearPeerCacheForTest()
+	scRestricted := DefaultSnapshotConfig()
+	scRestricted.OnlyKnownRPC = true
+	rememberSnapshotPeers(scRestricted, []snaprpc.NodeResult{{RPC: "http://1.2.3.4:8899", FullSlot: 10}}, 0)
+	require.Nil(t, lookupCachedSnapshotPeers(scRestricted))
+
+	scRedirect := DefaultSnapshotConfig()
+	scRedirect.NodeBlacklist = []string{"evil-cdn.example.com"}
+	scRedirect.OnlyKnownRPC = true
+	scRedirect.RPCAddresses = []string{"https://trusted.example.com:8899"}
+	redCtx := WithSnapshotDownloadRedirectPolicy(context.Background(), scRedirect)
+	origin, _ := url.Parse("https://trusted.example.com:8899/snapshot.tar.zst")
+	blackTarget, _ := url.Parse("https://evil-cdn.example.com/snapshot-10-X.tar.zst")
+	require.ErrorContains(t, ValidateSnapshotURLTransition(redCtx, origin, blackTarget), "blacklisted")
+	unknownTarget, _ := url.Parse("https://random-cdn.example.com/snapshot-10-X.tar.zst")
+	require.ErrorContains(t, ValidateSnapshotURLTransition(redCtx, origin, unknownTarget), "only_known_rpc")
+
+	// H15: Secret credentials/query tokens never leak into RPC or failover errors.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream SECRET_BODY_LEAK", http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+	uErr, perr := url.Parse(errSrv.URL)
+	require.NoError(t, perr)
+	secretEndpoint := fmt.Sprintf("http://user:pass@%s/v1/SECRET_PATH?api-key=TOPSECRET123", uErr.Host)
+	_, _, slotErr := fetchClusterReferenceSlot(context.Background(), []string{secretEndpoint})
+	require.Error(t, slotErr)
+	require.NotContains(t, slotErr.Error(), "TOPSECRET123")
+	require.NotContains(t, slotErr.Error(), "SECRET_PATH")
+	require.NotContains(t, slotErr.Error(), "SECRET_BODY_LEAK")
+	require.NotContains(t, slotErr.Error(), "pass")
+
+	// M17 / L2: JSON null getSlot rejected, numeric 0 accepted, same-slot tie prefers lowest RTT.
+	nullRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":null,"id":1}`)
+	}))
+	defer nullRPC.Close()
+	_, _, err = fetchClusterReferenceSlot(context.Background(), []string{nullRPC.URL})
+	require.ErrorContains(t, err, "null")
+
+	zeroRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":0,"id":1}`)
+	}))
+	defer zeroRPC.Close()
+	gotZero, _, err := fetchClusterReferenceSlot(context.Background(), []string{zeroRPC.URL})
+	require.NoError(t, err)
+	require.Zero(t, gotZero)
+
+	slowTie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":777,"id":1}`)
+	}))
+	defer slowTie.Close()
+	fastTie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":777,"id":1}`)
+	}))
+	defer fastTie.Close()
+	gotSlot, chosenEp, err := fetchClusterReferenceSlot(context.Background(), []string{slowTie.URL, fastTie.URL})
+	require.NoError(t, err)
+	require.Equal(t, 777, gotSlot)
+	require.Equal(t, fastTie.URL, chosenEp, "2-RPC same-slot tie must choose lowest-RTT endpoint")
 }

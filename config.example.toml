@@ -112,7 +112,7 @@ name = "mithril"
     # fewer, larger writes (less NVMe wear: hot accounts written once per K
     # slots instead of once per slot) but more RAM for the unrooted tail and a
     # longer bounded re-execution window after a hard crash. Range 32..512.
-    fold_batch_slots = 125
+    fold_batch_slots = 128
 
     # Fold sooner when retained account versions reach this byte target (MiB).
     # Slot versions are indivisible, so the final slot may overshoot the target.
@@ -136,7 +136,7 @@ name = "mithril"
     # Within the horizon, --rewind-to-slot (or the automatic late-divergence
     # recovery) can restore durable state to any retained fold boundary without
     # re-bootstrapping from a snapshot. Also pins those batches' files against
-    # compaction. At K=125 slots/batch, 64 batches =~ 53 minutes of chain.
+    # compaction. At K=128 slots/batch, 64 batches =~ 55 minutes of chain.
     rewind_horizon_batches = 64
     # Byte-triggered smaller folds shorten the corresponding slot/time span.
 
@@ -977,17 +977,19 @@ name = "mithril"
     # -------------------------------------------------------------------------
     # Fold-Tandem Snapshot Export (Full & Incremental Archives)
     # -------------------------------------------------------------------------
-    # Enable background Agave-compatible .tar.zst snapshot emission synchronized
+    # Enable background Mithril-restorable .tar.zst snapshot emission synchronized
     # with AccountsDB fold commits. Aligns cleanly with 1,000-slot incrementals
-    # at fold_batch_slots = 125 (8 folds = 1,000 slots).
+    # when fold_batch_slots = 125 (opt-in; 8 folds = 1,000 slots).
     enabled = false
 
-    # Directory where generated snapshots are written (default: [storage].snapshots)
-    # output_dir = "/mnt/mithril-ledger/snapshots"
+    # Directory where generated snapshots are written (default: <storage.snapshots>/exports)
+    # output_dir = "/mnt/mithril-ledger/snapshots/exports"
 
     # Slot-interval schedule (recommended; resilient to early FoldMaxBytes folds)
     full_interval_slots = 25000
     incr_interval_slots = 1000
+    # keep_full = 2
+    # max_incr_base_age_slots = 50000
 
     # Fold-count schedule (used if > 0; 0 disables fold-count trigger)
     # full_every_folds = 0

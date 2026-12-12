@@ -2717,14 +2717,21 @@ func ReplayBlocks(
 				}
 				applyFoldOutcome(&foldResult{job: job})
 			}
-			promotedThrough, rootedCtx, perr := unrootedTailState.flush(promoteThrough)
-			if perr != nil {
-				applyFoldOutcome(&foldResult{err: perr})
+			for {
+				job, jerr := unrootedTailState.buildFoldJob(promoteThrough, true)
+				if jerr != nil {
+					applyFoldOutcome(&foldResult{err: jerr})
+					return true
+				}
+				if job == nil {
+					return false
+				}
+				if err := runFoldJob(unrootedTailState.committer, job); err != nil {
+					applyFoldOutcome(&foldResult{job: job, err: err})
+					return true
+				}
+				applyFoldOutcome(&foldResult{job: job})
 			}
-			if promotedThrough > mithrilState.LastRootedSlot && rootedCtx != nil {
-				applyPromotionBookkeeping(promotedThrough, rootedCtx)
-			}
-			return perr != nil
 		}
 		// Async: one chunk in flight at a time. Enqueue the next chunk only
 		// when idle; completions are applied at the top of this function on a
