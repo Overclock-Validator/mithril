@@ -7,14 +7,16 @@ import (
 )
 
 var (
-	ErrInvalidFixedFECSet = errors.New("invalid fixed FEC set")
-	ErrInvalidShredProof  = errors.New("invalid shred Merkle proof")
+	ErrInvalidFixedFECSet     = errors.New("invalid fixed FEC set")
+	ErrInvalidShredProof      = errors.New("invalid shred Merkle proof")
+	ErrUnexpectedDataComplete = errors.New("unexpected data-complete shred")
 )
 
 // ShredFeatures contains the Turbine wire rules effective for a shred's slot.
 type ShredFeatures struct {
-	EnforceFixedFECSet      bool
-	EnforceCorrectProofSize bool
+	EnforceFixedFECSet            bool
+	EnforceCorrectProofSize       bool
+	DiscardUnexpectedDataComplete bool
 }
 
 func (a *SlotAssembler) shredFeaturesForSlot(slot uint64) ShredFeatures {
@@ -25,6 +27,16 @@ func (a *SlotAssembler) shredFeaturesForSlot(slot uint64) ShredFeatures {
 }
 
 func (features ShredFeatures) validate(shred *Shred) error {
+	// SIMD-0337: only the last data shred of an FEC set may end an entry batch.
+	// Like Agave's checked addition, a set whose exclusive end does not fit in
+	// 32 bits has no such shred.
+	if features.DiscardUnexpectedDataComplete && shred.Type == ShredTypeData && shred.DataComplete() {
+		end := uint64(shred.FECSetIndex) + dataShredsPerFECBlock
+		if end > math.MaxUint32 || uint64(shred.Index) != end-1 {
+			return fmt.Errorf("%w: slot %d index %d set %d flags 0x%02x", ErrUnexpectedDataComplete,
+				shred.Slot, shred.Index, shred.FECSetIndex, shred.Flags)
+		}
+	}
 	if features.EnforceFixedFECSet {
 		start, index := shred.FECSetIndex, shred.Index
 		if start%dataShredsPerFECBlock != 0 || start > math.MaxUint32-dataShredsPerFECBlock ||

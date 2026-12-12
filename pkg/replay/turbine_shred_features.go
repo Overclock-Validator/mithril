@@ -14,8 +14,9 @@ import (
 )
 
 type shredFeatureSlots struct {
-	fixedFECSet      uint64
-	correctProofSize uint64
+	fixedFECSet            uint64
+	correctProofSize       uint64
+	unexpectedDataComplete uint64
 }
 
 // Replay publishes an immutable policy for the receiver whenever the durable
@@ -30,8 +31,9 @@ func (f *rootedShredFeatures) atSlot(slot uint64) turbine.ShredFeatures {
 		return turbine.ShredFeatures{}
 	}
 	return turbine.ShredFeatures{
-		EnforceFixedFECSet:      policy.fixedFECSet != 0 && slot >= policy.fixedFECSet,
-		EnforceCorrectProofSize: policy.correctProofSize != 0 && slot >= policy.correctProofSize,
+		EnforceFixedFECSet:            policy.fixedFECSet != 0 && slot >= policy.fixedFECSet,
+		EnforceCorrectProofSize:       policy.correctProofSize != 0 && slot >= policy.correctProofSize,
+		DiscardUnexpectedDataComplete: policy.unexpectedDataComplete != 0 && slot >= policy.unexpectedDataComplete,
 	}
 }
 
@@ -44,7 +46,15 @@ func (f *rootedShredFeatures) refresh(reader sealevel.AccountReader, schedule *s
 	if err != nil {
 		return err
 	}
-	f.slots.Store(&shredFeatureSlots{fixedFECSet: fixedFECSet, correctProofSize: correctProofSize})
+	unexpectedDataComplete, err := firstShredFeatureSlot(reader, schedule, root, features.DiscardUnexpectedDataCompleteShreds)
+	if err != nil {
+		return err
+	}
+	f.slots.Store(&shredFeatureSlots{
+		fixedFECSet:            fixedFECSet,
+		correctProofSize:       correctProofSize,
+		unexpectedDataComplete: unexpectedDataComplete,
+	})
 	return nil
 }
 
