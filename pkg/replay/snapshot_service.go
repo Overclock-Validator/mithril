@@ -529,7 +529,6 @@ type SnapshotService struct {
 
 	fullCh chan queuedSnapshotJob
 	incrCh chan queuedSnapshotJob
-	sendMu sync.RWMutex
 	closed bool
 
 	mu                   sync.Mutex
@@ -604,8 +603,8 @@ func NewSnapshotService(parent context.Context, cfg SnapshotScheduleConfig) *Sna
 		parentCtx:            parent,
 		ctx:                  ctx,
 		cancel:               cancel,
-		fullCh:               make(chan queuedSnapshotJob, 2),
-		incrCh:               make(chan queuedSnapshotJob, 4),
+		fullCh:               make(chan queuedSnapshotJob, 1),
+		incrCh:               make(chan queuedSnapshotJob, 1),
 		hasBaseFull:          hasBaseFull,
 		baseFullSlot:         baseSlot,
 		baseFullHash:         baseHash,
@@ -649,6 +648,10 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	nextFoldNum := s.foldsObserved + 1
 	wantFull := s.cfg.FullEveryFolds > 0 && nextFoldNum%s.cfg.FullEveryFolds == 0
 	if !wantFull && s.cfg.FullIntervalSlots > 0 && ev.ThroughSlot > s.lastFullTrigSlot &&
@@ -692,7 +695,6 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 		s.baseFullCap = 0
 	}
 
-	hasBaseFull := s.hasBaseFull
 	baseSlot := s.baseFullSlot
 	baseHash := s.baseFullSnapshotHash
 	if baseHash == ([32]byte{}) {
@@ -701,133 +703,52 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 	baseCap := s.baseFullCap
 	hasIncrSchedule := s.cfg.IncrEveryFolds > 0 || s.cfg.IncrIntervalSlots > 0
 
-	wantIncr = wantIncr && hasBaseFull && ev.ThroughSlot > baseSlot
+	wantIncr = wantIncr && s.hasBaseFull && ev.ThroughSlot > baseSlot
 	if (wantFull || wantIncr) && ev.StatusSnapshot == nil {
 		s.mu.Unlock()
 		s.recordError(fmt.Errorf("snapshot builder: fold at slot %d has nil transaction status snapshot", ev.ThroughSlot))
 		return
 	}
 
-	var holdIncrBase uint64
-	var heldIncrBase bool
-	if wantIncr {
-		s.cfg.AcctsDb.AddSnapshotIncrBase(baseSlot)
-		holdIncrBase = baseSlot
-		heldIncrBase = true
+	if !wantFull && !wantIncr {
+		s.mu.Unlock()
+		return
 	}
+	inFlight, ch, busy, watermark := &s.fullInFlight, s.fullCh, &s.fullBusySkips, &s.lastFullTrigSlot
+	if wantIncr {
+		inFlight, ch, busy, watermark = &s.incrInFlight, s.incrCh, &s.incrBusySkips, &s.lastIncrTrigSlot
+	}
+	if !inFlight.CompareAndSwap(false, true) {
+		(*busy)++
+		s.mu.Unlock()
+		return
+	}
+	job := queuedSnapshotJob{
+		isIncr: wantIncr, event: ev, prevTrigSlot: *watermark,
+		hasPendingIncrBase: hasIncrSchedule, pendingIncrBase: ev.ThroughSlot,
+	}
+	if wantIncr {
+		// Hold the old chain across full rotation. The worker can then read
+		// manifest headers and pin the exact files without delaying replay.
+		job.baseSlot, job.baseHash, job.baseCap = baseSlot, baseHash, baseCap
+		job.pendingIncrBase = baseSlot
+	} else {
+		boundary, err := s.cfg.AcctsDb.BeginFullSnapshotPin(ev.ThroughSlot)
+		if err != nil {
+			inFlight.Store(false)
+			s.mu.Unlock()
+			s.recordError(fmt.Errorf("fold %d pin full at slot %d: %w", foldNum, ev.ThroughSlot, err))
+			return
+		}
+		job.boundary = boundary
+	}
+	if hasIncrSchedule {
+		s.cfg.AcctsDb.AddSnapshotIncrBase(job.pendingIncrBase)
+	}
+	*watermark = max(*watermark, ev.ThroughSlot)
+	// Each buffered channel has a single outstanding job, including its worker.
+	ch <- job
 	s.mu.Unlock()
-	if heldIncrBase {
-		defer s.cfg.AcctsDb.ReleaseSnapshotIncrBase(holdIncrBase)
-	}
-
-	if wantFull {
-		if !s.fullInFlight.CompareAndSwap(false, true) {
-			s.mu.Lock()
-			s.fullBusySkips++
-			s.mu.Unlock()
-		} else {
-			boundary, err := s.cfg.AcctsDb.BeginFullSnapshotPin(ev.ThroughSlot)
-			if err != nil {
-				s.fullInFlight.Store(false)
-				s.recordError(fmt.Errorf("fold %d pin full at slot %d: %w", foldNum, ev.ThroughSlot, err))
-			} else {
-				var pendingIncrBase uint64
-				var hasPendingIncrBase bool
-				if hasIncrSchedule {
-					s.cfg.AcctsDb.AddSnapshotIncrBase(ev.ThroughSlot)
-					pendingIncrBase = ev.ThroughSlot
-					hasPendingIncrBase = true
-				}
-				s.mu.Lock()
-				prevFullTrig := s.lastFullTrigSlot
-				if ev.ThroughSlot > s.lastFullTrigSlot {
-					s.lastFullTrigSlot = ev.ThroughSlot
-				}
-				s.mu.Unlock()
-				job := queuedSnapshotJob{
-					isIncr:             false,
-					event:              ev,
-					boundary:           boundary,
-					pendingIncrBase:    pendingIncrBase,
-					hasPendingIncrBase: hasPendingIncrBase,
-					prevTrigSlot:       prevFullTrig,
-				}
-				enqueued := false
-				s.sendMu.RLock()
-				if !s.closed {
-					select {
-					case s.fullCh <- job:
-						enqueued = true
-					default:
-					}
-				}
-				s.sendMu.RUnlock()
-				if !enqueued {
-					s.fullInFlight.Store(false)
-					boundary.Release()
-					if hasPendingIncrBase {
-						s.cfg.AcctsDb.ReleaseSnapshotIncrBase(pendingIncrBase)
-					}
-					s.mu.Lock()
-					if s.lastFullTrigSlot == ev.ThroughSlot {
-						s.lastFullTrigSlot = prevFullTrig
-					}
-					s.fullBusySkips++
-					s.mu.Unlock()
-				}
-			}
-		}
-	}
-
-	if wantIncr {
-		if !s.incrInFlight.CompareAndSwap(false, true) {
-			s.mu.Lock()
-			s.incrBusySkips++
-			s.mu.Unlock()
-		} else {
-			boundary, err := s.cfg.AcctsDb.PinFoldSegmentsSince(baseSlot, ev.ThroughSlot)
-			if err != nil {
-				s.incrInFlight.Store(false)
-				s.recordError(fmt.Errorf("fold %d pin incremental (%d..%d]: %w", foldNum, baseSlot, ev.ThroughSlot, err))
-			} else {
-				s.mu.Lock()
-				prevIncrTrig := s.lastIncrTrigSlot
-				if ev.ThroughSlot > s.lastIncrTrigSlot {
-					s.lastIncrTrigSlot = ev.ThroughSlot
-				}
-				s.mu.Unlock()
-				job := queuedSnapshotJob{
-					isIncr:       true,
-					event:        ev,
-					boundary:     boundary,
-					baseSlot:     baseSlot,
-					baseHash:     baseHash,
-					baseCap:      baseCap,
-					prevTrigSlot: prevIncrTrig,
-				}
-				enqueued := false
-				s.sendMu.RLock()
-				if !s.closed {
-					select {
-					case s.incrCh <- job:
-						enqueued = true
-					default:
-					}
-				}
-				s.sendMu.RUnlock()
-				if !enqueued {
-					s.incrInFlight.Store(false)
-					boundary.Release()
-					s.mu.Lock()
-					if s.lastIncrTrigSlot == ev.ThroughSlot {
-						s.lastIncrTrigSlot = prevIncrTrig
-					}
-					s.incrBusySkips++
-					s.mu.Unlock()
-				}
-			}
-		}
-	}
 }
 
 func (s *SnapshotService) runWorker(ch <-chan queuedSnapshotJob, inFlight *atomic.Bool) {
@@ -853,10 +774,22 @@ func (s *SnapshotService) rollbackTriggerWatermark(job queuedSnapshotJob) {
 }
 
 func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
-	defer job.boundary.Release()
 	if job.hasPendingIncrBase && s.cfg.AcctsDb != nil {
 		defer s.cfg.AcctsDb.ReleaseSnapshotIncrBase(job.pendingIncrBase)
 	}
+	if job.isIncr {
+		if s.ctx.Err() != nil {
+			return
+		}
+		boundary, err := s.cfg.AcctsDb.PinFoldSegmentsSince(job.baseSlot, job.event.ThroughSlot)
+		if err != nil {
+			s.rollbackTriggerWatermark(job)
+			s.recordError(fmt.Errorf("pin incremental (%d..%d]: %w", job.baseSlot, job.event.ThroughSlot, err))
+			return
+		}
+		job.boundary = boundary
+	}
+	defer job.boundary.Release()
 
 	isCanceledExpected := func(err error) bool {
 		return errors.Is(err, context.Canceled) && (s.aborted.Load() || s.ctx.Err() != nil)
@@ -936,18 +869,28 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 			s.cfg.AcctsDb.AddSnapshotIncrBase(stats.Slot)
 			s.pinnedIncrBase = stats.Slot
 			s.hasPinnedIncrBase = true
-			if wasPinned && oldPinned != stats.Slot {
+			if wasPinned {
 				s.cfg.AcctsDb.ReleaseSnapshotIncrBase(oldPinned)
 			}
 		}
+	}
+	// A slow incremental can finish after its full has already rotated out.
+	if !job.isIncr || job.baseSlot != s.baseFullSlot {
 		toRemove = s.pruneRetainedArchivesLocked()
 	}
 	s.mu.Unlock()
 
+	retained := true
 	for _, rm := range toRemove {
+		if rm == stats {
+			retained = false
+		}
 		if err := os.Remove(rm.Path); err != nil && !os.IsNotExist(err) {
 			mlog.Log.Warnf("snapshot builder: prune old archive %s: %v", rm.Path, err)
 		}
+	}
+	if !retained {
+		return
 	}
 
 	kind := "full"
@@ -976,7 +919,7 @@ func (s *SnapshotService) pruneRetainedArchivesLocked() []*snapshot.SnapshotWrit
 			}
 		}
 	}
-	if len(fullSlots) <= keepFull {
+	if len(fullSlots) < keepFull {
 		return nil
 	}
 	sort.Slice(fullSlots, func(i, j int) bool { return fullSlots[i] > fullSlots[j] })
@@ -1095,13 +1038,13 @@ func (s *SnapshotService) drain(abort bool) SnapshotServiceReport {
 		s.aborted.Store(true)
 		s.cancel()
 	}
-	s.sendMu.Lock()
+	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
 		close(s.fullCh)
 		close(s.incrCh)
 	}
-	s.sendMu.Unlock()
+	s.mu.Unlock()
 	s.wg.Wait()
 	s.cancel()
 
@@ -1137,13 +1080,13 @@ func (s *SnapshotService) AbortForRewind() {
 	}
 	s.aborted.Store(true)
 	s.cancel()
-	s.sendMu.Lock()
+	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
 		close(s.fullCh)
 		close(s.incrCh)
 	}
-	s.sendMu.Unlock()
+	s.mu.Unlock()
 	s.wg.Wait()
 }
 
@@ -1154,7 +1097,6 @@ func (s *SnapshotService) RestartAfterRewind(newThrough uint64) {
 	if s == nil {
 		return
 	}
-	s.sendMu.Lock()
 	s.mu.Lock()
 	if s.baseFullSlot > newThrough {
 		s.hasBaseFull = false
@@ -1195,8 +1137,8 @@ func (s *SnapshotService) RestartAfterRewind(newThrough uint64) {
 	s.ctx = ctx
 	s.cancel = cancel
 	s.aborted.Store(false)
-	s.fullCh = make(chan queuedSnapshotJob, 2)
-	s.incrCh = make(chan queuedSnapshotJob, 4)
+	s.fullCh = make(chan queuedSnapshotJob, 1)
+	s.incrCh = make(chan queuedSnapshotJob, 1)
 	s.closed = false
 	s.fullInFlight.Store(false)
 	s.incrInFlight.Store(false)
@@ -1204,7 +1146,6 @@ func (s *SnapshotService) RestartAfterRewind(newThrough uint64) {
 	go s.runWorker(s.fullCh, &s.fullInFlight)
 	go s.runWorker(s.incrCh, &s.incrInFlight)
 	s.mu.Unlock()
-	s.sendMu.Unlock()
 
 	for _, rm := range toDelete {
 		if err := os.Remove(rm.Path); err != nil && !os.IsNotExist(err) {
