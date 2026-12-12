@@ -998,10 +998,10 @@ name = "mithril"
     # Timing strategy relative to folds: "tandem" (default), "staggered", or "unthrottled"
     timing = "tandem"
 
-    # Max raw write throughput in MiB/s during export (0 = unthrottled)
-    throttle_mbps = 400
+    # Max raw write throughput in MiB/s during export (0 = unthrottled; tandem/staggered default to 200)
+    throttle_mbps = 200
 
-    # Encoder/reader concurrency (0 = mode defaults: tandem c=2/rw=2 full, c=1 incr; unthrottled c=4/rw=4)
+    # Encoder/reader concurrency (0 = mode defaults: tandem/staggered c=1/rw=1; unthrottled c=4/rw=4)
     zstd_concurrency = 0
     read_workers = 0
 

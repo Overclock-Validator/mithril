@@ -32,7 +32,7 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 		return nil, err
 	}
 
-	tarReader, bmr, closer, err := newSnapshotReaderWithProgress(ctx, filename, "")
+	tarReader, bmr, closer, err := newSnapshotReaderWithProgress(withSingleStreamHTTP(ctx), filename, "")
 	if err != nil {
 		return nil, err
 	}

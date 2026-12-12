@@ -6,10 +6,27 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 
 	"golang.org/x/sys/unix"
 )
+
+// LowerBackgroundThreadPriority locks the calling goroutine to its OS thread
+// and lowers both CPU nice (+10) and Linux I/O priority (best-effort lowest
+// tier 7, which works unprivileged) so background snapshot workers yield to
+// replay threads on CFS and NVMe queues. Call once at worker goroutine start
+// and do NOT unlock — Go discards the locked OS thread cleanly on exit.
+func LowerBackgroundThreadPriority() {
+	runtime.LockOSThread()
+	_ = unix.Setpriority(unix.PRIO_PROCESS, 0, 10)
+	// ioprio_set(IOPRIO_WHO_PROCESS=1, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE=2, 7))
+	const ioprioWhoProcess = 1
+	const ioprioBE7 = (2 << 13) | 7
+	_, _, _ = unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, 0, uintptr(ioprioBE7))
+}
+
+func lowerBackgroundThreadPriority() { LowerBackgroundThreadPriority() }
 
 const (
 	writeSyncWindowBytes = 16 << 20
@@ -47,11 +64,23 @@ type pageCacheWindowWriter struct {
 	hasPrevWin bool
 }
 
-func newArchiveSinkWriter(f *os.File) io.Writer {
+type archiveSinkWriter interface {
+	io.Writer
+	FlushAndEvict()
+}
+
+func newArchiveSinkWriter(f *os.File) archiveSinkWriter {
 	return &pageCacheWindowWriter{
 		f:  f,
 		fd: int(f.Fd()),
 	}
+}
+
+func (w *pageCacheWindowWriter) FlushAndEvict() {
+	if w == nil || w.f == nil || w.written <= 0 {
+		return
+	}
+	_ = unix.Fadvise(w.fd, 0, w.written, unix.FADV_DONTNEED)
 }
 
 func (w *pageCacheWindowWriter) Write(p []byte) (int, error) {

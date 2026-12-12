@@ -35,8 +35,25 @@ var snapshotHTTPClient = &http.Client{
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
-		MaxIdleConnsPerHost:   8,
+		MaxIdleConnsPerHost:   16,
 	},
+}
+
+type singleStreamHTTPKey struct{}
+
+// withSingleStreamHTTP disables multi-range parallel prefetch for short prefix
+// reads (such as UnmarshalManifestFromSnapshot) so we don't spawn 6 workers and
+// 128 MiB of readahead only to discard the stream after the first tar entry.
+func withSingleStreamHTTP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, singleStreamHTTPKey{}, true)
+}
+
+func isSingleStreamHTTP(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(singleStreamHTTPKey{}).(bool)
+	return v
 }
 
 // ProgressCallback is called with (bytesRead, totalBytes) to report download progress
@@ -153,7 +170,7 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 
 	var streamReadCloser io.ReadCloser
 	var aborter streamAborter
-	if acceptRanges && totalSize >= multiRangeMinBytes && ifRangeValidator != "" {
+	if acceptRanges && totalSize >= multiRangeMinBytes && ifRangeValidator != "" && !isSingleStreamHTTP(ctx) {
 		mr := newMultiRangeHTTPStream(ctx, finalURL, totalSize, ifRangeValidator)
 		streamReadCloser = mr
 		aborter = mr

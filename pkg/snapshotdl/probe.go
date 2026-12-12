@@ -820,48 +820,59 @@ func stage2ConfirmURLs(ctx context.Context, ranked []rpc.RankedNode, pickURL fun
 		measure = 3 * time.Second
 	}
 
-	// Collect Stage 2 sustained measurements with conc=4 so discovery finishes quickly
-	// without starving peers across 8+ concurrent streams.
+	// Collect Stage 2 sustained measurements in waves of conc=4 so discovery
+	// finishes quickly without starving peers. If wave 1 already yields >=2
+	// strong sustained peers (>=50 MB/s min), skip wave 2 to cut discovery time.
 	passed := make([]rpc.RankedNode, 0, topK)
 	measured := make([]rpc.RankedNode, 0, topK)
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
 	var mu sync.Mutex
-	for i := 0; i < topK; i++ {
-		if ctx.Err() != nil {
+	runWave := func(start, end int) {
+		var wg sync.WaitGroup
+		for i := start; i < end; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			rn := ranked[i]
+			target := pickURL(rn.Result)
+			if target == "" {
+				continue
+			}
+			wg.Add(1)
+			go func(cand rpc.RankedNode, u string) {
+				defer wg.Done()
+				s2 := sampleSustainedSpeed(ctx, u, sizeHints[u], warm, measure)
+				if s2.ConnFail || s2.Err != "" || s2.AvgMBs <= 0 {
+					return
+				}
+				if cfg.Stage2MinAbsMBs > 0 && s2.AvgMBs < cfg.Stage2MinAbsMBs {
+					return
+				}
+				cand.S2 = s2
+				mu.Lock()
+				measured = append(measured, cand)
+				if cfg.Stage2MinRatio <= 0 || cand.S1.MedianMBs <= 0 || s2.AvgMBs >= 25.0 || (s2.AvgMBs/cand.S1.MedianMBs) >= cfg.Stage2MinRatio {
+					passed = append(passed, cand)
+				}
+				mu.Unlock()
+			}(rn, target)
+		}
+		wg.Wait()
+	}
+
+	const waveSize = 4
+	for start := 0; start < topK; start += waveSize {
+		end := min(start+waveSize, topK)
+		runWave(start, end)
+		strong := 0
+		for _, p := range passed {
+			if p.S2.MinMBs >= 50.0 || p.S2.AvgMBs >= 60.0 {
+				strong++
+			}
+		}
+		if strong >= 2 {
 			break
 		}
-		rn := ranked[i]
-		target := pickURL(rn.Result)
-		if target == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(cand rpc.RankedNode, u string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			s2 := sampleSustainedSpeed(ctx, u, sizeHints[u], warm, measure)
-			if s2.ConnFail || s2.Err != "" || s2.AvgMBs <= 0 {
-				return
-			}
-			if cfg.Stage2MinAbsMBs > 0 && s2.AvgMBs < cfg.Stage2MinAbsMBs {
-				return
-			}
-			cand.S2 = s2
-			mu.Lock()
-			measured = append(measured, cand)
-			if cfg.Stage2MinRatio <= 0 || cand.S1.MedianMBs <= 0 || s2.AvgMBs >= 25.0 || (s2.AvgMBs/cand.S1.MedianMBs) >= cfg.Stage2MinRatio {
-				passed = append(passed, cand)
-			}
-			mu.Unlock()
-		}(rn, target)
 	}
-	wg.Wait()
 
 	out := passed
 	if len(out) == 0 {
@@ -1183,7 +1194,7 @@ func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config
 		}
 		return afterInc[i].SlotDiff < afterInc[j].SlotDiff
 	})
-	maxStage1 := max(64, cfg.Stage2TopK*8)
+	maxStage1 := max(32, cfg.Stage2TopK*4)
 	if len(afterInc) > maxStage1 {
 		afterInc = afterInc[:maxStage1]
 	}

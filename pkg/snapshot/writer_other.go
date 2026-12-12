@@ -11,8 +11,23 @@ func hintSequentialRead(*os.File) {}
 
 func dropCleanReadPages(*os.File, int64, int64) {}
 
-func newArchiveSinkWriter(f *os.File) io.Writer {
-	return f
+func LowerBackgroundThreadPriority() {}
+
+func lowerBackgroundThreadPriority() {}
+
+type archiveSinkWriter interface {
+	io.Writer
+	FlushAndEvict()
+}
+
+type noopArchiveSinkWriter struct {
+	*os.File
+}
+
+func (noopArchiveSinkWriter) FlushAndEvict() {}
+
+func newArchiveSinkWriter(f *os.File) archiveSinkWriter {
+	return noopArchiveSinkWriter{File: f}
 }
 
 type appendVecPageFlusher struct{}

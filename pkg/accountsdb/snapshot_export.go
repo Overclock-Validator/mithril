@@ -3,11 +3,13 @@ package accountsdb
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // AppendVecSourceFile describes one AppendVec file included in a consistent
@@ -242,46 +244,58 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("accountsdb: open %s for full snapshot: %w", dir, err)
 		}
-		entries, rerr := f.ReadDir(-1)
+		var rerr error
+		for {
+			if err := ctx.Err(); err != nil {
+				f.Close()
+				return err
+			}
+			if db.IsFoldDiskBusy() {
+				select {
+				case <-ctx.Done():
+					f.Close()
+					return ctx.Err()
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+			entries, err := f.ReadDir(4096)
+			if err != nil && err != io.EOF {
+				rerr = err
+				break
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				if isTrackedManifestName(name) {
+					if dir == db.AcctsDir && strings.HasSuffix(name, segManifestSuffix) {
+						mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
+						if !mok || mslot <= b.ThroughSlot {
+							manifests[name] = struct{}{}
+						}
+					}
+					continue
+				}
+				slot, fileId, ok := parseDataFileName(name)
+				if !ok || slot > b.ThroughSlot || db.appendVecDir(fileId) != dir {
+					continue
+				}
+				// Defer os.Stat for manifestless bootstrap files to writeFullAccounts
+				// so Resolve avoids ~500k lstat syscalls during active replay.
+				data = append(data, inventoryDataFile{
+					slot:   slot,
+					fileId: fileId,
+					size:   -1,
+				})
+			}
+			if err == io.EOF || len(entries) == 0 {
+				break
+			}
+		}
 		f.Close()
 		if rerr != nil {
 			return fmt.Errorf("accountsdb: readdir %s for full snapshot: %w", dir, rerr)
-		}
-		for i, e := range entries {
-			if i&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			if e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			if isTrackedManifestName(name) {
-				if dir == db.AcctsDir && strings.HasSuffix(name, segManifestSuffix) {
-					mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
-					if !mok || mslot <= b.ThroughSlot {
-						manifests[name] = struct{}{}
-					}
-				}
-				continue
-			}
-			slot, fileId, ok := parseDataFileName(name)
-			if !ok || slot > b.ThroughSlot || db.appendVecDir(fileId) != dir {
-				continue
-			}
-			info, ierr := e.Info()
-			if ierr != nil {
-				if os.IsNotExist(ierr) {
-					continue
-				}
-				return fmt.Errorf("accountsdb: stat %s: %w", filepath.Join(dir, name), ierr)
-			}
-			data = append(data, inventoryDataFile{
-				slot:   slot,
-				fileId: fileId,
-				size:   info.Size(),
-			})
 		}
 	}
 
@@ -289,12 +303,18 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("accountsdb: read manifests for full snapshot: %w", err)
 	}
-	dataByFileID := make(map[uint64]inventoryDataFile, len(data))
-	for _, df := range data {
-		if prev, dup := dataByFileID[df.fileId]; dup {
-			return fmt.Errorf("accountsdb: duplicate appendvec fileId %d (slots %d and %d)", df.fileId, prev.slot, df.slot)
+	// Sort in-place by fileId so duplicate checks and manifest reconciliation
+	// avoid allocating a 500k-entry map during concurrent replay.
+	sort.Slice(data, func(i, j int) bool {
+		if data[i].fileId != data[j].fileId {
+			return data[i].fileId < data[j].fileId
 		}
-		dataByFileID[df.fileId] = df
+		return data[i].slot < data[j].slot
+	})
+	for i := 1; i < len(data); i++ {
+		if data[i].fileId == data[i-1].fileId {
+			return fmt.Errorf("accountsdb: duplicate appendvec fileId %d (slots %d and %d)", data[i].fileId, data[i-1].slot, data[i].slot)
+		}
 	}
 
 	byFileID := make(map[uint64]ManifestHeader, len(manifestHeaders))
@@ -310,18 +330,25 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 		}
 		byFileID[h.FileId] = h
 		if h.DataLen > 0 {
-			df, ok := dataByFileID[h.FileId]
-			if !ok {
+			idx := sort.Search(len(data), func(i int) bool { return data[i].fileId >= h.FileId })
+			if idx >= len(data) || data[idx].fileId != h.FileId {
 				return fmt.Errorf("accountsdb: missing data file for active manifest %s (slot=%d fileId=%d expected_dir=%s)",
 					h.Path, h.ThroughSlot, h.FileId, db.appendVecDir(h.FileId))
 			}
+			df := &data[idx]
 			if df.slot != h.ThroughSlot {
 				return fmt.Errorf("accountsdb: data file slot mismatch for manifest %s (manifest=%d data=%d)",
 					h.Path, h.ThroughSlot, df.slot)
 			}
+			dataPath := db.appendVecPath(df.slot, df.fileId)
+			info, serr := os.Stat(dataPath)
+			if serr != nil {
+				return fmt.Errorf("accountsdb: stat active manifest data file %s: %w", dataPath, serr)
+			}
+			df.size = info.Size()
 			if df.size != int64(h.DataLen) {
 				return fmt.Errorf("accountsdb: data file size mismatch for %s (manifest=%d actual=%d)",
-					db.appendVecPath(df.slot, df.fileId), h.DataLen, df.size)
+					dataPath, h.DataLen, df.size)
 			}
 		}
 	}
@@ -336,7 +363,10 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 			continue
 		}
 		isSparse := hasMan && (h.Kind == ManifestKindSparse || (h.Kind == ManifestKindCompact && h.DataCRC == 0))
-		expectedSize := df.size
+		expectedSize := int64(0)
+		if df.size > 0 {
+			expectedSize = df.size
+		}
 		if hasMan {
 			expectedSize = int64(h.DataLen)
 		}
@@ -357,27 +387,13 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 		}
 		return files[i].FileId < files[j].FileId
 	})
-	pinnedIDs := make([]uint64, len(files))
-	for i, sf := range files {
-		pinnedIDs[i] = sf.FileId
-	}
+	// Keep the O(1) slot barrier (snapshotPinnedFullSlots[b.fullPinSlot]) held
+	// until Release() instead of promoting 500k per-file entries under foldMu.
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.released || b.Files != nil {
 		return nil
 	}
-	db.foldMu.LockAs("snapshot_promote_pins")
-	db.pinSnapshotFilesLocked(pinnedIDs)
-	if b.fullPinHeld {
-		if n := db.snapshotPinnedFullSlots[b.fullPinSlot]; n <= 1 {
-			delete(db.snapshotPinnedFullSlots, b.fullPinSlot)
-		} else {
-			db.snapshotPinnedFullSlots[b.fullPinSlot] = n - 1
-		}
-		b.fullPinHeld = false
-	}
-	b.pinnedIDs = pinnedIDs
-	db.foldMu.Unlock()
 	b.Files = files
 	return nil
 }
@@ -507,14 +523,6 @@ func (db *AccountsDb) PinFoldSegmentsSince(baseSlot uint64, throughSlot uint64) 
 	}
 	for _, h := range folds {
 		path := db.appendVecPath(h.ThroughSlot, h.FileId)
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			if !(h.DataLen == 0 && os.IsNotExist(statErr)) {
-				return nil, fmt.Errorf("accountsdb: stat fold segment %s: %w", path, statErr)
-			}
-		} else if info.Size() != int64(h.DataLen) {
-			return nil, fmt.Errorf("accountsdb: fold segment %s size mismatch (manifest=%d actual=%d)", path, h.DataLen, info.Size())
-		}
 		files = append(files, AppendVecSourceFile{
 			Slot:         h.ThroughSlot,
 			FileId:       h.FileId,
@@ -533,6 +541,22 @@ func (db *AccountsDb) PinFoldSegmentsSince(baseSlot uint64, throughSlot uint64) 
 		return nil, fmt.Errorf("accountsdb: file ID space exhausted")
 	}
 	db.pinSnapshotFilesLocked(pinnedIDs)
+	db.foldMu.Unlock()
+	unlocked = true
+
+	// Verify fold segment presence/size outside foldMu while files are pinned.
+	for _, sf := range files {
+		info, statErr := os.Stat(sf.Path)
+		if statErr != nil {
+			if !(sf.ExpectedSize == 0 && os.IsNotExist(statErr)) {
+				db.releaseSnapshotPin(pinnedIDs, false, 0)
+				return nil, fmt.Errorf("accountsdb: stat fold segment %s: %w", sf.Path, statErr)
+			}
+		} else if info.Size() != sf.ExpectedSize {
+			db.releaseSnapshotPin(pinnedIDs, false, 0)
+			return nil, fmt.Errorf("accountsdb: fold segment %s size mismatch (manifest=%d actual=%d)", sf.Path, sf.ExpectedSize, info.Size())
+		}
+	}
 	return &SnapshotBoundary{
 		ThroughSlot: throughSlot,
 		BaseSlot:    baseSlot,
@@ -551,6 +575,16 @@ func (db *AccountsDb) SnapshotPinCount(fileId uint64) int {
 	db.foldMu.LockAs("snapshot_pin_inspect")
 	defer db.foldMu.Unlock()
 	return db.snapshotPinnedFiles[fileId]
+}
+
+// FullSnapshotPinCount returns the active O(1) slot-barrier pin refcount for throughSlot.
+func (db *AccountsDb) FullSnapshotPinCount(throughSlot uint64) int {
+	if db == nil {
+		return 0
+	}
+	db.foldMu.LockAs("snapshot_pin_inspect")
+	defer db.foldMu.Unlock()
+	return db.snapshotPinnedFullSlots[throughSlot]
 }
 
 // manifestHeadersFromNames parses fixed headers for manifest filenames in AcctsDir.

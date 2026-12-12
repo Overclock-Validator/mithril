@@ -129,7 +129,7 @@ func init() {
 	f.Uint64Var(&bt.snapshotFullIntervalSlots, "snapshot-full-interval-slots", 0, "Emit a full snapshot every S slots across folds (e.g. 25000)")
 	f.Uint64Var(&bt.snapshotIncrIntervalSlots, "snapshot-incr-interval-slots", 0, "Emit an incremental snapshot every S slots across folds (e.g. 1000)")
 	f.StringVar(&bt.snapshotTiming, "snapshot-timing", replay.SnapshotTimingTandem, "Snapshot timing strategy relative to folds: tandem, staggered, or unthrottled")
-	f.Int64Var(&bt.snapshotThrottleMBps, "snapshot-throttle-mbps", 0, "Payload limit in MiB/s (tandem defaults to 400; explicit 0 removes the limit; ignored in unthrottled mode)")
+	f.Int64Var(&bt.snapshotThrottleMBps, "snapshot-throttle-mbps", 0, "Payload limit in MiB/s (tandem/staggered default to 200; explicit 0 removes the limit; ignored in unthrottled mode)")
 	f.IntVar(&bt.snapshotZstdConc, "snapshot-zstd-conc", 0, "Override snapshot zstd encoder concurrency (0 = mode default)")
 	f.IntVar(&bt.snapshotReadWorkers, "snapshot-read-workers", 0, "Override snapshot full-archive file reader workers (0 = mode default)")
 	f.StringVar(&bt.snapshotOutDir, "snapshot-out-dir", "", "Directory where emitted snapshots are written (default <workdir>/snapshots)")
@@ -473,8 +473,8 @@ func buildBacktestSnapshotOverride(workdir string) *snapshotExportSettings {
 		}
 	}
 	throttleMBps := bt.snapshotThrottleMBps
-	if timingMode == replay.SnapshotTimingTandem && throttleMBps == 0 && !bt.snapshotThrottleSet {
-		throttleMBps = 400
+	if (timingMode == replay.SnapshotTimingTandem || timingMode == replay.SnapshotTimingStaggered) && throttleMBps == 0 && !bt.snapshotThrottleSet {
+		throttleMBps = 200
 	}
 	outDir := bt.snapshotOutDir
 	if outDir == "" {

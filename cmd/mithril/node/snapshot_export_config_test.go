@@ -33,7 +33,7 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	_, ok := resolveSnapshotExportSettings(outDir)
 	require.False(t, ok)
 
-	// CLI --snapshot-export applies 25k/1k Agave slot cadence + tandem 400 MiB/s defaults into <snapshots>/exports
+	// CLI --snapshot-export applies 25k/1k Agave slot cadence + tandem 200 MiB/s defaults into <snapshots>/exports
 	snapshotExportFlag = true
 	snapshotExportDir = ""
 	cfg, ok := resolveSnapshotExportSettings(outDir)
@@ -42,7 +42,7 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	require.Equal(t, uint64(25000), cfg.fullIntervalSlots)
 	require.Equal(t, uint64(1000), cfg.incrIntervalSlots)
 	require.Equal(t, replay.SnapshotTimingTandem, cfg.timingMode)
-	require.Equal(t, int64(400), cfg.throttleMBps)
+	require.Equal(t, int64(200), cfg.throttleMBps)
 
 	svc, err := configureSnapshotService(t.Context(), nil, nil, nil, outDir)
 	require.NoError(t, err)
@@ -58,11 +58,11 @@ func TestResolveSnapshotExportSettingsDefaults(t *testing.T) {
 	require.Equal(t, replay.SnapshotTimingTandem, cfg.timingMode)
 	require.Equal(t, int64(0), cfg.throttleMBps, "explicit throttle_mbps=0 must remain unthrottled")
 
-	// Negative throttle_mbps in TOML must warn and keep tandem 400 MiB/s default rather than unthrottling
+	// Negative throttle_mbps in TOML must warn and keep tandem 200 MiB/s default rather than unthrottling
 	viper.Set("snapshot.export.throttle_mbps", -10)
 	cfg, ok = resolveSnapshotExportSettings(outDir)
 	require.True(t, ok)
-	require.Equal(t, int64(400), cfg.throttleMBps)
+	require.Equal(t, int64(200), cfg.throttleMBps)
 
 	// Case-insensitive timing & worker/throttle caps (L3/M22)
 	viper.Set("snapshot.export.timing", " STAGGERED ")
@@ -125,7 +125,7 @@ func TestValidateBacktestOptionsSnapshotFlags(t *testing.T) {
 	bt.accounts = "/tmp/accounts"
 	require.ErrorContains(t, validateBacktestOptions(), "incremental-only")
 
-	// Mode "both" defaults full=2, incr=1 and tandem throttle=400 (M2, M10).
+	// Mode "both" defaults full=2, incr=1 and tandem throttle=200 (M2, M10).
 	bt.accounts = ""
 	bt.snapshot = "snap.tar.zst"
 	bt.snapshotEmitMode = "both"
@@ -139,7 +139,7 @@ func TestValidateBacktestOptionsSnapshotFlags(t *testing.T) {
 	require.Equal(t, 2, ov.fullEveryFolds)
 	require.Equal(t, 1, ov.incrEveryFolds)
 	require.Equal(t, replay.SnapshotTimingTandem, ov.timingMode)
-	require.Equal(t, int64(400), ov.throttleMBps)
+	require.Equal(t, int64(200), ov.throttleMBps)
 }
 
 func TestSaveReadyStateForBootstrapRecordsIncrementalProvenance(t *testing.T) {

@@ -50,8 +50,8 @@ type multiFrameZstdWriter struct {
 
 	workerWG sync.WaitGroup
 	seqWG    sync.WaitGroup
-	inPool   sync.Pool
-	outPool  sync.Pool
+	inFree   chan []byte
+	outFree  chan []byte
 	closed   bool
 }
 
@@ -76,6 +76,8 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 				dst,
 				zstd.WithEncoderLevel(level),
 				zstd.WithEncoderConcurrency(1),
+				zstd.WithLowerEncoderMem(true),
+				zstd.WithWindowSize(2<<20),
 			)
 			if err != nil {
 				return nil, err
@@ -112,14 +114,13 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 		chunkSize: parallelZstdFrameBytes,
 		jobs:      make(chan zstdFrameJob, workers),
 		orderCh:   make(chan chan zstdFrameResult, workers),
-	}
-	w.inPool.New = func() any {
-		b := make([]byte, w.chunkSize)
-		return &b
+		inFree:    make(chan []byte, workers+2),
+		outFree:   make(chan []byte, workers+2),
 	}
 
 	w.seqWG.Add(1)
 	go func() {
+		lowerBackgroundThreadPriority()
 		defer w.seqWG.Done()
 		for ch := range w.orderCh {
 			res := <-ch
@@ -131,8 +132,10 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 				}
 			}
 			if res.encoded != nil {
-				b := res.encoded[:0]
-				w.outPool.Put(&b)
+				select {
+				case w.outFree <- res.encoded[:0]:
+				default:
+				}
 			}
 		}
 	}()
@@ -141,19 +144,22 @@ func newMultiFrameZstdWriter(dst io.Writer, level zstd.EncoderLevel, workers int
 		w.workerWG.Add(1)
 		enc := encoders[i]
 		go func() {
+			lowerBackgroundThreadPriority()
 			defer w.workerWG.Done()
 			defer enc.Close()
 			for job := range w.jobs {
-				dst, _ := w.outPool.Get().(*[]byte)
 				var buf []byte
-				if dst != nil {
-					buf = (*dst)[:0]
-				} else {
+				select {
+				case buf = <-w.outFree:
+					buf = buf[:0]
+				default:
 					buf = make([]byte, 0, enc.MaxEncodedSize(len(job.data)))
 				}
 				encoded := enc.EncodeAll(job.data, buf)
-				ib := job.data[:0]
-				w.inPool.Put(&ib)
+				select {
+				case w.inFree <- job.data[:0]:
+				default:
+				}
 				job.done <- zstdFrameResult{encoded: encoded}
 			}
 		}()
@@ -204,7 +210,12 @@ func (w *multiFrameZstdWriter) Write(p []byte) (int, error) {
 			return total - len(p), err
 		}
 		if w.buf == nil {
-			w.buf = (*w.inPool.Get().(*[]byte))[:0]
+			select {
+			case w.buf = <-w.inFree:
+				w.buf = w.buf[:0]
+			default:
+				w.buf = make([]byte, 0, w.chunkSize)
+			}
 		}
 		avail := w.chunkSize - len(w.buf)
 		n := len(p)
