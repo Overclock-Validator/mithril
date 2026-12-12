@@ -129,7 +129,7 @@ func init() {
 	f.Uint64Var(&bt.snapshotFullIntervalSlots, "snapshot-full-interval-slots", 0, "Emit a full snapshot every S slots across folds (e.g. 25000)")
 	f.Uint64Var(&bt.snapshotIncrIntervalSlots, "snapshot-incr-interval-slots", 0, "Emit an incremental snapshot every S slots across folds (e.g. 1000)")
 	f.StringVar(&bt.snapshotTiming, "snapshot-timing", replay.SnapshotTimingTandem, "Snapshot timing strategy relative to folds: tandem, staggered, or unthrottled")
-	f.Int64Var(&bt.snapshotThrottleMBps, "snapshot-throttle-mbps", 0, "Throttle snapshot archive payload throughput in MiB/s (0 = unthrottled)")
+	f.Int64Var(&bt.snapshotThrottleMBps, "snapshot-throttle-mbps", 0, "Payload limit in MiB/s (tandem defaults to 400; explicit 0 removes the limit; ignored in unthrottled mode)")
 	f.IntVar(&bt.snapshotZstdConc, "snapshot-zstd-conc", 0, "Override snapshot zstd encoder concurrency (0 = mode default)")
 	f.IntVar(&bt.snapshotReadWorkers, "snapshot-read-workers", 0, "Override snapshot full-archive file reader workers (0 = mode default)")
 	f.StringVar(&bt.snapshotOutDir, "snapshot-out-dir", "", "Directory where emitted snapshots are written (default <workdir>/snapshots)")
@@ -237,6 +237,10 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	export := buildBacktestSnapshotOverride(workdir)
+	if export != nil && export.fullEveryFolds == 0 && export.fullIntervalSlots == 0 && plan.FirstSlot > man.Checkpoint+1 {
+		return fmt.Errorf("incremental-only snapshot export cannot reuse a workdir past the full snapshot; use a fresh --workdir or enable full snapshots")
+	}
 	if plan.Note != "" {
 		fmt.Fprintln(cmd.OutOrStdout(), plan.Note)
 	}
@@ -319,8 +323,9 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		}
 	}
 	backtestMode = true
+	lastReplayResult = nil
 	lastSnapshotReport = nil
-	backtestSnapshotOverride = buildBacktestSnapshotOverride(workdir)
+	backtestSnapshotOverride = export
 	defer func() { backtestSnapshotOverride = nil }()
 	replay.CaptureBankHashes = expected
 	logsBefore := listLogDirs(filepath.Join(workdir, "logs"))
@@ -357,7 +362,7 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 	}
 	Run.SetContext(ctx) // runLive derives its run context from the command
 	prepDone := time.Now()
-	runLive(&Run, nil)
+	runErr := runLive(&Run, nil)
 	nodeDone := time.Now()
 	rejected.Lock()
 	rejectErr := rejected.err
@@ -368,6 +373,9 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 
 	result := lastReplayResult
 	if result == nil {
+		if runErr != nil {
+			return runErr
+		}
 		return errors.New("replay did not run")
 	}
 	if result.Error != nil {
@@ -389,7 +397,7 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		if len(rows) > 0 {
 			last = rows[len(rows)-1].Slot
 		}
-		return fmt.Errorf("replay stopped at slot %d before the capture's last block %d", last, head)
+		return fmt.Errorf("replay ended at slot %d, expected final slot %d", last, head)
 	}
 	// The run ended on the last block; it must also have started where the plan
 	// said and replayed every block between, or the summary would describe fewer
@@ -407,6 +415,9 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		settings = append([][2]string{{"config", userConfig}}, settings...)
 	}
 	summary.write(cmd.OutOrStdout(), settings, nodeDone.Sub(started).Seconds())
+	if export != nil && lastSnapshotReport == nil {
+		return fmt.Errorf("snapshot export requested but the snapshot service did not run")
+	}
 	if lastSnapshotReport != nil {
 		fmt.Fprintf(cmd.OutOrStdout(), "\nsnapshots: timing=%s folds=%d full=%d incr=%d busy_skips=(full:%d incr:%d) errors=%d\n",
 			bt.snapshotTiming, lastSnapshotReport.FoldsObserved, lastSnapshotReport.FullBuilt, lastSnapshotReport.IncrBuilt,
@@ -422,6 +433,9 @@ func runBacktest(cmd *cobra.Command, _ []string) error {
 		}
 		if len(lastSnapshotReport.Errors) > 0 {
 			return fmt.Errorf("snapshot builder reported %d error(s): %s", len(lastSnapshotReport.Errors), lastSnapshotReport.Errors[0])
+		}
+		if len(lastSnapshotReport.Archives) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "No snapshot completed. Check the fold count, export intervals and --snapshot-cancel-on-exit.")
 		}
 	}
 	return nil

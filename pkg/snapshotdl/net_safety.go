@@ -132,6 +132,14 @@ func normalizeSnapshotHost(host string) string {
 	return strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
 }
 
+// DisplaySource preserves local filenames but strips private remote URL components.
+func DisplaySource(source string) string {
+	if strings.Contains(source, "://") {
+		return RedactURL(source)
+	}
+	return source
+}
+
 // RedactURL strips credentials, paths, query parameters, and fragments for logs.
 func RedactURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
