@@ -63,3 +63,64 @@ func TestRewardPlanRetirementWaitsForSpeculativeReaders(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 	p.Discard() // cleanup is idempotent across durable/abandoned ownership paths
 }
+
+func TestInMemoryRewardPlanDistributeBatchAndRetirement(t *testing.T) {
+	key := solana.PublicKey{42}
+	voter := solana.PublicKey{7}
+	st := &sealevel.StakeStateV2{Status: sealevel.StakeStateV2StatusStake}
+	st.Stake.Stake.Delegation = sealevel.Delegation{
+		VoterPubkey:     voter,
+		StakeLamports:   1_000_000,
+		ActivationEpoch: 10,
+	}
+	st.Stake.Stake.CreditsObserved = 5
+	data := make([]byte, 200)
+	require.NoError(t, sealevel.MarshalStakeStakeInto(st, data))
+	parent := &accounts.Account{Key: key, Owner: solana.MustPublicKeyFromBase58("Stake11111111111111111111111111111111111111"), Lamports: 2_000_000, Data: data}
+
+	partitions := [][]PartitionRewardRecord{
+		{{StakePubkey: key, VotePubkey: voter, StakeLamports: 1_000_000, CreditsObserved: 9, RewardLamports: 500}},
+		nil,
+	}
+	plan, err := NewInMemoryPartitionedRewardPlan(partitions, sealevel.SysvarEpochRewards{Active: true, NumPartitions: 2, TotalRewards: 500}, map[solana.PublicKey]uint8{voter: 5})
+	require.NoError(t, err)
+
+	// Empty partition returns nil without error.
+	u, p, paid, burned, _, err := plan.Distribute(nil, 1, 101, func(solana.PublicKey) (*accounts.Account, error) {
+		return nil, accountsdb.ErrNoAccount
+	}, StakeRewardDistributionConfig{})
+	require.NoError(t, err)
+	require.Nil(t, u)
+	require.Nil(t, p)
+	require.Zero(t, paid)
+	require.Zero(t, burned)
+
+	// Single-account loader and BatchLoader produce identical updates.
+	singleUpdated, singleParents, singlePaid, singleBurned, singleComm, err := plan.Distribute(nil, 0, 101,
+		func(pk solana.PublicKey) (*accounts.Account, error) {
+			require.Equal(t, key, pk)
+			return parent.Clone(), nil
+		}, StakeRewardDistributionConfig{})
+	require.NoError(t, err)
+
+	batchUpdated, batchParents, batchPaid, batchBurned, batchComm, err := plan.Distribute(nil, 0, 101, nil,
+		StakeRewardDistributionConfig{
+			BatchLoader: func(keys []solana.PublicKey) ([]*accounts.Account, error) {
+				require.Equal(t, []solana.PublicKey{key}, keys)
+				return []*accounts.Account{parent.Clone()}, nil
+			},
+		})
+	require.NoError(t, err)
+	require.Equal(t, singlePaid, batchPaid)
+	require.Equal(t, uint64(500), batchPaid)
+	require.Equal(t, singleBurned, batchBurned)
+	require.Equal(t, singleComm, batchComm)
+	require.Equal(t, singleUpdated, batchUpdated)
+	require.Equal(t, singleParents, batchParents)
+
+	// Retirement clears partitions and refuses further Distribute calls.
+	plan.Retire()
+	_, _, _, _, _, err = plan.Distribute(nil, 0, 101, nil, StakeRewardDistributionConfig{})
+	require.Error(t, err)
+	plan.Discard()
+}

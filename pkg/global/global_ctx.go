@@ -3,12 +3,12 @@
 package global
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -20,7 +20,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
-	"github.com/panjf2000/ants/v2"
 )
 
 // StakePubkeyIndexFileName is the name of the stake pubkey index file
@@ -604,6 +603,14 @@ func ClearPendingStakePubkeys() {
 // 1000 keeps the file clean without rewriting 24MB every boundary when only a handful changed.
 const compactThreshold = 1000
 
+// NeedsStakePubkeyIndexCompaction reports whether enough entries have been
+// appended since the last compaction to warrant rewriting the index file.
+func NeedsStakePubkeyIndexCompaction() bool {
+	instance.pendingStakeMutex.Lock()
+	defer instance.pendingStakeMutex.Unlock()
+	return instance.entriesFlushedSinceCompact >= compactThreshold && len(instance.cachedStakeEntries) > 0
+}
+
 // CompactStakePubkeyIndex rewrites the index file from the cached deduplicated entries.
 // Only triggers when at least compactThreshold entries have been appended since last compaction.
 // Should be called at epoch boundary when the cache is already populated.
@@ -622,8 +629,14 @@ func CompactStakePubkeyIndex(accountsDbDir string) error {
 	}
 
 	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
-	if err := accountsdb.WriteStakePubkeyIndex(indexPath, cached); err != nil {
+	tmpPath := indexPath + ".tmp"
+	if err := accountsdb.WriteStakePubkeyIndex(tmpPath, cached); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("compacting stake pubkey index: %w", err)
+	}
+	if err := os.Rename(tmpPath, indexPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("renaming compacted stake pubkey index: %w", err)
 	}
 
 	instance.pendingStakeMutex.Lock()
@@ -743,14 +756,25 @@ func loadStakePubkeyIndexCurrent(data []byte) ([]accountsdb.StakeIndexEntry, err
 
 // StreamStakeAccounts iterates all stake accounts from the pubkey index,
 // calling fn for each valid delegation. Returns count of processed accounts.
-// This streams directly from AccountsDB without building a full stake cache.
-// Entries are sorted by (FileId, Offset) and batched by FileId for sequential I/O.
+// Uses AccountsDb's cache-bypassing sorted-iterator bulk scanner so cold stake
+// scans do not evict CommonAcctsCache or open one file descriptor per account.
 func StreamStakeAccounts(
 	acctsDb *accountsdb.AccountsDb,
 	slot uint64,
 	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved uint64),
 ) (int, error) {
-	// Load stake entries from index file (already sorted by FileId, Offset)
+	return StreamStakeAccountsContext(context.Background(), acctsDb, slot, fn)
+}
+
+// StreamStakeAccountsContext is StreamStakeAccounts with cancellation support
+// (e.g. for background StakesCache hydration on startup/shutdown).
+func StreamStakeAccountsContext(
+	ctx context.Context,
+	acctsDb *accountsdb.AccountsDb,
+	slot uint64,
+	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved uint64),
+) (int, error) {
+	// Load stake entries from index file (already deduplicated).
 	acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 	stakeEntries, err := LoadStakePubkeyIndex(acctsDbDir)
 	if err != nil {
@@ -758,9 +782,7 @@ func StreamStakeAccounts(
 	}
 	// Merge stake accounts created by not-yet-folded slots: their entries live
 	// only in RAM (flushed to the file at fold time; dropped on unwind), so the
-	// scan must union them in for completeness at epoch boundaries. File
-	// entries win on duplicates — they carry location hints; the entry is just
-	// a pointer, the delegation itself is read from the account.
+	// scan must union them in for completeness at epoch boundaries.
 	if pending := PendingStakeEntriesSnapshot(); len(pending) > 0 {
 		inFile := make(map[solana.PublicKey]struct{}, len(stakeEntries))
 		for _, e := range stakeEntries {
@@ -784,87 +806,36 @@ func StreamStakeAccounts(
 		stakeEntries = merged
 	}
 
+	pks := make([]solana.PublicKey, len(stakeEntries))
+	for i := range stakeEntries {
+		pks[i] = stakeEntries[i].Pubkey
+	}
+
 	var processedCount atomic.Int64
-	var getAccountErrors atomic.Int64
 	var unmarshalErrors atomic.Int64
 	var statusNotStake atomic.Int64
-	var notStakeAcct atomic.Int64
-	var wg sync.WaitGroup
+	stakeOwner := solana.PublicKey(a.StakeProgramAddr)
 
-	totalEntries := len(stakeEntries)
-
-	// Batched worker pool for parallel processing
-	const maxBatchSize = 2000
-	workerPool, err := ants.NewPoolWithFunc(runtime.NumCPU()*2, func(i interface{}) {
-		defer wg.Done()
-
-		batch := i.([]accountsdb.StakeIndexEntry)
-
-		for _, entry := range batch {
-			// Read stake account from AccountsDB
-			stakeAcct, err := acctsDb.GetAccount(slot, entry.Pubkey)
-			if err != nil {
-				getAccountErrors.Add(1)
-				continue // Account not found or closed
-			}
-
-			if stakeAcct.Owner != a.StakeProgramAddr || stakeAcct.Lamports == 0 {
-				notStakeAcct.Add(1)
-				continue // Not a funded stake-owned account
-			}
-
-			stakeState, err := sealevel.UnmarshalStakeState(stakeAcct.Data)
-			if err != nil {
+	scanStats, err := acctsDb.ScanAccountsByPubkeysNoCache(ctx, pks, &stakeOwner,
+		func(pk, _ solana.PublicKey, _ uint64, data []byte, _, _ uint64) {
+			delegation, creditsObserved, isStake, decodeErr := sealevel.UnmarshalStakeDelegation(data)
+			if decodeErr != nil {
 				unmarshalErrors.Add(1)
-				continue // Invalid stake state
+				return
 			}
-
-			// Only process delegated stake accounts (status must be "Stake")
-			if stakeState.Status != sealevel.StakeStateV2StatusStake {
+			if !isStake {
 				statusNotStake.Add(1)
-				continue
+				return
 			}
-
-			// Call the callback with delegation data
-			delegation := &stakeState.Stake.Stake.Delegation
-			creditsObserved := stakeState.Stake.Stake.CreditsObserved
-			fn(entry.Pubkey, delegation, creditsObserved)
+			fn(pk, &delegation, creditsObserved)
 			processedCount.Add(1)
-		}
-	})
+		})
 	if err != nil {
-		return 0, fmt.Errorf("creating worker pool: %w", err)
-	}
-	defer workerPool.Release()
-
-	// Submit FileId-aligned batches for sequential appendvec I/O
-	var invokeErr error
-	batchStart := 0
-	for i := 1; i <= len(stakeEntries); i++ {
-		flush := i == len(stakeEntries) ||
-			stakeEntries[i].FileId != stakeEntries[batchStart].FileId ||
-			i-batchStart >= maxBatchSize
-		if flush && i > batchStart {
-			wg.Add(1)
-			if err := workerPool.Invoke(stakeEntries[batchStart:i]); err != nil {
-				wg.Done()
-				invokeErr = fmt.Errorf("worker pool invoke failed: %w", err)
-				break
-			}
-			batchStart = i
-		}
+		return 0, fmt.Errorf("scanning stake accounts: %w", err)
 	}
 
-	// Always wait for all queued workers to finish before returning
-	wg.Wait()
-
-	if invokeErr != nil {
-		return 0, invokeErr
-	}
-
-	// Log diagnostic counters for debugging stake account streaming
 	mlog.Log.Infof("StreamStakeAccounts: totalEntries=%d processed=%d getAccountErrors=%d unmarshalErrors=%d statusNotStake=%d notStakeAcct=%d",
-		totalEntries, processedCount.Load(), getAccountErrors.Load(), unmarshalErrors.Load(), statusNotStake.Load(), notStakeAcct.Load())
+		len(stakeEntries), processedCount.Load(), scanStats.MissingKeys, unmarshalErrors.Load(), statusNotStake.Load(), scanStats.OwnerFiltered)
 
 	return int(processedCount.Load()), nil
 }

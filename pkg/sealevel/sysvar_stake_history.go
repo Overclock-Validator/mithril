@@ -116,9 +116,34 @@ func (sh *SysvarStakeHistory) MustUnmarshalWithDecoder(decoder *bin.Decoder) {
 }
 
 func (sh *SysvarStakeHistory) Get(epoch uint64) *StakeHistoryEntry {
-	for _, pair := range *sh {
-		if pair.Epoch == epoch {
-			return &pair.Entry
+	entries := *sh
+	n := len(entries)
+	if n == 0 {
+		return nil
+	}
+	first := entries[0].Epoch
+	if epoch > first {
+		return nil
+	}
+	// O(1) fast path for the canonical contiguous descending Solana layout.
+	if idx := first - epoch; idx < uint64(n) && entries[idx].Epoch == epoch {
+		return &entries[idx].Entry
+	}
+	if epoch < entries[n-1].Epoch {
+		return nil
+	}
+	// Descending binary search for gapped histories (matches Agave's StakeHistory::get).
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		e := entries[mid].Epoch
+		if e == epoch {
+			return &entries[mid].Entry
+		}
+		if e > epoch {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
 	return nil

@@ -2,6 +2,7 @@ package sealevel
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
@@ -786,6 +787,13 @@ func (config *StakeConfig) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	return err
 }
 
+const (
+	// StakeStateV2InitializedMinSize is status(4) + meta(120).
+	StakeStateV2InitializedMinSize = 124
+	// StakeStateV2StakeMinSize is status(4) + meta(120) + delegation(64) + creditsObserved(8) + flags(1).
+	StakeStateV2StakeMinSize = 197
+)
+
 func UnmarshalStakeState(data []byte) (*StakeStateV2, error) {
 	var state StakeStateV2
 	decoder := bin.NewBinDecoder(data)
@@ -795,6 +803,40 @@ func UnmarshalStakeState(data []byte) (*StakeStateV2, error) {
 		return nil, InstrErrInvalidAccountData
 	} else {
 		return &state, nil
+	}
+}
+
+// UnmarshalStakeDelegation decodes a StakeStateV2StatusStake account's
+// delegation and creditsObserved directly from fixed bincode offsets without
+// allocating a bin.Decoder or StakeStateV2 struct. Validation matches
+// UnmarshalStakeState exactly: returns (delegation, creditsObserved, isStake, err).
+func UnmarshalStakeDelegation(data []byte) (Delegation, uint64, bool, error) {
+	if len(data) < 4 {
+		return Delegation{}, 0, false, InstrErrInvalidAccountData
+	}
+	status := binary.LittleEndian.Uint32(data[0:4])
+	switch status {
+	case StakeStateV2StatusUninitialized, StakeStateV2StatusRewardsPool:
+		return Delegation{}, 0, false, nil
+	case StakeStateV2StatusInitialized:
+		if len(data) < StakeStateV2InitializedMinSize {
+			return Delegation{}, 0, false, InstrErrInvalidAccountData
+		}
+		return Delegation{}, 0, false, nil
+	case StakeStateV2StatusStake:
+		if len(data) < StakeStateV2StakeMinSize {
+			return Delegation{}, 0, false, InstrErrInvalidAccountData
+		}
+		var d Delegation
+		copy(d.VoterPubkey[:], data[124:156])
+		d.StakeLamports = binary.LittleEndian.Uint64(data[156:164])
+		d.ActivationEpoch = binary.LittleEndian.Uint64(data[164:172])
+		d.DeactivationEpoch = binary.LittleEndian.Uint64(data[172:180])
+		d.WarmupCooldownRate = math.Float64frombits(binary.LittleEndian.Uint64(data[180:188]))
+		creditsObserved := binary.LittleEndian.Uint64(data[188:196])
+		return d, creditsObserved, true, nil
+	default:
+		return Delegation{}, 0, false, InstrErrInvalidAccountData
 	}
 }
 

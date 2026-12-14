@@ -271,12 +271,13 @@ func updateStakeHistorySysvar(acctsDb *accountsdb.AccountsDb, block *block.Block
 	return &stakeHistory
 }
 
-func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewards bool, prevSlotCtx *sealevel.SlotCtx, replayCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features, block *block.Block, epoch uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions) *rewards.PartitionedRewardDistributionInfo {
-	// No pre-scan index flush: StreamStakeAccounts merges the RAM-pending
-	// stake entries (slots not yet folded) with the file-backed index, so the
-	// scan is complete without durably writing entries for slots a fork
-	// switch could still unwind. Entries reach the file only at fold time.
+var stakeIndexCompacting atomic.Bool
 
+func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewards bool, prevSlotCtx *sealevel.SlotCtx, replayCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features, block *block.Block, epoch uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions) *rewards.PartitionedRewardDistributionInfo {
+	return handleEpochTransitionWithCache(acctsDb, partitionedEpochRewards, prevSlotCtx, replayCtx, epochSchedule, f, block, epoch, rpcc, dbgOpts, nil)
+}
+
+func handleEpochTransitionWithCache(acctsDb *accountsdb.AccountsDb, partitionedEpochRewards bool, prevSlotCtx *sealevel.SlotCtx, replayCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features, block *block.Block, epoch uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, stakesCache *StakesCache) *rewards.PartitionedRewardDistributionInfo {
 	// Load stake history (used by both scan and rewards)
 	var stakeHistory sealevel.SysvarStakeHistory
 	stakeHistoryAcct, err := prevSlotCtx.GetAccount(sealevel.SysvarStakeHistoryAddr)
@@ -294,9 +295,37 @@ func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewar
 	leaderScheduleEpoch := epochSchedule.LeaderScheduleEpoch(block.Slot)
 
 	// Complete the old epoch's history before calculating the new epoch's stakes.
+	// Prefer the fork-aware in-memory StakesCache (0 disk I/O), falling back to
+	// the cache-bypassing AccountsDB bulk scan when no cache is hydrated.
 	t0 := time.Now()
-	scanResult, stakeSpool := captureStakesForEpochBoundary(acctsDb, prevSlotCtx.Slot, epoch, newEpoch, &stakeHistory, epochSchedule, f)
-	defer stakeSpool.Close()
+	var shards [][]rewards.StakeDelegationRecord
+	usedCache := false
+	if stakesCache != nil {
+		if cachedShards, cacheErr := stakesCache.SnapshotShards(prevSlotCtx.Slot); cacheErr == nil {
+			shards = cachedShards
+			usedCache = true
+		} else {
+			mlog.Log.Warnf("epoch boundary: stakes cache unavailable (%v), falling back to AccountsDB bulk scan", cacheErr)
+		}
+	}
+	if !usedCache {
+		shards, err = collectShardsFromDB(acctsDb, prevSlotCtx.Slot)
+		if err != nil {
+			panic(fmt.Sprintf("error scanning stake accounts at epoch boundary: %s", err))
+		}
+	}
+	scanResult := scanStakesFromShards(shards, epoch, newEpoch, &stakeHistory, epochSchedule, f)
+	if usedCache && verifyEpochStakesCache {
+		dbShards, dbErr := collectShardsFromDB(acctsDb, prevSlotCtx.Slot)
+		if dbErr != nil {
+			panic(fmt.Sprintf("stakes cache verification DB scan failed: %s", dbErr))
+		}
+		dbResult := scanStakesFromShards(dbShards, epoch, newEpoch, &stakeHistory, epochSchedule, f)
+		if diff := diffBoundaryStakeScanResult(scanResult, dbResult); diff != "" {
+			panic(fmt.Sprintf("FATAL: StakesCache diverged from AccountsDB at epoch %d->%d slot %d: %s", epoch, newEpoch, block.Slot, diff))
+		}
+		mlog.Log.Infof("stakes cache: shadow-verified identical to AccountsDB scan at epoch %d->%d slot %d", epoch, newEpoch, block.Slot)
+	}
 	t1 := time.Now()
 
 	updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch, block, acctsDb, prevSlotCtx.Slot, scanResult, f, epochSchedule)
@@ -360,9 +389,9 @@ func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewar
 
 		var updated, parents []*accounts.Account
 		var epochRewardsCapitalizationIncrease uint64
-		partitionedRewardsInfo, updated, parents, epochRewardsCapitalizationIncrease = beginPartitionedEpochRewardsDistribution(
+		partitionedRewardsInfo, updated, parents, epochRewardsCapitalizationIncrease = beginPartitionedEpochRewardsDistributionFromShards(
 			acctsDb, prevSlotCtx, &stakeHistory, replayCtx, epochSchedule,
-			block, f, newEpoch, block.Slot, rpcc, dbgOpts, mode, block.EpochUpdatedAccts, stakeSpool.Stream,
+			block, f, newEpoch, block.Slot, rpcc, dbgOpts, mode, block.EpochUpdatedAccts, shards,
 		)
 		block.EpochUpdatedAccts = append(block.EpochUpdatedAccts, updated...)
 		block.ParentEpochUpdatedAccts = append(block.ParentEpochUpdatedAccts, parents...)
@@ -386,16 +415,22 @@ func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewar
 	updateStakeHistorySysvar(acctsDb, block, prevSlotCtx, epoch, scanResult)
 	t5 := time.Now()
 
-	// Compact stake index at epoch boundary — removes duplicates from appends
-	// (rewrites from the file-backed cache only; RAM-pending entries for
-	// unfolded slots are untouched and flush at their own fold).
-	if err := global.CompactStakePubkeyIndex(filepath.Join(acctsDb.AcctsDir, "..")); err != nil {
-		mlog.Log.Errorf("failed to compact stake pubkey index: %v", err)
+	// Compact stake index asynchronously off the epoch-boundary critical path.
+	// CompactStakePubkeyIndex writes via atomic tmp+rename from the cached
+	// deduplicated slice, leaving RAM-pending unfolded entries untouched.
+	if acctsDb != nil && acctsDb.AcctsDir != "" && global.NeedsStakePubkeyIndexCompaction() && stakeIndexCompacting.CompareAndSwap(false, true) {
+		indexDir := filepath.Join(acctsDb.AcctsDir, "..")
+		go func() {
+			defer stakeIndexCompacting.Store(false)
+			if err := global.CompactStakePubkeyIndex(indexDir); err != nil {
+				mlog.Log.Errorf("failed to compact stake pubkey index: %v", err)
+			}
+		}()
 	}
 
-	mlog.Log.Infof("Timing: scan=%.1fs epochStakes=%.1fs leaderSched=%.1fs rewards=%.1fs stakeHistory=%.1fs total=%.1fs",
+	mlog.Log.Infof("Timing: scan=%.3fs epochStakes=%.3fs leaderSched=%.3fs rewards=%.3fs stakeHistory=%.3fs total=%.3fs (stakesCache=%t)",
 		t1.Sub(t0).Seconds(), t2.Sub(t1).Seconds(), t3.Sub(t2).Seconds(),
-		t4.Sub(t3).Seconds(), t5.Sub(t4).Seconds(), t5.Sub(t0).Seconds())
+		t4.Sub(t3).Seconds(), t5.Sub(t4).Seconds(), t5.Sub(t0).Seconds(), usedCache)
 	mlog.Log.Infof("=======================")
 
 	return partitionedRewardsInfo

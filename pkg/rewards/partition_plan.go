@@ -17,11 +17,37 @@ import (
 type PartitionedRewardPlan struct {
 	mu          sync.RWMutex
 	retired     bool
+	inMemory    bool
+	partitions  [][]PartitionRewardRecord
 	spoolDir    string
 	spoolSlot   uint64
 	initial     sealevel.SysvarEpochRewards
 	commissions map[solana.PublicKey]uint8
 	fileSizes   []int64 // -1 is a partition that was empty when calculation finished
+}
+
+// NewInMemoryPartitionedRewardPlan wraps pre-partitioned in-memory reward
+// records with the same immutability, retirement lease, and sysvar-matching
+// contract as the spool-backed plan, avoiding all temporary disk I/O.
+func NewInMemoryPartitionedRewardPlan(partitions [][]PartitionRewardRecord, initial sealevel.SysvarEpochRewards, commissions map[solana.PublicKey]uint8) (*PartitionedRewardPlan, error) {
+	if !initial.Active || initial.NumPartitions == 0 || initial.NumPartitions > 1<<32 || initial.DistributedRewards > initial.TotalRewards {
+		return nil, fmt.Errorf("invalid partitioned reward plan metadata")
+	}
+	if uint64(len(partitions)) != initial.NumPartitions {
+		return nil, fmt.Errorf("in-memory reward plan partition count %d does not match sysvar %d", len(partitions), initial.NumPartitions)
+	}
+	p := &PartitionedRewardPlan{
+		inMemory:   true,
+		partitions: partitions,
+		initial:    initial,
+	}
+	if commissions != nil {
+		p.commissions = make(map[solana.PublicKey]uint8, len(commissions))
+		for key, commission := range commissions {
+			p.commissions[key] = commission
+		}
+	}
+	return p, nil
 }
 
 func NewPartitionedRewardPlan(dir string, slot uint64, initial sealevel.SysvarEpochRewards, commissions map[solana.PublicKey]uint8) (*PartitionedRewardPlan, error) {
@@ -67,10 +93,21 @@ func (p *PartitionedRewardPlan) Matches(sysvar sealevel.SysvarEpochRewards) bool
 }
 
 // Distribute reads a partition without consuming it. The lease excludes durable
-// retirement until every speculative reader has finished opening/reading files.
+// retirement until every speculative reader has finished reading records.
 func (p *PartitionedRewardPlan) Distribute(db *accountsdb.AccountsDb, index, slot uint64, loader RewardAccountLoader, config StakeRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64, uint64, map[solana.PublicKey]uint8, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.inMemory {
+		if p.retired || index >= uint64(len(p.partitions)) {
+			return nil, nil, 0, 0, nil, fmt.Errorf("unavailable reward partition %d", index)
+		}
+		records := p.partitions[index]
+		if len(records) == 0 {
+			return nil, nil, 0, 0, nil, nil
+		}
+		updated, parents, paid, burned, commissions := DistributeStakingRewardsFromRecords(db, records, slot, loader, p.commissions, config)
+		return updated, parents, paid, burned, commissions, nil
+	}
 	if p.retired || index >= uint64(len(p.fileSizes)) {
 		return nil, nil, 0, 0, nil, fmt.Errorf("unavailable reward partition %d", index)
 	}
@@ -111,6 +148,10 @@ func (p *PartitionedRewardPlan) release() {
 		return
 	}
 	p.retired = true
+	if p.inMemory {
+		p.partitions = nil
+		return
+	}
 	CleanupPartitionedSpoolFiles(p.spoolDir, p.spoolSlot, p.initial.NumPartitions)
 	// Calculation uses a private directory. Remove it only if now empty;
 	// legacy plans may still share the AccountsDB parent directory.
