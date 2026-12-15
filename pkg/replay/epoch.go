@@ -157,7 +157,7 @@ func scanStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, tar
 // captureStakesForEpochBoundary returns the immutable parent delegation stream
 // as well, so reward points can reuse it. The caller owns the scratch file.
 func captureStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, targetEpoch uint64, newEpoch uint64, stakeHistory *sealevel.SysvarStakeHistory, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features) (*BoundaryStakeScanResult, *rewards.StakeDelegationSpool) {
-	newRateActivationEpoch := newWarmupCooldownRateEpoch(epochSchedule, f)
+	activation := sealevel.NewStakeActivationParams(f, newWarmupCooldownRateEpoch(epochSchedule, f))
 
 	// Stake history accumulators (atomic — high contention from worker pool)
 	var shEffective atomic.Uint64
@@ -180,7 +180,7 @@ func captureStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, 
 		func(_ solana.PublicKey, delegation *sealevel.Delegation, _, _, _ uint64) {
 			// --- Stake history accumulation ---
 			if delegation.StakeLamports > 0 {
-				entry := delegation.StakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch)
+				entry := activation.Status(delegation, targetEpoch, stakeHistory)
 				shEffective.Add(entry.Effective)
 				shActivating.Add(entry.Activating)
 				shDeactivating.Add(entry.Deactivating)
@@ -220,7 +220,7 @@ func captureStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, 
 
 	_, err = spool.Stream(
 		func(_ solana.PublicKey, delegation *sealevel.Delegation, _, _, _ uint64) {
-			effectiveStake := delegation.Stake(newEpoch, &newStakeHistory, newRateActivationEpoch)
+			effectiveStake := activation.Status(delegation, newEpoch, &newStakeHistory).Effective
 			if effectiveStake > 0 {
 				effectiveStakesMu.Lock()
 				effectiveStakes[delegation.VoterPubkey] += effectiveStake

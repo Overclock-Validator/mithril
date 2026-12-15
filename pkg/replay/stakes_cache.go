@@ -456,7 +456,7 @@ func scanStakesFromShards(
 	epochSchedule *sealevel.SysvarEpochSchedule,
 	f *features.Features,
 ) *BoundaryStakeScanResult {
-	newRateActivationEpoch := newWarmupCooldownRateEpoch(epochSchedule, f)
+	activation := sealevel.NewStakeActivationParams(f, newWarmupCooldownRateEpoch(epochSchedule, f))
 	workers := max(1, runtime.GOMAXPROCS(0))
 	if len(shards) > 0 && workers > len(shards) {
 		workers = len(shards)
@@ -490,7 +490,7 @@ func scanStakesFromShards(
 				for i := range shard {
 					d := &shard[i].Delegation
 					if d.StakeLamports > 0 {
-						entry := d.StakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch)
+						entry := activation.Status(d, targetEpoch, stakeHistory)
 						local.shEffective += entry.Effective
 						local.shActivating += entry.Activating
 						local.shDeactivating += entry.Deactivating
@@ -552,7 +552,7 @@ func scanStakesFromShards(
 				shard := shards[idx]
 				for i := range shard {
 					d := &shard[i].Delegation
-					eff := d.Stake(newEpoch, &newStakeHistory, newRateActivationEpoch)
+					eff := activation.Status(d, newEpoch, &newStakeHistory).Effective
 					if eff > 0 {
 						local.effectiveStakes[d.VoterPubkey] += eff
 						local.totalEffectiveStake += eff

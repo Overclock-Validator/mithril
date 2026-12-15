@@ -116,6 +116,77 @@ func TestEpoch116InactiveStakeBankHash(t *testing.T) {
 	require.Empty(t, updated)
 }
 
+func TestStakePointsUseExactCooldown(t *testing.T) {
+	// Nine percent of the cluster's effective stake exactly covers all
+	// deactivations. Floating-point division leaves one lamport effective.
+	history := sealevel.SysvarStakeHistory{{Epoch: 10, Entry: sealevel.StakeHistoryEntry{
+		Effective: 500_000_000_000, Deactivating: 45_000_000_000,
+	}}}
+	rateEpoch := uint64(0)
+	parent := features.NewFeaturesDefault()
+	parent.EnableFeature(features.ReduceStakeWarmupCooldown, 0)
+	f := parent.Clone()
+	f.EnableFeature(features.UpgradeBpfStakeProgramToV5_1, 1200)
+	activation := sealevel.NewStakeActivationParams(f, &rateEpoch)
+	voter := solana.PublicKey{1}
+	delegation := &sealevel.Delegation{
+		VoterPubkey: voter, StakeLamports: 1_000_000_010,
+		ActivationEpoch: 5, DeactivationEpoch: 10, CreditsObserved: 50,
+	}
+	vote := &sealevel.VoteStateVersions{
+		Type: sealevel.VoteStateVersionV4,
+		V4: sealevel.VoteState4{EpochCredits: []sealevel.EpochCredits{
+			{Epoch: 10, Credits: 50},
+			{Epoch: 11, Credits: 150, PrevCredits: 50},
+		}},
+	}
+	votes := map[solana.PublicKey]*sealevel.VoteStateVersions{voter: vote}
+	prepared := prepareVoteStatesForPoints(votes)[voter]
+	for _, mode := range []struct {
+		name          string
+		fullAlpenglow bool
+	}{
+		{"Tower", false},
+		{"Alpenglow", true},
+	} {
+		cfg := RewardCalculationMode{
+			FullAlpenglow:              mode.fullAlpenglow,
+			RewardEpochDelegatedStakes: map[solana.PublicKey]uint64{voter: 100},
+		}
+		want := CalculatedStakePoints{NewCreditsObserved: 150, Inactive: mode.fullAlpenglow}
+		t.Run(mode.name+"/direct", func(t *testing.T) {
+			got := calculateStakePointsAndCredits(solana.PublicKey{2}, &history, delegation, vote, activation, 11, cfg)
+			require.Equal(t, want, got)
+		})
+		t.Run(mode.name+"/prepared", func(t *testing.T) {
+			got := calculateStakePointsAndCreditsPrepared(&history, delegation, delegation.CreditsObserved, prepared, activation, 11, cfg)
+			require.Equal(t, want, got)
+			require.False(t, shouldForceCreditsOnly(got, 100, delegation.ActivationEpoch, 11, delegation.CreditsObserved, cfg))
+		})
+		t.Run(mode.name+"/activation bank", func(t *testing.T) {
+			// The parent still has the old arithmetic when the distribution
+			// bank activates SIMD-0391. No reward should be earned in epoch 11.
+			cfg.InMemory = true
+			shards := [][]StakeDelegationRecord{{{
+				Pubkey: solana.PublicKey{2}, Delegation: *delegation, CreditsObserved: 50,
+			}}}
+			calculate := func(bank *features.Features) *StreamingRewardsResult {
+				t.Helper()
+				r, err := CalculateRewardsFromShards(nil, 1200, &history, &rateEpoch, votes,
+					PointValue{Rewards: 100}, 11, [32]byte{}, &sealevel.SlotCtx{Slot: 1199, Features: parent},
+					bank, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100}, cfg, shards)
+				require.NoError(t, err)
+				return r
+			}
+			require.Equal(t, uint64(1), calculate(parent).NumStakeRewards)
+			r := calculate(f)
+			require.Zero(t, r.NumStakeRewards)
+			require.Zero(t, r.TotalStakerRewards)
+			require.Empty(t, r.ValidatorRewards)
+		})
+	}
+}
+
 func TestRemoveInactiveStakesFromPartitionedRewards(t *testing.T) {
 	const rewardedEpoch, distributionSlot = 70, 7100
 	vote := solana.PublicKey{1}

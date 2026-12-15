@@ -897,7 +897,7 @@ func calculateStakePointsAndCredits(
 	stakeHistory *sealevel.SysvarStakeHistory,
 	delegation *sealevel.Delegation,
 	voteState *sealevel.VoteStateVersions,
-	newRateActivationEpoch *uint64,
+	activation sealevel.StakeActivationParams,
 	rewardedEpoch uint64,
 	mode RewardCalculationMode,
 ) CalculatedStakePoints {
@@ -948,9 +948,7 @@ func calculateStakePointsAndCredits(
 		}
 		newObserved = max(newObserved, latest.Credits)
 
-		status := delegation.StakeActivatingAndDeactivating(
-			rewardedEpoch, stakeHistory, newRateActivationEpoch,
-		)
+		status := activation.Status(delegation, rewardedEpoch, stakeHistory)
 		if earnedCredits == 0 || status.Effective == 0 {
 			return CalculatedStakePoints{
 				NewCreditsObserved: newObserved,
@@ -992,7 +990,7 @@ func calculateStakePointsAndCredits(
 		}
 
 		if earnedCredits != 0 {
-			stakeAmt := delegation.StakeActivatingAndDeactivating(ec.Epoch, stakeHistory, newRateActivationEpoch).Effective
+			stakeAmt := activation.Status(delegation, ec.Epoch, stakeHistory).Effective
 			earnedPoints := wide.Uint128FromUint64(stakeAmt).Mul(wide.Uint128FromUint64(earnedCredits))
 			points = points.Add(earnedPoints)
 
@@ -1127,7 +1125,7 @@ func calculateStakePointsAndCreditsPrepared(
 	delegation *sealevel.Delegation,
 	creditsInStake uint64,
 	pv *preparedVoteState,
-	newRateActivationEpoch *uint64,
+	activation sealevel.StakeActivationParams,
 	rewardedEpoch uint64,
 	mode RewardCalculationMode,
 ) CalculatedStakePoints {
@@ -1160,9 +1158,7 @@ func calculateStakePointsAndCreditsPrepared(
 		}
 		newObserved = max(newObserved, latest.Credits)
 
-		status := delegation.StakeActivatingAndDeactivating(
-			rewardedEpoch, stakeHistory, newRateActivationEpoch,
-		)
+		status := activation.Status(delegation, rewardedEpoch, stakeHistory)
 		if earnedCredits == 0 || status.Effective == 0 {
 			return CalculatedStakePoints{
 				NewCreditsObserved: newObserved,
@@ -1211,7 +1207,7 @@ func calculateStakePointsAndCreditsPrepared(
 		}
 
 		if earnedCredits != 0 {
-			stakeAmt := delegation.StakeActivatingAndDeactivating(ec.Epoch, stakeHistory, newRateActivationEpoch).Effective
+			stakeAmt := activation.Status(delegation, ec.Epoch, stakeHistory).Effective
 			earnedPoints := wide.Uint128FromUint64(stakeAmt).Mul(wide.Uint128FromUint64(earnedCredits))
 			points = points.Add(earnedPoints)
 		}
@@ -1313,6 +1309,9 @@ func CalculateRewardsFromShards(
 	mode RewardCalculationMode,
 	shards [][]StakeDelegationRecord,
 ) (*StreamingRewardsResult, error) {
+	// Use the distribution bank's features even when the parent SlotCtx
+	// predates activation and the vote credits span several epochs.
+	activation := sealevel.NewStakeActivationParams(f, newWarmupCooldownRateEpoch)
 	minimum := minimumStakeDelegation(slotCtx)
 	removeInactiveStakes := f.IsActive(features.RemoveInactiveStakes)
 	adjustForRent := f.IsActive(features.RelaxPostExecMinBalanceCheck)
@@ -1386,7 +1385,7 @@ func CalculateRewardsFromShards(
 						adjustRent = delegation.StakeLamports > available
 					}
 					if removeInactiveStakes || adjustRent {
-						status := delegation.StakeActivatingAndDeactivatingV2(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
+						status := activation.Status(delegation, rewardedEpoch, stakeHistory)
 						if status.Effective == 0 && status.Activating == 0 {
 							if removeInactiveStakes {
 								continue
@@ -1405,7 +1404,7 @@ func CalculateRewardsFromShards(
 
 					pcs := calculateStakePointsAndCreditsPrepared(
 						stakeHistory, delegation, rec.CreditsObserved, pv,
-						newWarmupCooldownRateEpoch, rewardedEpoch, mode,
+						activation, rewardedEpoch, mode,
 					)
 					if pcs.Points.Eq(zero128) {
 						localZeroPoints++

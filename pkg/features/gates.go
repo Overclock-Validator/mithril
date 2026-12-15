@@ -109,6 +109,7 @@ var AltBn128LittleEndian = newGate("AltBn128LittleEndian", "bn2oPgpkzQPT3tohMaAs
 var EnableAltBn128G2Syscalls = newGate("EnableAltBn128G2Syscalls", "bn1hKNURMGQaQoEVxahcEAcqiX3NwRs6hgKKNSLeKxH")
 var EnableBls12_381Syscall = newGate("EnableBls12_381Syscall", "b1sgUiJ3qu7hYm3tNDyyqZNQd6gLGJmJppnLNa93PCQ")
 var UpgradeBpfStakeProgramToV5 = newGate("UpgradeBpfStakeProgramToV5", "STk5Xj8hdAx3sTzmtJ3QysKkq6X2A3yj73JtxttiRyk")
+var UpgradeBpfStakeProgramToV5_1 = newGate("UpgradeBpfStakeProgramToV5_1", "s51VGwCAgebo2745DSUris72RavoLkXGUmVJosESCXr")
 var DelayCommissionUpdates = newGate("DelayCommissionUpdates", "76dHtohc2s5dR3ahJyBxs7eJJVipFkaPdih9CLgTTb4B")
 var ValidateChainedBlockId = newGate("ValidateChainedBlockId", "vcmrbYbiMVKaq1snKP6eCacNDcr6qZvpCNUjmk6gxvZ")
 var DiscardUnexpectedDataCompleteShreds = newGate("DiscardUnexpectedDataCompleteShreds", "dcomRRWHXP1FVWPqi9Mm4oxJhF4ehC795SvAtUdA9os")
@@ -145,5 +146,5 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	VoteStateV4, BlsPubkeyManagementInVoteAccount, CommissionRateInBasisPoints, CustomCommissionCollector, BlockRevenueSharing, VoteAccountInitializeV2,
 	RelaxProgramdataAccountCheckMigration, ReplaceSplTokenWithPToken, CreateAccountAllowPrefund,
 	RemoveSimpleVoteFromCostModel, DisableZkElgamalProofProgram, ReenableZkElgamalProofProgram, AltBn128LittleEndian, EnableAltBn128G2Syscalls,
-	EnableBls12_381Syscall, UpgradeBpfStakeProgramToV5, DelayCommissionUpdates, ValidateChainedBlockId, DiscardUnexpectedDataCompleteShreds, LoaderV3MinimumExtendProgramSize,
+	EnableBls12_381Syscall, UpgradeBpfStakeProgramToV5, UpgradeBpfStakeProgramToV5_1, DelayCommissionUpdates, ValidateChainedBlockId, DiscardUnexpectedDataCompleteShreds, LoaderV3MinimumExtendProgramSize,
 	LoaderV3ProgramDataSizeFloor, LoaderV3SetProgramDataToELFLength, EnableSha512Syscall, EnforceFixedFECSet, EnforceCorrectProofSize, RemoveInactiveStakes, RequireStaticNonceAccount}

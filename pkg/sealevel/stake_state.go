@@ -487,6 +487,29 @@ func (delegation *Delegation) StakeActivatingAndDeactivatingV2(targetEpoch uint6
 	return delegation.stakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch, integerStakeChangeAllowance)
 }
 
+// StakeActivationParams selects the arithmetic once per bank. SIMD-0391
+// applies to every epoch the bank queries, including past reward credits.
+// The separate rate change still depends on the epoch of each warmup or
+// cooldown step. See Agave v4.2.0 runtime/src/stake_delegation.rs.
+type StakeActivationParams struct {
+	fixedPoint   bool
+	newRateEpoch *uint64
+}
+
+func NewStakeActivationParams(f *features.Features, newRateEpoch *uint64) StakeActivationParams {
+	return StakeActivationParams{
+		fixedPoint:   f.IsActive(features.UpgradeBpfStakeProgramToV5_1),
+		newRateEpoch: newRateEpoch,
+	}
+}
+
+func (p StakeActivationParams) Status(d *Delegation, epoch uint64, history *SysvarStakeHistory) StakeHistoryEntry {
+	if p.fixedPoint {
+		return d.StakeActivatingAndDeactivatingV2(epoch, history, p.newRateEpoch)
+	}
+	return d.StakeActivatingAndDeactivating(epoch, history, p.newRateEpoch)
+}
+
 func (delegation *Delegation) stakeActivatingAndDeactivating(targetEpoch uint64, stakeHistory *SysvarStakeHistory, newRateActivationEpoch *uint64, allowance stakeChangeAllowance) StakeHistoryEntry {
 	effectiveStake, activatingStake := delegation.stakeAndActivating(targetEpoch, stakeHistory, newRateActivationEpoch, allowance)
 
