@@ -276,7 +276,9 @@ func TestInflationRewardRecordsUseCalculationTimeCommission(t *testing.T) {
 			require.Zero(t, burned)
 			wantStakingAmount, wantRecords := uint64(1_000)-tc.wantVotingRewards, 2
 			if tc.disabledInflation {
-				wantStakingAmount, wantRecords = 0, 0
+				// Agave returns a successful zero split for a forced credit
+				// update. update_reward_commissions retains its voting record.
+				wantStakingAmount, wantRecords = 0, 1
 			} else if wantStakingAmount == 0 {
 				wantRecords = 1
 			}
@@ -294,6 +296,12 @@ func TestInflationRewardRecordsUseCalculationTimeCommission(t *testing.T) {
 			require.NoError(t, replaceInflationRewardRecords(block, voting, voteParents, rpc.RewardTypeVoting, calculated.VoteCommissions))
 			require.NoError(t, replaceInflationRewardRecords(block, staking, stakeParents, rpc.RewardTypeStaking, stakeCommissions))
 			require.Len(t, block.Rewards, wantRecords)
+			if tc.disabledInflation {
+				require.Equal(t, collector, block.Rewards[0].Pubkey)
+				require.Equal(t, rpc.RewardTypeVoting, block.Rewards[0].RewardType)
+				require.Zero(t, block.Rewards[0].Lamports)
+				require.Equal(t, uint64(1_000), block.Rewards[0].PostBalance)
+			}
 			for _, reward := range block.Rewards {
 				require.Equal(t, tc.wantCommission, reward.Commission, "reward type %s", reward.RewardType)
 			}

@@ -35,6 +35,11 @@ type programMigration struct {
 	lamportsToFund uint64
 }
 
+type rentActivation struct {
+	slot uint64
+	rent sealevel.SysvarRent
+}
+
 func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx, slot uint64, startOfEpoch bool) (*features.Features, []*accounts.Account, []*accounts.Account) {
 	parentAccts := make([]*accounts.Account, 0)
 	modifiedAccts := make([]*accounts.Account, 0)
@@ -140,6 +145,9 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		}
 	}
 	if !deprecateThreshold && len(activatedRates) == 0 {
+		if replayCtx != nil {
+			replayCtx.activatedRent = nil
+		}
 		return nil, nil, nil
 	}
 
@@ -171,6 +179,10 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		}
 	}
 
+	// Keep the child bank's value independent of the legacy global cache.
+	if replayCtx != nil {
+		replayCtx.activatedRent = &rentActivation{slot: slot, rent: rentSysvar}
+	}
 	sealevel.SysvarCache.Rent.Sysvar = &rentSysvar
 	sealevel.SysvarCache.Rent.Acct = rentAcct
 

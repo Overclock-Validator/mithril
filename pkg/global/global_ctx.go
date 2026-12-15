@@ -43,11 +43,15 @@ type GlobalCtx struct {
 	leaderSchedules            map[uint64]*leaderschedule.LeaderSchedule
 	calcUnixTimeForClockSysvar bool
 	manageLeaderSchedule       bool
-	pendingStakeMutex          sync.Mutex // Protects pendingNewStakePubkeys
-	voteCacheMutex             sync.RWMutex
-	slotsConfirmedMutex        sync.Mutex
-	leaderScheduleMutex        sync.RWMutex
-	mu                         sync.Mutex
+	// Serialize file reads, appends, and atomic replacement. Acquire this
+	// lock before pendingStakeMutex. Enqueuing a hint only needs the latter.
+	stakeIndexFileMutex  sync.Mutex
+	stakeIndexGeneration uint64 // guarded by stakeIndexFileMutex
+	pendingStakeMutex    sync.Mutex
+	voteCacheMutex       sync.RWMutex
+	slotsConfirmedMutex  sync.Mutex
+	leaderScheduleMutex  sync.RWMutex
+	mu                   sync.Mutex
 }
 
 var instance = GlobalCtx{epochStakes: epochstakes.NewEpochStakesCache()}
@@ -496,6 +500,9 @@ func FlushPendingStakePubkeys(accountsDbDir string) (int, error) {
 // Each pubkey is appended once per flush, retaining its latest available
 // location hint from an eligible slot. Returns the number of entries flushed.
 func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, committed ...solana.PublicKey) (int, error) {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
+
 	instance.pendingStakeMutex.Lock()
 	var pending []accountsdb.StakeIndexEntry
 	seen := make(map[solana.PublicKey]int, len(committed))
@@ -533,12 +540,13 @@ func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, commi
 		instance.pendingStakeMutex.Unlock()
 		return 0, nil
 	}
+	instance.stakeIndexGeneration++   // invalidate any in-progress compaction
 	instance.cachedStakeEntries = nil // file is changing, invalidate cache
 	instance.pendingStakeMutex.Unlock()
 
-	// Append to index file (don't hold lock during I/O)
+	// Append without blocking the enqueue path on disk I/O.
 	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
-	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return 0, fmt.Errorf("opening stake pubkey index for append: %w", err)
 	}
@@ -549,12 +557,31 @@ func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, commi
 	if err != nil {
 		return 0, fmt.Errorf("stat stake pubkey index: %w", err)
 	}
+	recordSize := accountsdb.StakeIndexRecordSize
 	if info.Size() == 0 {
 		var header [8]byte
 		copy(header[0:4], accountsdb.StakeIndexMagic[:])
 		binary.LittleEndian.PutUint32(header[4:8], accountsdb.StakeIndexVersion)
 		if _, err := f.Write(header[:]); err != nil {
 			return 0, fmt.Errorf("writing stake index header: %w", err)
+		}
+	} else {
+		// Headerless V1 files contain only 32-byte keys. Appending 48-byte
+		// records can silently shift every second key on the next restart.
+		// Keep the existing width until compaction rewrites the file as V2.
+		var header [8]byte
+		if _, err := f.ReadAt(header[:], 0); err != nil {
+			return 0, fmt.Errorf("read stake index header: %w", err)
+		}
+		if string(header[:4]) == string(accountsdb.StakeIndexMagic[:]) {
+			if binary.LittleEndian.Uint32(header[4:]) != accountsdb.StakeIndexVersion || (info.Size()-8)%accountsdb.StakeIndexRecordSize != 0 {
+				return 0, fmt.Errorf("invalid V2 stake index header or record length")
+			}
+		} else {
+			recordSize = len(solana.PublicKey{})
+			if info.Size()%int64(recordSize) != 0 {
+				return 0, fmt.Errorf("invalid V1 stake index record length")
+			}
 		}
 	}
 
@@ -563,7 +590,7 @@ func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, commi
 		copy(record[0:32], e.Pubkey[:])
 		binary.LittleEndian.PutUint64(record[32:40], e.FileId)
 		binary.LittleEndian.PutUint64(record[40:48], e.Offset)
-		if _, err := f.Write(record[:]); err != nil {
+		if _, err := f.Write(record[:recordSize]); err != nil {
 			return 0, fmt.Errorf("writing stake index entry: %w", err)
 		}
 	}
@@ -585,6 +612,9 @@ func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, commi
 // LoadStakePubkeyIndex reads the file. The cache is not keyed by directory;
 // tests that load indexes from different directories reset it.
 func ResetStakePubkeyIndexCache() {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
+	instance.stakeIndexGeneration++
 	instance.pendingStakeMutex.Lock()
 	instance.cachedStakeEntries = nil
 	instance.pendingStakeMutex.Unlock()
@@ -608,41 +638,70 @@ const compactThreshold = 1000
 func NeedsStakePubkeyIndexCompaction() bool {
 	instance.pendingStakeMutex.Lock()
 	defer instance.pendingStakeMutex.Unlock()
-	return instance.entriesFlushedSinceCompact >= compactThreshold && len(instance.cachedStakeEntries) > 0
+	return instance.entriesFlushedSinceCompact >= compactThreshold
 }
 
-// CompactStakePubkeyIndex rewrites the index file from the cached deduplicated entries.
-// Only triggers when at least compactThreshold entries have been appended since last compaction.
-// Should be called at epoch boundary when the cache is already populated.
+// CompactStakePubkeyIndex replaces the enumeration index with a deduplicated
+// generation. Cache-backed epoch transitions need not have loaded this file.
 func CompactStakePubkeyIndex(accountsDbDir string) error {
-	instance.pendingStakeMutex.Lock()
-	flushed := instance.entriesFlushedSinceCompact
-	cached := instance.cachedStakeEntries
-	instance.pendingStakeMutex.Unlock()
+	return compactStakePubkeyIndex(accountsDbDir, accountsdb.WriteStakePubkeyIndex)
+}
 
-	if flushed < compactThreshold {
-		return nil // Not enough new entries to justify rewrite
+func compactStakePubkeyIndex(accountsDbDir string, writeIndex func(string, []accountsdb.StakeIndexEntry) error) error {
+	instance.stakeIndexFileMutex.Lock()
+	if !NeedsStakePubkeyIndexCompaction() {
+		instance.stakeIndexFileMutex.Unlock()
+		return nil
+	}
+	generation := instance.stakeIndexGeneration
+	cached, err := loadStakePubkeyIndexLocked(accountsDbDir)
+	instance.stakeIndexFileMutex.Unlock()
+	if err != nil {
+		return fmt.Errorf("load stake index for compaction: %w", err)
 	}
 
-	if cached == nil || len(cached) == 0 {
-		return nil // Nothing to compact
+	// Keep the slow rewrite outside the lock. A fold may append and fsync
+	// during this phase. In that case the temporary image is obsolete.
+	tmp, err := os.CreateTemp(accountsDbDir, StakePubkeyIndexFileName+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create compacted stake index: %w", err)
 	}
-
-	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
-	tmpPath := indexPath + ".tmp"
-	if err := accountsdb.WriteStakePubkeyIndex(tmpPath, cached); err != nil {
-		_ = os.Remove(tmpPath)
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := writeIndex(tmpPath, cached); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("compacting stake pubkey index: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync compacted stake index: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close compacted stake index: %w", err)
+	}
+
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
+	if instance.stakeIndexGeneration != generation {
+		return nil // leave the counter intact so a later boundary retries
+	}
+	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
 	if err := os.Rename(tmpPath, indexPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("renaming compacted stake pubkey index: %w", err)
+	}
+	instance.stakeIndexGeneration++
+	dir, err := os.Open(accountsDbDir)
+	if err != nil {
+		return fmt.Errorf("open stake index directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync stake index directory: %w", err)
 	}
 
 	instance.pendingStakeMutex.Lock()
 	instance.entriesFlushedSinceCompact = 0
 	instance.pendingStakeMutex.Unlock()
-
 	mlog.Log.Infof("compacted stake pubkey index: %d entries", len(cached))
 	return nil
 }
@@ -654,6 +713,13 @@ func CompactStakePubkeyIndex(accountsDbDir string) error {
 // Legacy format: 32-byte pubkeys with no location hints (FileId=0, Offset=0).
 // Current format: 8-byte header ("STKI" + version) + 48-byte records (pubkey + fileId + offset).
 func LoadStakePubkeyIndex(accountsDbDir string) ([]accountsdb.StakeIndexEntry, error) {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
+	return loadStakePubkeyIndexLocked(accountsDbDir)
+}
+
+// Caller holds stakeIndexFileMutex through cache publication.
+func loadStakePubkeyIndexLocked(accountsDbDir string) ([]accountsdb.StakeIndexEntry, error) {
 	instance.pendingStakeMutex.Lock()
 	if instance.cachedStakeEntries != nil {
 		cached := instance.cachedStakeEntries
@@ -774,6 +840,20 @@ func StreamStakeAccountsContext(
 	slot uint64,
 	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved uint64),
 ) (int, error) {
+	return StreamStakeAccountsWithMeta(ctx, acctsDb, slot,
+		func(key solana.PublicKey, d *sealevel.Delegation, credits, _, _ uint64) {
+			fn(key, d, credits)
+		})
+}
+
+// StreamStakeAccountsWithMeta passes the balance and data length from the same
+// account version as the delegation. Rent adjustments depend on both values.
+func StreamStakeAccountsWithMeta(
+	ctx context.Context,
+	acctsDb *accountsdb.AccountsDb,
+	slot uint64,
+	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved, accountLamports, dataLen uint64),
+) (int, error) {
 	// Load stake entries from index file (already deduplicated).
 	acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 	stakeEntries, err := LoadStakePubkeyIndex(acctsDbDir)
@@ -817,7 +897,7 @@ func StreamStakeAccountsContext(
 	stakeOwner := solana.PublicKey(a.StakeProgramAddr)
 
 	scanStats, err := acctsDb.ScanAccountsByPubkeysNoCache(ctx, pks, &stakeOwner,
-		func(pk, _ solana.PublicKey, _ uint64, data []byte, _, _ uint64) {
+		func(pk, _ solana.PublicKey, lamports uint64, data []byte, _, _ uint64) {
 			delegation, creditsObserved, isStake, decodeErr := sealevel.UnmarshalStakeDelegation(data)
 			if decodeErr != nil {
 				unmarshalErrors.Add(1)
@@ -827,7 +907,7 @@ func StreamStakeAccountsContext(
 				statusNotStake.Add(1)
 				return
 			}
-			fn(pk, &delegation, creditsObserved)
+			fn(pk, &delegation, creditsObserved, lamports, uint64(len(data)))
 			processedCount.Add(1)
 		})
 	if err != nil {

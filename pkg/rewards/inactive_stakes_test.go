@@ -128,16 +128,16 @@ func TestRemoveInactiveStakesFromPartitionedRewards(t *testing.T) {
 	source := func(visit StakeAccountVisitor) (int, error) {
 		stake := sealevel.Delegation{VoterPubkey: vote, StakeLamports: 100, ActivationEpoch: math.MaxUint64, DeactivationEpoch: math.MaxUint64}
 		for i := 0; i < 2046; i++ {
-			visit(solana.PublicKey{100, byte(i >> 8), byte(i)}, &stake, 0)
+			visit(solana.PublicKey{100, byte(i >> 8), byte(i)}, &stake, 0, 3_000_100, 200)
 		}
 		stake.ActivationEpoch = rewardedEpoch
-		visit(activating, &stake, 0)
+		visit(activating, &stake, 0, 3_000_100, 200)
 		stake.ActivationEpoch, stake.DeactivationEpoch = rewardedEpoch-3, rewardedEpoch
-		visit(cooling, &stake, 0)
+		visit(cooling, &stake, 0, 3_000_100, 200)
 		stake.DeactivationEpoch = rewardedEpoch - 1
-		visit(cooled, &stake, 1_000_001)
+		visit(cooled, &stake, 1_000_001, 3_000_100, 200)
 		stake.ActivationEpoch, stake.DeactivationEpoch = rewardedEpoch, rewardedEpoch
-		visit(neverEffective, &stake, 0)
+		visit(neverEffective, &stake, 0, 3_000_100, 200)
 		return 2050, nil
 	}
 

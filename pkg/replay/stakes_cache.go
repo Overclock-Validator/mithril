@@ -27,16 +27,17 @@ const stakesCacheShards = 64
 
 var verifyEpochStakesCache = os.Getenv("MITHRIL_VERIFY_STAKES_CACHE") == "1"
 
-// cachedStakeEntry holds one live delegated stake account in 48 pointer-free
-// bytes so Go's GC marks the shard maps noscan (0 ms GC mark pause).
+// cachedStakeEntry holds one live delegated stake account in 56 pointer-free
+// bytes. The data length fits in 32 bits under Solana's 10 MiB account limit.
 type cachedStakeEntry struct {
 	StakeLamports      uint64
 	ActivationEpoch    uint64
 	DeactivationEpoch  uint64
 	WarmupCooldownBits uint64 // math.Float64bits(WarmupCooldownRate)
 	CreditsObserved    uint64
+	AccountLamports    uint64
 	VoterIdx           uint32
-	_                  uint32
+	DataLen            uint32
 }
 
 type stakePendingDelta struct {
@@ -132,14 +133,16 @@ func (c *StakesCache) votersSnapshot() []solana.PublicKey {
 	return out
 }
 
-func (c *StakesCache) encodeEntry(del *sealevel.Delegation, creditsObserved uint64) cachedStakeEntry {
+func (c *StakesCache) encodeEntry(del *sealevel.Delegation, creditsObserved, lamports, dataLen uint64) cachedStakeEntry {
 	return cachedStakeEntry{
 		StakeLamports:      del.StakeLamports,
 		ActivationEpoch:    del.ActivationEpoch,
 		DeactivationEpoch:  del.DeactivationEpoch,
 		WarmupCooldownBits: math.Float64bits(del.WarmupCooldownRate),
 		CreditsObserved:    creditsObserved,
+		AccountLamports:    lamports,
 		VoterIdx:           c.internVoter(del.VoterPubkey),
+		DataLen:            uint32(dataLen),
 	}
 }
 
@@ -154,6 +157,8 @@ func decodeCachedStakeEntry(pk solana.PublicKey, e cachedStakeEntry, voters []so
 			WarmupCooldownRate: math.Float64frombits(e.WarmupCooldownBits),
 		},
 		CreditsObserved: e.CreditsObserved,
+		AccountLamports: e.AccountLamports,
+		DataLen:         uint64(e.DataLen),
 	}
 }
 
@@ -177,9 +182,9 @@ func StartStakesCacheHydration(parent context.Context, acctsDb *accountsdb.Accou
 		start := time.Now()
 		var shardLocks [stakesCacheShards]sync.Mutex
 
-		count, err := global.StreamStakeAccountsContext(ctx, acctsDb, 0,
-			func(pk solana.PublicKey, del *sealevel.Delegation, creditsObs uint64) {
-				entry := c.encodeEntry(del, creditsObs)
+		count, err := global.StreamStakeAccountsWithMeta(ctx, acctsDb, 0,
+			func(pk solana.PublicKey, del *sealevel.Delegation, creditsObs, lamports, dataLen uint64) {
+				entry := c.encodeEntry(del, creditsObs, lamports, dataLen)
 				s := stakesShardIndex(pk)
 				shardLocks[s].Lock()
 				c.shards[s][pk] = entry
@@ -228,12 +233,12 @@ func (c *StakesCache) Close() {
 // (closures, de-delegations, owner reassignments) performed by slot into
 // pending[slot]. Safe to call concurrently with background hydration.
 func (c *StakesCache) RecordSlot(slot uint64, slotCtx *sealevel.SlotCtx, modified []*accounts.Account) {
-	if c == nil || c.broken.Load() || len(modified) == 0 {
+	if c == nil || c.broken.Load() {
 		return
 	}
 
 	var slotDeltas map[solana.PublicKey]stakePendingDelta
-	var seen map[solana.PublicKey]struct{}
+	seen := make(map[solana.PublicKey]struct{}, len(modified))
 	record := func(pk solana.PublicKey, delta stakePendingDelta) {
 		if slotDeltas == nil {
 			slotDeltas = make(map[solana.PublicKey]stakePendingDelta, 8)
@@ -249,32 +254,32 @@ func (c *StakesCache) RecordSlot(slot uint64, slotCtx *sealevel.SlotCtx, modifie
 			continue
 		}
 		pk := acct.Key
+		// Mark the final image before any filter. A final non-stake image
+		// must suppress earlier stake writes even for a non-stake parent.
+		if _, dup := seen[pk]; dup {
+			continue
+		}
+		seen[pk] = struct{}{}
+
 		isStakeOwner := acct.Owner == a.StakeProgramAddr
 		if !isStakeOwner {
 			// A non-stake-owned write can only remove a cached stake if its
 			// pre-slot parent was owned by StakeProgram (or parent is unknown).
 			if slotCtx != nil && slotCtx.ParentAccts != nil {
 				parent, err := slotCtx.GetParentAccount(pk)
-				if err == nil && parent != nil && parent.Owner != a.StakeProgramAddr {
+				// A zero-lamport placeholder does not prove the old owner.
+				if err == nil && parent != nil && parent.Lamports > 0 && parent.Owner != a.StakeProgramAddr {
 					continue
 				}
 			}
 		}
-
-		if seen == nil {
-			seen = make(map[solana.PublicKey]struct{}, 8)
-		}
-		if _, dup := seen[pk]; dup {
-			continue
-		}
-		seen[pk] = struct{}{}
 
 		if isStakeOwner && acct.Lamports > 0 {
 			del, credits, isStake, err := sealevel.UnmarshalStakeDelegation(acct.Data)
 			if err == nil && isStake {
 				record(pk, stakePendingDelta{
 					present: true,
-					entry:   c.encodeEntry(&del, credits),
+					entry:   c.encodeEntry(&del, credits, acct.Lamports, uint64(len(acct.Data))),
 				})
 				continue
 			}
@@ -301,6 +306,10 @@ func (c *StakesCache) CommitThrough(through uint64) {
 		return
 	}
 
+	// Use the same lock order as SnapshotShards. Pending changes must
+	// remain visible until the committed shard images replace them.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.pendingMu.Lock()
 	var slots []uint64
 	for slot := range c.pending {
@@ -320,7 +329,6 @@ func (c *StakesCache) CommitThrough(through uint64) {
 	}
 	c.pendingMu.Unlock()
 
-	c.mu.Lock()
 	for _, deltas := range toApply {
 		for pk, d := range deltas {
 			s := stakesShardIndex(pk)
@@ -331,7 +339,6 @@ func (c *StakesCache) CommitThrough(through uint64) {
 			}
 		}
 	}
-	c.mu.Unlock()
 }
 
 // DropFrom discards pending deltas for all unwound slots >= fromSlot.
@@ -583,12 +590,14 @@ func scanStakesFromShards(
 func collectShardsFromDB(acctsDb *accountsdb.AccountsDb, slot uint64) ([][]rewards.StakeDelegationRecord, error) {
 	shards := make([][]rewards.StakeDelegationRecord, stakesCacheShards)
 	var locks [stakesCacheShards]sync.Mutex
-	_, err := global.StreamStakeAccounts(acctsDb, slot,
-		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs uint64) {
+	_, err := global.StreamStakeAccountsWithMeta(context.Background(), acctsDb, slot,
+		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs, lamports, dataLen uint64) {
 			rec := rewards.StakeDelegationRecord{
 				Pubkey:          pk,
 				Delegation:      *delegation,
 				CreditsObserved: creditsObs,
+				AccountLamports: lamports,
+				DataLen:         dataLen,
 			}
 			s := stakesShardIndex(pk)
 			locks[s].Lock()
@@ -624,4 +633,44 @@ func diffBoundaryStakeScanResult(got, want *BoundaryStakeScanResult) string {
 		return fmt.Sprintf("RewardEpochEffectiveStakes mismatch: cache=%d entries db=%d entries", len(got.RewardEpochEffectiveStakes), len(want.RewardEpochEffectiveStakes))
 	}
 	return ""
+}
+
+// verifyStakeRecords checks every reward input, even when stake totals match.
+// Shard iteration order is arbitrary. Bound scratch memory to one shard.
+func verifyStakeRecords(got, want [][]rewards.StakeDelegationRecord) error {
+	if len(got) != stakesCacheShards || len(want) != stakesCacheShards {
+		return fmt.Errorf("invalid stake shard count: cache=%d db=%d", len(got), len(want))
+	}
+	for i, shard := range want {
+		if len(got[i]) != len(shard) {
+			return fmt.Errorf("shard %d length mismatch: cache=%d db=%d", i, len(got[i]), len(shard))
+		}
+		byKey := make(map[solana.PublicKey]int, len(shard))
+		for j := range shard {
+			key := shard[j].Pubkey
+			if _, dup := byKey[key]; dup || stakesShardIndex(key) != i {
+				return fmt.Errorf("duplicate or misplaced indexed stake %s", key)
+			}
+			byKey[key] = j
+		}
+		for _, rec := range got[i] {
+			j, ok := byKey[rec.Pubkey]
+			if !ok {
+				return fmt.Errorf("unexpected or repeated cached stake %s", rec.Pubkey)
+			}
+			delete(byKey, rec.Pubkey)
+			expected := shard[j]
+			if rec.AccountLamports != expected.AccountLamports || rec.DataLen != expected.DataLen {
+				return fmt.Errorf("balance or data length mismatch for stake %s", rec.Pubkey)
+			}
+			d, e := rec.Delegation, expected.Delegation
+			if d.VoterPubkey != e.VoterPubkey || d.StakeLamports != e.StakeLamports ||
+				d.ActivationEpoch != e.ActivationEpoch || d.DeactivationEpoch != e.DeactivationEpoch ||
+				math.Float64bits(d.WarmupCooldownRate) != math.Float64bits(e.WarmupCooldownRate) ||
+				rec.CreditsObserved != expected.CreditsObserved {
+				return fmt.Errorf("delegation or credits mismatch for stake %s", rec.Pubkey)
+			}
+		}
+	}
+	return nil
 }

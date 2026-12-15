@@ -266,7 +266,7 @@ func BenchmarkEpochBoundaryStakesCacheInMemory(b *testing.B) {
 				creditsObs = uint64(50) * 400_000
 			}
 			s := stakesShardIndex(pk)
-			cache.shards[s][pk] = cache.encodeEntry(&d, creditsObs)
+			cache.shards[s][pk] = cache.encodeEntry(&d, creditsObs, d.StakeLamports+3_000_000, 200)
 		}
 
 		f := &features.Features{}

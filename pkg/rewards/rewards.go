@@ -2,6 +2,7 @@ package rewards
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -295,6 +296,14 @@ func validExternalVotingCollector(key solana.PublicKey, acct *accounts.Account, 
 	return config.Rent.IsExempt(acct.Lamports, uint64(len(acct.Data))) || (relax && before != 0)
 }
 
+// Record a panic inside the task, before wg.Done. The pool's own panic handler
+// runs after the task has returned, when the caller may already be using the totals.
+func recoverRewardPanic(recordFailure func(error), kind string, key solana.PublicKey, slot uint64) {
+	if cause := recover(); cause != nil {
+		recordFailure(fmt.Errorf("%s reward worker for %s at slot %d panicked: %v", kind, key, slot, cause))
+	}
+}
+
 func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards map[solana.PublicKey]*atomic.Uint64, slot uint64, loader RewardAccountLoader, configs ...VotingRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64) {
 	if len(configs) > 1 {
 		panic("voting reward distribution accepts one bank configuration")
@@ -315,10 +324,11 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
 
 	size := runtime.GOMAXPROCS(0) * 2
-	workerPool, _ := ants.NewPoolWithFunc(size, func(i interface{}) {
+	workerPool, err := ants.NewPoolWithFunc(size, func(i interface{}) {
 		defer wg.Done()
 
 		r := i.(idxAndRewardNew)
+		defer recoverRewardPanic(recordFailure, "voting", r.voterPk, slot)
 		reward := r.reward
 		voterPk := r.voterPk
 		idx := r.idx
@@ -383,6 +393,9 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 			recordFailure(fmt.Errorf("overflow in accumulating voting rewards in slot %d", slot))
 		}
 	})
+	if err != nil {
+		panic(fmt.Errorf("start voting reward workers: %w", err))
+	}
 
 	var idx int
 	for votePk, reward := range validatorRewards {
@@ -431,6 +444,8 @@ type StakeDelegationRecord struct {
 	Pubkey          solana.PublicKey
 	Delegation      sealevel.Delegation
 	CreditsObserved uint64
+	AccountLamports uint64
+	DataLen         uint64
 }
 
 // PartitionRewardRecord is a compact, pointer-free staking reward record held
@@ -495,13 +510,14 @@ func DistributeStakingRewardsFromRecords(acctsDb *accountsdb.AccountsDb, records
 		for i := range records {
 			keys[i] = records[i].StakePubkey
 		}
+		// The loader runs on the caller before any distribution worker starts.
 		var batchErr error
 		preloaded, batchErr = config.BatchLoader(keys)
 		if batchErr != nil {
-			panic(fmt.Sprintf("spool distribution: batch load %d accounts in slot %d failed: %v", len(keys), currentSlot, batchErr))
+			panic(fmt.Errorf("spool distribution: batch load %d accounts in slot %d failed: %w", len(keys), currentSlot, batchErr))
 		}
 		if len(preloaded) != len(records) {
-			panic(fmt.Sprintf("spool distribution: batch load returned %d accounts for %d records in slot %d", len(preloaded), len(records), currentSlot))
+			panic(fmt.Errorf("spool distribution: batch load returned %d accounts for %d records in slot %d", len(preloaded), len(records), currentSlot))
 		}
 	}
 
@@ -509,23 +525,20 @@ func DistributeStakingRewardsFromRecords(acctsDb *accountsdb.AccountsDb, records
 	parentAccts := make([]*accounts.Account, len(records))
 	var distributedLamports atomic.Uint64
 	var burnedLamports atomic.Uint64
+	var failure error
+	var failureOnce sync.Once
+	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
 
 	processIdx := func(idx int) {
 		rec := &records[idx]
+		defer recoverRewardPanic(recordFailure, "staking", rec.StakePubkey, currentSlot)
 
-		// Per-record failures burn rewards instead of panicking, matching Agave
-		// distribution.rs:282-294 and Firedancer fd_rewards.c:958-968.
-		// Burned rewards advance the EpochRewards sysvar but do NOT increase
-		// capitalization.
+		// Missing or invalid recipients consume the reward budget without
+		// increasing capitalization. Storage and worker failures stop the bank.
 
 		var stakeAcct *accounts.Account
 		if preloaded != nil {
 			stakeAcct = preloaded[idx]
-			if stakeAcct == nil || (stakeAcct.Lamports == 0 && stakeAcct.Owner == a.SystemProgramAddr && len(stakeAcct.Data) == 0) {
-				mlog.Log.Warnf("spool distribution: account %s not found in slot %d, %d lamports burned", rec.StakePubkey, currentSlot, rec.RewardLamports)
-				burnedLamports.Add(rec.RewardLamports)
-				return
-			}
 		} else {
 			var err error
 			stakeAcct, err = loadRewardAccount(acctsDb, currentSlot, loader, rec.StakePubkey)
@@ -537,8 +550,16 @@ func DistributeStakingRewardsFromRecords(acctsDb *accountsdb.AccountsDb, records
 					return
 				}
 				// Storage/IO error — hard fail, do not burn
-				panic(fmt.Sprintf("spool distribution: GetAccount failed for %s in slot %d: %v", rec.StakePubkey, currentSlot, err))
+				recordFailure(fmt.Errorf("load reward stake %s at slot %d: %w", rec.StakePubkey, currentSlot, err))
+				return
 			}
+		}
+		// A closed or reassigned account may still contain valid stake bytes.
+		// Match live stake eligibility for both batch and scalar reads.
+		if stakeAcct == nil || stakeAcct.Lamports == 0 || stakeAcct.Owner != a.StakeProgramAddr {
+			mlog.Log.Warnf("spool distribution: no live stake account %s at slot %d, %d lamports burned", rec.StakePubkey, currentSlot, rec.RewardLamports)
+			burnedLamports.Add(rec.RewardLamports)
+			return
 		}
 		// See DistributeVotingRewards: the speculative parent is immutable.
 		stakeAcct = stakeAcct.Clone()
@@ -622,18 +643,30 @@ func DistributeStakingRewardsFromRecords(acctsDb *accountsdb.AccountsDb, records
 		}
 	} else {
 		var wg sync.WaitGroup
-		workerPool, _ := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
+		workerPool, err := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
 			defer wg.Done()
 			processIdx(i.(int))
 		})
+		if err != nil {
+			panic(fmt.Errorf("start stake reward workers: %w", err))
+		}
 		for idx := range records {
 			wg.Add(1)
-			workerPool.Invoke(idx)
+			if err := workerPool.Invoke(idx); err != nil {
+				wg.Done()
+				recordFailure(fmt.Errorf("schedule stake reward at slot %d: %w", currentSlot, err))
+				break
+			}
 		}
 		wg.Wait()
 		workerPool.Release()
 	}
 
+	// ants recovers panics inside workers. Surface failures on the calling
+	// goroutine after all workers join, as in DistributeVotingRewards.
+	if failure != nil {
+		panic(failure)
+	}
 	return accts, parentAccts, distributedLamports.Load(), burnedLamports.Load(), stakeCommissions
 }
 
@@ -720,6 +753,9 @@ type CalculatedStakeRewards struct {
 type RewardCalculationMode struct {
 	FullAlpenglow              bool
 	RewardEpochDelegatedStakes map[solana.PublicKey]uint64
+	// BoundaryRent is the distribution bank's rent after feature activation.
+	// Both commission checks and stake adjustment planning use this value.
+	BoundaryRent *sealevel.SysvarRent
 	// InMemory retains the computed partitions in StreamingRewardsResult.Partitions
 	// without writing temporary spool files to disk.
 	InMemory bool
@@ -1016,6 +1052,7 @@ type StreamingRewardsResult struct {
 	SpoolSlot          uint64                    // Slot for spool file naming
 	Partitions         [][]PartitionRewardRecord // Populated with all partitioned reward records
 	TotalPoints        wide.Uint128
+	RewardBudget       uint64 // PointValue.rewards recorded in the EpochRewards sysvar
 	TotalStakerRewards uint64
 	ValidatorRewards   map[solana.PublicKey]*atomic.Uint64
 	// SelfCollectorRewards distinguishes a vote account's own commission from
@@ -1223,6 +1260,41 @@ func shouldForceCreditsOnly(
 		(mode.FullAlpenglow && !pcs.Inactive && pcs.Points.Eq(wide.Uint128{}) && pcs.NewCreditsObserved != creditsObserved)
 }
 
+// Keep only the indices into the immutable input shards through payout
+// calculation. A deferred reward may still require an account write with the
+// original credits. Copying both addresses and both credit counts into every
+// intermediate record would duplicate most of the boundary working set.
+type stakeRewardPoints struct {
+	shard, index int
+	points       wide.Uint128
+	credits      uint64
+	forceCredits bool
+	adjustRent   bool
+}
+
+// A zero return with ok=false defers the reward and leaves credits unchanged.
+// An active delegation can still need a separate rent adjustment in that case.
+func splitStakePoints(points wide.Uint128, value PointValue, commissionBPS uint64, fullAlpenglow bool) (split CommissionSplit, ok bool) {
+	if points.Eq(wide.Uint128{}) {
+		return split, false
+	}
+	amount := points
+	if !fullAlpenglow {
+		if value.Points.Eq(wide.Uint128{}) {
+			return split, false
+		}
+		amount = points.Mul(wide.Uint128FromUint64(value.Rewards)).Div(value.Points)
+	}
+	if !amount.IsUint64() || amount.Uint64() == 0 {
+		return split, false
+	}
+	split = commissionSplitFromBPS(commissionBPS, amount.Uint64(), fullAlpenglow)
+	if !fullAlpenglow && split.IsSplit && (split.VoterPortion == 0 || split.StakerPortion == 0) {
+		return CommissionSplit{}, false
+	}
+	return split, true
+}
+
 // CalculateRewardsFromShards executes all three reward phases in parallel over
 // pre-sharded in-memory stake delegations (e.g. from StakesCache). When
 // mode.InMemory is true, no temporary spool files are created on disk.
@@ -1243,6 +1315,20 @@ func CalculateRewardsFromShards(
 ) (*StreamingRewardsResult, error) {
 	minimum := minimumStakeDelegation(slotCtx)
 	removeInactiveStakes := f.IsActive(features.RemoveInactiveStakes)
+	adjustForRent := f.IsActive(features.RelaxPostExecMinBalanceCheck)
+	var rent sealevel.SysvarRent
+	if adjustForRent {
+		if mode.BoundaryRent != nil {
+			rent = *mode.BoundaryRent
+		} else {
+			// Direct callers may supply a bank with the applicable Rent sysvar.
+			var ok bool
+			rent, ok = slotCtx.BankSysvars().Rent()
+			if !ok {
+				return nil, fmt.Errorf("missing boundary rent for stake rewards at slot %d", slot)
+			}
+		}
+	}
 	preparedVotes := prepareVoteStatesForPoints(voteCache)
 
 	mlog.Log.Infof("Rewards: voteCache has %d entries, minimum stake delegation=%d", len(voteCache), minimum)
@@ -1253,7 +1339,8 @@ func CalculateRewardsFromShards(
 	}
 
 	// ==================== PHASE 1: Parallel points calculation ====================
-	workerPoints := make([][]PointsSpoolRecord, workers)
+	workerPoints := make([][]stakeRewardPoints, workers)
+	workerErrors := make([]error, workers)
 	workerTotalPoints := make([]wide.Uint128, workers)
 	var phase1StakeCount atomic.Int64
 	var phase1BelowMinimum atomic.Int64
@@ -1270,7 +1357,7 @@ func CalculateRewardsFromShards(
 			var localTotalPoints wide.Uint128
 			var localStakeCount, localBelowMin, localNoVote, localZeroPoints int64
 			var localStakeLamports uint64
-			var localPoints []PointsSpoolRecord
+			var localPoints []stakeRewardPoints
 			zero128 := wide.Uint128FromUint64(0)
 
 			for {
@@ -1286,15 +1373,33 @@ func CalculateRewardsFromShards(
 						localBelowMin++
 						continue
 					}
-					if removeInactiveStakes {
+					// Agave delegation_may_need_adjustment and Firedancer
+					// fd_rewards.c also consider accounts with no admitted voter.
+					// Test the balance first to avoid walking history for funded stakes.
+					adjustRent := false
+					if adjustForRent {
+						if rec.AccountLamports == 0 || rec.DataLen < sealevel.StakeStateV2StakeMinSize {
+							workerErrors[workerID] = fmt.Errorf("missing stake account metadata for %s at slot %d", rec.Pubkey, slot)
+							return
+						}
+						available := safemath.SaturatingSubU64(rec.AccountLamports, rent.MinimumBalance(rec.DataLen))
+						adjustRent = delegation.StakeLamports > available
+					}
+					if removeInactiveStakes || adjustRent {
 						status := delegation.StakeActivatingAndDeactivatingV2(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
 						if status.Effective == 0 && status.Activating == 0 {
-							continue
+							if removeInactiveStakes {
+								continue
+							}
+							adjustRent = false
 						}
 					}
 					pv := preparedVotes[delegation.VoterPubkey]
 					if pv == nil {
 						localNoVote++
+						if adjustRent {
+							localPoints = append(localPoints, stakeRewardPoints{shard: idx, index: i, adjustRent: true})
+						}
 						continue
 					}
 
@@ -1313,16 +1418,12 @@ func CalculateRewardsFromShards(
 						pcs, pointValue.Rewards, delegation.ActivationEpoch,
 						rewardedEpoch, rec.CreditsObserved, mode,
 					)
-					if pcs.Points.Eq(zero128) && !forceCredits {
+					if pcs.Points.Eq(zero128) && !forceCredits && !adjustRent {
 						continue
 					}
-					localPoints = append(localPoints, PointsSpoolRecord{
-						StakePubkey:                         rec.Pubkey,
-						VotePubkey:                          delegation.VoterPubkey,
-						Points:                              pcs.Points,
-						NewCreditsObserved:                  pcs.NewCreditsObserved,
-						StakeLamports:                       delegation.StakeLamports,
-						ForceCreditsUpdateWithSkippedReward: forceCredits,
+					localPoints = append(localPoints, stakeRewardPoints{
+						shard: idx, index: i, points: pcs.Points, credits: pcs.NewCreditsObserved,
+						forceCredits: forceCredits, adjustRent: adjustRent,
 					})
 				}
 			}
@@ -1341,18 +1442,21 @@ func CalculateRewardsFromShards(
 	var totalPoints wide.Uint128
 	totalPointsRecords := 0
 	for w := range workers {
+		if workerErrors[w] != nil {
+			return nil, workerErrors[w]
+		}
 		totalPoints = totalPoints.Add(workerTotalPoints[w])
 		totalPointsRecords += len(workerPoints[w])
 	}
 
-	mlog.Log.Infof("Rewards Phase 1: %d stakes (belowMin=%d, noVote=%d, zeroPoints=%d), totalStakeLamports=%d, totalPoints=%s, totalRewards=%d, pointsSpoolRecords=%d",
+	mlog.Log.Infof("Rewards Phase 1: %d stakes (belowMin=%d, noVote=%d, zeroPoints=%d), totalStakeLamports=%d, totalPoints=%s, totalRewards=%d, pointRecords=%d",
 		phase1StakeCount.Load(), phase1BelowMinimum.Load(), phase1NoVoteState.Load(), phase1ZeroPoints.Load(),
 		phase1TotalStakeLamports.Load(), totalPoints.String(), pointValue.Rewards, totalPointsRecords)
 
 	return finishRewardsFromWorkerPoints(
 		acctsDb, slot, voteCache, preparedVotes,
 		PointValue{Rewards: pointValue.Rewards, Points: totalPoints},
-		rewardedEpoch, blockhash, f, epochSchedule, mode, workerPoints,
+		rewardedEpoch, blockhash, f, epochSchedule, mode, shards, workerPoints,
 	)
 }
 
@@ -1367,7 +1471,8 @@ func finishRewardsFromWorkerPoints(
 	f *features.Features,
 	epochSchedule *sealevel.SysvarEpochSchedule,
 	mode RewardCalculationMode,
-	workerPoints [][]PointsSpoolRecord,
+	shards [][]StakeDelegationRecord,
+	workerPoints [][]stakeRewardPoints,
 ) (result *StreamingRewardsResult, resultErr error) {
 	// ==================== PHASE 2: Parallel reward & commission calculation ====================
 	var commissionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions
@@ -1414,9 +1519,9 @@ func finishRewardsFromWorkerPoints(
 	workerStakerRewards := make([]uint64, workers)
 	workerSkippedNil := make([]int64, workers)
 
-	pvRewards128 := wide.Uint128FromUint64(pv.Rewards)
-	zero128 := wide.Uint128FromUint64(0)
-	pvPointsZero := pv.Points.Eq(zero128)
+	// A Tower epoch with no points has no reward plan. Full Alpenglow
+	// uses the vote credits directly and can have only rent adjustments.
+	noTowerPoints := !mode.FullAlpenglow && pv.Points.Eq(wide.Uint128{})
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1424,7 +1529,7 @@ func finishRewardsFromWorkerPoints(
 		go func(workerID int) {
 			defer wg.Done()
 			pts := workerPoints[workerID]
-			if len(pts) == 0 {
+			if len(pts) == 0 || noTowerPoints {
 				return
 			}
 			out := make([]PartitionRewardRecord, 0, len(pts))
@@ -1434,57 +1539,37 @@ func finishRewardsFromWorkerPoints(
 			var localSkipped int64
 
 			for i := range pts {
-				rec := &pts[i]
-				if rec.ForceCreditsUpdateWithSkippedReward {
-					out = append(out, PartitionRewardRecord{
-						StakePubkey:     rec.StakePubkey,
-						VotePubkey:      rec.VotePubkey,
-						StakeLamports:   rec.StakeLamports,
-						CreditsObserved: rec.NewCreditsObserved,
-						RewardLamports:  0,
-					})
-					continue
+				work := &pts[i]
+				stake := &shards[work.shard][work.index]
+				record := PartitionRewardRecord{
+					StakePubkey:     stake.Pubkey,
+					VotePubkey:      stake.Delegation.VoterPubkey,
+					StakeLamports:   stake.Delegation.StakeLamports,
+					CreditsObserved: work.credits,
 				}
-
-				if rec.Points.Eq(zero128) || pvPointsZero {
-					localSkipped++
-					continue
+				pvs := preparedVotes[record.VotePubkey]
+				var splitResult CommissionSplit
+				// A forced credit update is a successful zero-lamport reward.
+				// Retain the real voter's collector, even when its share is zero.
+				payable := work.forceCredits
+				if !payable && pvs != nil {
+					splitResult, payable = splitStakePoints(work.points, pv, pvs.commissionBPS, mode.FullAlpenglow)
 				}
-
-				rewards128 := rec.Points
-				if !mode.FullAlpenglow {
-					rewards128 = rec.Points.Mul(pvRewards128).Div(pv.Points)
+				if !payable {
+					if !work.adjustRent {
+						localSkipped++
+						continue
+					}
+					// Only schedule a rewrite. Recheck the live balance in the
+					// distribution bank in case the stake was topped up meanwhile.
+					record.CreditsObserved = stake.CreditsObserved
 				}
-				if !rewards128.IsUint64() {
-					localSkipped++
-					continue
-				}
-				rewardAmt := rewards128.Uint64()
-				if rewardAmt == 0 {
-					localSkipped++
-					continue
-				}
-
-				pvs := preparedVotes[rec.VotePubkey]
-				if pvs == nil {
-					localSkipped++
-					continue
-				}
-
-				splitResult := commissionSplitFromBPS(pvs.commissionBPS, rewardAmt, mode.FullAlpenglow)
-				if !mode.FullAlpenglow && splitResult.IsSplit && (splitResult.VoterPortion == 0 || splitResult.StakerPortion == 0) {
-					localSkipped++
-					continue
-				}
-
+				record.RewardLamports = splitResult.StakerPortion
+				out = append(out, record)
 				localStakerTotal += splitResult.StakerPortion
-				out = append(out, PartitionRewardRecord{
-					StakePubkey:     rec.StakePubkey,
-					VotePubkey:      rec.VotePubkey,
-					StakeLamports:   rec.StakeLamports,
-					CreditsObserved: rec.NewCreditsObserved,
-					RewardLamports:  splitResult.StakerPortion,
-				})
+				if pvs == nil {
+					continue
+				}
 
 				// Zero commission still produces a vote reward record.
 				collector := pvs.collector
@@ -1644,18 +1729,22 @@ func finishRewardsFromWorkerPoints(
 		}
 	}
 
-	reportedPoints := pv.Points
-	if mode.FullAlpenglow {
+	if noTowerPoints {
+		// Agave calculate_validator_rewards returns None and the bank uses
+		// the default PointValue (zero points and zero rewards).
+		pv = PointValue{}
+	} else if mode.FullAlpenglow {
 		// Agave records zero total_points for a full Alpenglow epoch. The
 		// per-delegation values above are already final lamport rewards.
-		reportedPoints = wide.Uint128{}
+		pv.Points = wide.Uint128{}
 	}
 
 	return &StreamingRewardsResult{
 		SpoolDir:             spoolDir,
 		SpoolSlot:            slot,
 		Partitions:           partitions,
-		TotalPoints:          reportedPoints,
+		TotalPoints:          pv.Points,
+		RewardBudget:         pv.Rewards,
 		TotalStakerRewards:   phase2TotalStakerRewards,
 		ValidatorRewards:     validatorRewards,
 		SelfCollectorRewards: selfCollectorRewards,
@@ -1750,7 +1839,7 @@ func CalculateRewardsStreaming(
 		return nil, fmt.Errorf("reward calculation requires a single parent stake stream")
 	}
 	source := StakeAccountStream(func(visit StakeAccountVisitor) (int, error) {
-		return global.StreamStakeAccounts(acctsDb, slot, visit)
+		return global.StreamStakeAccountsWithMeta(context.Background(), acctsDb, slot, visit)
 	})
 	if len(stakeSources) == 1 {
 		if stakeSources[0] == nil {
@@ -1766,11 +1855,13 @@ func CalculateRewardsStreaming(
 	var shards [][]StakeDelegationRecord
 	chunk := make([]StakeDelegationRecord, 0, chunkCap)
 
-	_, err := source(func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs uint64) {
+	_, err := source(func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs, lamports, dataLen uint64) {
 		rec := StakeDelegationRecord{
 			Pubkey:          pk,
 			Delegation:      *delegation,
 			CreditsObserved: creditsObs,
+			AccountLamports: lamports,
+			DataLen:         dataLen,
 		}
 		shardsMu.Lock()
 		chunk = append(chunk, rec)

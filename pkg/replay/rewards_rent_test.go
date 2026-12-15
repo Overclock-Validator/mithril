@@ -6,6 +6,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -37,7 +38,7 @@ func TestRewardDistributionUsesBankRentAndFeatureGate(t *testing.T) {
 			stake := &sealevel.StakeStateV2{Status: sealevel.StakeStateV2StatusStake}
 			stake.Stake.Stake.Delegation.StakeLamports = 5000
 			stake.Stake.Stake.Delegation.DeactivationEpoch = math.MaxUint64
-			account := &accounts.Account{Key: key, Lamports: tc.balance, Data: make([]byte, 200)}
+			account := &accounts.Account{Key: key, Owner: addresses.StakeProgramAddr, Lamports: tc.balance, Data: make([]byte, 200)}
 			require.NoError(t, sealevel.MarshalStakeStakeInto(stake, account.Data))
 			epochRewards := &accounts.Account{Key: sealevel.SysvarEpochRewardsAddr, Lamports: 1, Data: encodeEpochRewardsForTest(t, sealevel.SysvarEpochRewards{
 				Active: true, DistributionStartingBlockHeight: 100, NumPartitions: 1,
