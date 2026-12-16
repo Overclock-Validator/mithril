@@ -1,10 +1,14 @@
 package rewards
 
 import (
+	"bufio"
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -292,6 +296,14 @@ func validExternalVotingCollector(key solana.PublicKey, acct *accounts.Account, 
 	return config.Rent.IsExempt(acct.Lamports, uint64(len(acct.Data))) || (relax && before != 0)
 }
 
+// Record a panic inside the task, before wg.Done. The pool's own panic handler
+// runs after the task has returned, when the caller may already be using the totals.
+func recoverRewardPanic(recordFailure func(error), kind string, key solana.PublicKey, slot uint64) {
+	if cause := recover(); cause != nil {
+		recordFailure(fmt.Errorf("%s reward worker for %s at slot %d panicked: %v", kind, key, slot, cause))
+	}
+}
+
 func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards map[solana.PublicKey]*atomic.Uint64, slot uint64, loader RewardAccountLoader, configs ...VotingRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64) {
 	if len(configs) > 1 {
 		panic("voting reward distribution accepts one bank configuration")
@@ -312,10 +324,11 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
 
 	size := runtime.GOMAXPROCS(0) * 2
-	workerPool, _ := ants.NewPoolWithFunc(size, func(i interface{}) {
+	workerPool, err := ants.NewPoolWithFunc(size, func(i interface{}) {
 		defer wg.Done()
 
 		r := i.(idxAndRewardNew)
+		defer recoverRewardPanic(recordFailure, "voting", r.voterPk, slot)
 		reward := r.reward
 		voterPk := r.voterPk
 		idx := r.idx
@@ -380,6 +393,9 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 			recordFailure(fmt.Errorf("overflow in accumulating voting rewards in slot %d", slot))
 		}
 	})
+	if err != nil {
+		panic(fmt.Errorf("start voting reward workers: %w", err))
+	}
 
 	var idx int
 	for votePk, reward := range validatorRewards {
@@ -408,12 +424,38 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 	return updatedAccts, parentUpdatedAccts, totalVotingRewards.Load()
 }
 
+// RewardAccountBatchLoader resolves a slice of pubkeys from the same parent/staging
+// view as RewardAccountLoader in a single batched lookup. Returned entries align 1:1
+// with keys; nil (or a zero-lamport empty placeholder) denotes an absent account.
+type RewardAccountBatchLoader func([]solana.PublicKey) ([]*accounts.Account, error)
+
 // StakeRewardDistributionConfig carries the distribution bank's rent rules.
 // SIMD-0392 uses current rent, not the reserve recorded in the stake's metadata.
 type StakeRewardDistributionConfig struct {
 	AdjustDelegationsForRent bool
 	Rent                     sealevel.SysvarRent
 	RewardedEpoch            uint64
+	BatchLoader              RewardAccountBatchLoader
+}
+
+// StakeDelegationRecord is a compact, pointer-free stake delegation snapshot
+// used by parallel in-memory epoch boundary scans and reward calculations.
+type StakeDelegationRecord struct {
+	Pubkey          solana.PublicKey
+	Delegation      sealevel.Delegation
+	CreditsObserved uint64
+	AccountLamports uint64
+	DataLen         uint64
+}
+
+// PartitionRewardRecord is a compact, pointer-free staking reward record held
+// in memory for the duration of a single epoch's partitioned distribution.
+type PartitionRewardRecord struct {
+	StakePubkey     solana.PublicKey
+	VotePubkey      solana.PublicKey
+	StakeLamports   uint64
+	CreditsObserved uint64
+	RewardLamports  uint64
 }
 
 func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir string, spoolSlot uint64, partitionIdx uint64, currentSlot uint64, loader RewardAccountLoader, voteCommissions map[solana.PublicKey]uint8, config StakeRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64, uint64, map[solana.PublicKey]uint8) {
@@ -426,7 +468,7 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 	}
 	defer reader.Close()
 
-	var records []*SpoolRecord
+	var records []PartitionRewardRecord
 	for {
 		rec, err := reader.Next()
 		if err == io.EOF {
@@ -435,9 +477,19 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 		if err != nil {
 			panic(fmt.Sprintf("unable to read partition %d spool record: %s", partitionIdx, err))
 		}
-		records = append(records, rec)
+		records = append(records, PartitionRewardRecord{
+			StakePubkey:     rec.StakePubkey,
+			VotePubkey:      rec.VotePubkey,
+			StakeLamports:   rec.StakeLamports,
+			CreditsObserved: rec.CreditsObserved,
+			RewardLamports:  rec.RewardLamports,
+		})
 	}
 
+	return DistributeStakingRewardsFromRecords(acctsDb, records, currentSlot, loader, voteCommissions, config)
+}
+
+func DistributeStakingRewardsFromRecords(acctsDb *accountsdb.AccountsDb, records []PartitionRewardRecord, currentSlot uint64, loader RewardAccountLoader, voteCommissions map[solana.PublicKey]uint8, config StakeRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64, uint64, map[solana.PublicKey]uint8) {
 	if len(records) == 0 {
 		return nil, nil, 0, 0, nil
 	}
@@ -445,10 +497,27 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 	var stakeCommissions map[solana.PublicKey]uint8
 	if voteCommissions != nil {
 		stakeCommissions = make(map[solana.PublicKey]uint8, len(records))
-		for _, record := range records {
-			if commission, ok := voteCommissions[record.VotePubkey]; ok {
-				stakeCommissions[record.StakePubkey] = commission
+		for i := range records {
+			if commission, ok := voteCommissions[records[i].VotePubkey]; ok {
+				stakeCommissions[records[i].StakePubkey] = commission
 			}
+		}
+	}
+
+	var preloaded []*accounts.Account
+	if config.BatchLoader != nil {
+		keys := make([]solana.PublicKey, len(records))
+		for i := range records {
+			keys[i] = records[i].StakePubkey
+		}
+		// The loader runs on the caller before any distribution worker starts.
+		var batchErr error
+		preloaded, batchErr = config.BatchLoader(keys)
+		if batchErr != nil {
+			panic(fmt.Errorf("spool distribution: batch load %d accounts in slot %d failed: %w", len(keys), currentSlot, batchErr))
+		}
+		if len(preloaded) != len(records) {
+			panic(fmt.Errorf("spool distribution: batch load returned %d accounts for %d records in slot %d", len(preloaded), len(records), currentSlot))
 		}
 	}
 
@@ -456,28 +525,41 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 	parentAccts := make([]*accounts.Account, len(records))
 	var distributedLamports atomic.Uint64
 	var burnedLamports atomic.Uint64
+	var failure error
+	var failureOnce sync.Once
+	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
 
-	var wg sync.WaitGroup
-	workerPool, _ := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
-		defer wg.Done()
-		idx := i.(int)
-		rec := records[idx]
+	processIdx := func(idx int) {
+		rec := &records[idx]
+		defer recoverRewardPanic(recordFailure, "staking", rec.StakePubkey, currentSlot)
 
-		// Per-record failures burn rewards instead of panicking, matching Agave
-		// distribution.rs:282-294 and Firedancer fd_rewards.c:958-968.
-		// Burned rewards advance the EpochRewards sysvar but do NOT increase
-		// capitalization.
+		// Missing or invalid recipients consume the reward budget without
+		// increasing capitalization. Storage and worker failures stop the bank.
 
-		stakeAcct, err := loadRewardAccount(acctsDb, currentSlot, loader, rec.StakePubkey)
-		if err != nil {
-			if errors.Is(err, accountsdb.ErrNoAccount) {
-				// AccountNotFound — matches Agave DistributionError::AccountNotFound
-				mlog.Log.Warnf("spool distribution: account %s not found in slot %d, %d lamports burned", rec.StakePubkey, currentSlot, rec.RewardLamports)
-				burnedLamports.Add(rec.RewardLamports)
+		var stakeAcct *accounts.Account
+		if preloaded != nil {
+			stakeAcct = preloaded[idx]
+		} else {
+			var err error
+			stakeAcct, err = loadRewardAccount(acctsDb, currentSlot, loader, rec.StakePubkey)
+			if err != nil {
+				if errors.Is(err, accountsdb.ErrNoAccount) {
+					// AccountNotFound — matches Agave DistributionError::AccountNotFound
+					mlog.Log.Warnf("spool distribution: account %s not found in slot %d, %d lamports burned", rec.StakePubkey, currentSlot, rec.RewardLamports)
+					burnedLamports.Add(rec.RewardLamports)
+					return
+				}
+				// Storage/IO error — hard fail, do not burn
+				recordFailure(fmt.Errorf("load reward stake %s at slot %d: %w", rec.StakePubkey, currentSlot, err))
 				return
 			}
-			// Storage/IO error — hard fail, do not burn
-			panic(fmt.Sprintf("spool distribution: GetAccount failed for %s in slot %d: %v", rec.StakePubkey, currentSlot, err))
+		}
+		// A closed or reassigned account may still contain valid stake bytes.
+		// Match live stake eligibility for both batch and scalar reads.
+		if stakeAcct == nil || stakeAcct.Lamports == 0 || stakeAcct.Owner != a.StakeProgramAddr {
+			mlog.Log.Warnf("spool distribution: no live stake account %s at slot %d, %d lamports burned", rec.StakePubkey, currentSlot, rec.RewardLamports)
+			burnedLamports.Add(rec.RewardLamports)
+			return
 		}
 		// See DistributeVotingRewards: the speculative parent is immutable.
 		stakeAcct = stakeAcct.Clone()
@@ -534,15 +616,57 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 
 		accts[idx] = stakeAcct
 		distributedLamports.Add(rec.RewardLamports)
-	})
-
-	for idx := range records {
-		wg.Add(1)
-		workerPool.Invoke(idx)
 	}
-	wg.Wait()
-	workerPool.Release()
 
+	if preloaded != nil {
+		// Accounts are already in memory; partition across GOMAXPROCS workers
+		// in contiguous slices to avoid per-item ants/WaitGroup overhead.
+		workers := min(len(records), max(1, runtime.GOMAXPROCS(0)))
+		if workers == 1 {
+			for idx := range records {
+				processIdx(idx)
+			}
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := range workers {
+				lo := len(records) * w / workers
+				hi := len(records) * (w + 1) / workers
+				go func(lo, hi int) {
+					defer wg.Done()
+					for idx := lo; idx < hi; idx++ {
+						processIdx(idx)
+					}
+				}(lo, hi)
+			}
+			wg.Wait()
+		}
+	} else {
+		var wg sync.WaitGroup
+		workerPool, err := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
+			defer wg.Done()
+			processIdx(i.(int))
+		})
+		if err != nil {
+			panic(fmt.Errorf("start stake reward workers: %w", err))
+		}
+		for idx := range records {
+			wg.Add(1)
+			if err := workerPool.Invoke(idx); err != nil {
+				wg.Done()
+				recordFailure(fmt.Errorf("schedule stake reward at slot %d: %w", currentSlot, err))
+				break
+			}
+		}
+		wg.Wait()
+		workerPool.Release()
+	}
+
+	// ants recovers panics inside workers. Surface failures on the calling
+	// goroutine after all workers join, as in DistributeVotingRewards.
+	if failure != nil {
+		panic(failure)
+	}
 	return accts, parentAccts, distributedLamports.Load(), burnedLamports.Load(), stakeCommissions
 }
 
@@ -603,11 +727,10 @@ func CalculateRewardPartitionForPubkey(pubkey solana.PublicKey, blockhash [32]by
 	copy(data[32:], pubkey[:])
 	hash := sip13.Sum64(0, 0, data[:])
 
-	ulongMaxPlus1 := wide.Uint128FromUint64(math.MaxUint64).Add(wide.Uint128FromUint64(1))
-	partitionIdx := wide.Uint128FromUint64(numPartitions).Mul(wide.Uint128FromUint64(hash)).Div(ulongMaxPlus1)
-	partitionIdx64 := partitionIdx.Uint64()
-
-	return partitionIdx64
+	// floor((numPartitions * hash) / 2^64) is exact in the upper 64 bits of the
+	// 128-bit product, replacing software 128-bit division with a single MUL.
+	hi, _ := bits.Mul64(numPartitions, hash)
+	return hi
 }
 
 type PointValue struct {
@@ -630,6 +753,12 @@ type CalculatedStakeRewards struct {
 type RewardCalculationMode struct {
 	FullAlpenglow              bool
 	RewardEpochDelegatedStakes map[solana.PublicKey]uint64
+	// BoundaryRent is the distribution bank's rent after feature activation.
+	// Both commission checks and stake adjustment planning use this value.
+	BoundaryRent *sealevel.SysvarRent
+	// InMemory retains the computed partitions in StreamingRewardsResult.Partitions
+	// without writing temporary spool files to disk.
+	InMemory bool
 }
 
 func CalculateStakeRewardsForAcct(pubkey solana.PublicKey, stakePointsResult *CalculatedStakePoints, delegation *sealevel.Delegation, voteState *sealevel.VoteStateVersions, rewardedEpoch uint64, pointValue PointValue, newRateActivationEpoch *uint64) *CalculatedStakeRewards {
@@ -768,7 +897,7 @@ func calculateStakePointsAndCredits(
 	stakeHistory *sealevel.SysvarStakeHistory,
 	delegation *sealevel.Delegation,
 	voteState *sealevel.VoteStateVersions,
-	newRateActivationEpoch *uint64,
+	activation sealevel.StakeActivationParams,
 	rewardedEpoch uint64,
 	mode RewardCalculationMode,
 ) CalculatedStakePoints {
@@ -819,9 +948,7 @@ func calculateStakePointsAndCredits(
 		}
 		newObserved = max(newObserved, latest.Credits)
 
-		status := delegation.StakeActivatingAndDeactivating(
-			rewardedEpoch, stakeHistory, newRateActivationEpoch,
-		)
+		status := activation.Status(delegation, rewardedEpoch, stakeHistory)
 		if earnedCredits == 0 || status.Effective == 0 {
 			return CalculatedStakePoints{
 				NewCreditsObserved: newObserved,
@@ -863,7 +990,7 @@ func calculateStakePointsAndCredits(
 		}
 
 		if earnedCredits != 0 {
-			stakeAmt := delegation.StakeActivatingAndDeactivating(ec.Epoch, stakeHistory, newRateActivationEpoch).Effective
+			stakeAmt := activation.Status(delegation, ec.Epoch, stakeHistory).Effective
 			earnedPoints := wide.Uint128FromUint64(stakeAmt).Mul(wide.Uint128FromUint64(earnedCredits))
 			points = points.Add(earnedPoints)
 
@@ -919,9 +1046,11 @@ func CalculateNumRewardPartitions(numStakingRewards uint64, f *features.Features
 
 // StreamingRewardsResult holds the results from streaming rewards calculation.
 type StreamingRewardsResult struct {
-	SpoolDir           string // Base directory for per-partition spool files
-	SpoolSlot          uint64 // Slot for spool file naming
+	SpoolDir           string                    // Base directory for per-partition spool files (empty when mode.InMemory)
+	SpoolSlot          uint64                    // Slot for spool file naming
+	Partitions         [][]PartitionRewardRecord // Populated with all partitioned reward records
 	TotalPoints        wide.Uint128
+	RewardBudget       uint64 // PointValue.rewards recorded in the EpochRewards sysvar
 	TotalStakerRewards uint64
 	ValidatorRewards   map[solana.PublicKey]*atomic.Uint64
 	// SelfCollectorRewards distinguishes a vote account's own commission from
@@ -934,9 +1063,182 @@ type StreamingRewardsResult struct {
 	NumPartitions   uint64
 }
 
-// spoolWriteRequest is sent to the single-writer goroutine for spool writes.
-type spoolWriteRequest struct {
-	record *SpoolRecord
+type preparedVoteState struct {
+	voteState        *sealevel.VoteStateVersions
+	epochCredits     []sealevel.EpochCredits
+	lastCredits      uint64
+	creditsMonotonic bool
+	commissionBPS    uint64
+	collector        solana.PublicKey
+	isSelfCollector  bool
+}
+
+func extractVoteEpochCredits(voteState *sealevel.VoteStateVersions) []sealevel.EpochCredits {
+	switch voteState.Type {
+	case sealevel.VoteStateVersionCurrent:
+		return voteState.Current.EpochCredits
+	case sealevel.VoteStateVersionV0_23_5:
+		return voteState.V0_23_5.EpochCredits
+	case sealevel.VoteStateVersionV1_14_11:
+		return voteState.V1_14_11.EpochCredits
+	case sealevel.VoteStateVersionV4:
+		return voteState.V4.EpochCredits
+	default:
+		panic("invalid vote state - should be impossible")
+	}
+}
+
+func prepareVoteStatesForPoints(voteCache map[solana.PublicKey]*sealevel.VoteStateVersions) map[solana.PublicKey]*preparedVoteState {
+	prepared := make(map[solana.PublicKey]*preparedVoteState, len(voteCache))
+	for pk, vs := range voteCache {
+		if vs == nil {
+			continue
+		}
+		ec := extractVoteEpochCredits(vs)
+		var lastCredits uint64
+		if len(ec) > 0 {
+			lastCredits = ec[len(ec)-1].Credits
+		}
+		monotonic := true
+		for i := range ec {
+			if ec[i].PrevCredits > ec[i].Credits {
+				monotonic = false
+				break
+			}
+			if i > 0 && ec[i-1].Credits > ec[i].PrevCredits {
+				monotonic = false
+				break
+			}
+		}
+		prepared[pk] = &preparedVoteState{
+			voteState:        vs,
+			epochCredits:     ec,
+			lastCredits:      lastCredits,
+			creditsMonotonic: monotonic,
+		}
+	}
+	return prepared
+}
+
+func calculateStakePointsAndCreditsPrepared(
+	stakeHistory *sealevel.SysvarStakeHistory,
+	delegation *sealevel.Delegation,
+	creditsInStake uint64,
+	pv *preparedVoteState,
+	activation sealevel.StakeActivationParams,
+	rewardedEpoch uint64,
+	mode RewardCalculationMode,
+) CalculatedStakePoints {
+	epochCredits := pv.epochCredits
+	creditsInVote := pv.lastCredits
+
+	if creditsInVote < creditsInStake {
+		return CalculatedStakePoints{
+			NewCreditsObserved:                  creditsInVote,
+			ForceCreditsUpdateWithSkippedReward: true,
+		}
+	}
+
+	if creditsInVote == creditsInStake || len(epochCredits) == 0 {
+		return CalculatedStakePoints{NewCreditsObserved: creditsInVote}
+	}
+
+	if mode.FullAlpenglow {
+		latest := epochCredits[len(epochCredits)-1]
+		if latest.Epoch != rewardedEpoch {
+			return CalculatedStakePoints{NewCreditsObserved: creditsInStake}
+		}
+
+		newObserved := creditsInStake
+		var earnedCredits uint64
+		if creditsInStake < latest.PrevCredits {
+			earnedCredits = latest.Credits - latest.PrevCredits
+		} else if creditsInStake < latest.Credits {
+			earnedCredits = latest.Credits - newObserved
+		}
+		newObserved = max(newObserved, latest.Credits)
+
+		status := activation.Status(delegation, rewardedEpoch, stakeHistory)
+		if earnedCredits == 0 || status.Effective == 0 {
+			return CalculatedStakePoints{
+				NewCreditsObserved: newObserved,
+				Inactive:           status.Effective == 0 && status.Activating == 0,
+			}
+		}
+		totalStake := mode.RewardEpochDelegatedStakes[delegation.VoterPubkey]
+		if totalStake == 0 {
+			return CalculatedStakePoints{
+				NewCreditsObserved:                  newObserved,
+				ForceCreditsUpdateWithSkippedReward: true,
+			}
+		}
+		points := wide.Uint128FromUint64(earnedCredits).
+			Mul(wide.Uint128FromUint64(status.Effective)).
+			Div(wide.Uint128FromUint64(totalStake))
+		return CalculatedStakePoints{Points: points, NewCreditsObserved: newObserved}
+	}
+
+	start := 0
+	if pv.creditsMonotonic {
+		n := len(epochCredits)
+		if n >= 2 && creditsInStake >= epochCredits[n-2].Credits {
+			// Fast path: 99%+ of active stakes only earned credits in the latest epoch.
+			start = n - 1
+		} else {
+			start = sort.Search(n, func(i int) bool {
+				return epochCredits[i].Credits > creditsInStake
+			})
+		}
+	}
+
+	var points wide.Uint128
+	newObserved := creditsInStake
+
+	for i := start; i < len(epochCredits); i++ {
+		ec := epochCredits[i]
+		final := ec.Credits
+		initial := ec.PrevCredits
+
+		var earnedCredits uint64
+		if creditsInStake < initial {
+			earnedCredits = final - initial
+		} else if creditsInStake < final {
+			earnedCredits = final - newObserved
+		}
+
+		if earnedCredits != 0 {
+			stakeAmt := activation.Status(delegation, ec.Epoch, stakeHistory).Effective
+			earnedPoints := wide.Uint128FromUint64(stakeAmt).Mul(wide.Uint128FromUint64(earnedCredits))
+			points = points.Add(earnedPoints)
+		}
+
+		newObserved = max(newObserved, final)
+	}
+
+	return CalculatedStakePoints{
+		Points:             points,
+		NewCreditsObserved: newObserved,
+	}
+}
+
+func commissionSplitFromBPS(commissionBPS, rewards uint64, preserveLamports bool) CommissionSplit {
+	var result CommissionSplit
+	switch commissionBPS {
+	case 0:
+		result.StakerPortion = rewards
+	case 10_000:
+		result.VoterPortion = rewards
+	default:
+		if preserveLamports {
+			result.StakerPortion = mulDivBPS(rewards, 10_000-commissionBPS)
+			result.VoterPortion = rewards - result.StakerPortion
+		} else {
+			result.VoterPortion = mulDivBPS(rewards, commissionBPS)
+			result.StakerPortion = mulDivBPS(rewards, 10_000-commissionBPS)
+		}
+		result.IsSplit = true
+	}
+	return result
 }
 
 func shouldForceCreditsOnly(
@@ -954,11 +1256,569 @@ func shouldForceCreditsOnly(
 		(mode.FullAlpenglow && !pcs.Inactive && pcs.Points.Eq(wide.Uint128{}) && pcs.NewCreditsObserved != creditsObserved)
 }
 
-// CalculateRewardsStreaming performs a streaming calculation of stake rewards.
-// Phase 1: Stream parent delegations to calculate total points + write points spool.
-// An epoch boundary supplies its captured stream; other callers scan AccountsDB.
-// Phase 2: Replay points spool to compute rewards + write temp spool (sequential file I/O only)
-// Phase 3: Read temp spool, assign partitions, write per-partition spools
+// Keep only the indices into the immutable input shards through payout
+// calculation. A deferred reward may still require an account write with the
+// original credits. Copying both addresses and both credit counts into every
+// intermediate record would duplicate most of the boundary working set.
+type stakeRewardPoints struct {
+	shard, index int
+	points       wide.Uint128
+	credits      uint64
+	forceCredits bool
+	adjustRent   bool
+}
+
+// A zero return with ok=false defers the reward and leaves credits unchanged.
+// An active delegation can still need a separate rent adjustment in that case.
+func splitStakePoints(points wide.Uint128, value PointValue, commissionBPS uint64, fullAlpenglow bool) (split CommissionSplit, ok bool) {
+	if points.Eq(wide.Uint128{}) {
+		return split, false
+	}
+	amount := points
+	if !fullAlpenglow {
+		if value.Points.Eq(wide.Uint128{}) {
+			return split, false
+		}
+		amount = points.Mul(wide.Uint128FromUint64(value.Rewards)).Div(value.Points)
+	}
+	if !amount.IsUint64() || amount.Uint64() == 0 {
+		return split, false
+	}
+	split = commissionSplitFromBPS(commissionBPS, amount.Uint64(), fullAlpenglow)
+	if !fullAlpenglow && split.IsSplit && (split.VoterPortion == 0 || split.StakerPortion == 0) {
+		return CommissionSplit{}, false
+	}
+	return split, true
+}
+
+// CalculateRewardsFromShards executes all three reward phases in parallel over
+// pre-sharded in-memory stake delegations (e.g. from StakesCache). When
+// mode.InMemory is true, no temporary spool files are created on disk.
+func CalculateRewardsFromShards(
+	acctsDb *accountsdb.AccountsDb,
+	slot uint64,
+	stakeHistory *sealevel.SysvarStakeHistory,
+	newWarmupCooldownRateEpoch *uint64,
+	voteCache map[solana.PublicKey]*sealevel.VoteStateVersions,
+	pointValue PointValue,
+	rewardedEpoch uint64,
+	blockhash [32]byte,
+	slotCtx *sealevel.SlotCtx,
+	f *features.Features,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	mode RewardCalculationMode,
+	shards [][]StakeDelegationRecord,
+) (*StreamingRewardsResult, error) {
+	// Use the distribution bank's features even when the parent SlotCtx
+	// predates activation and the vote credits span several epochs.
+	activation := sealevel.NewStakeActivationParams(f, newWarmupCooldownRateEpoch)
+	minimum := minimumStakeDelegation(slotCtx)
+	removeInactiveStakes := f.IsActive(features.RemoveInactiveStakes)
+	adjustForRent := f.IsActive(features.RelaxPostExecMinBalanceCheck)
+	var rent sealevel.SysvarRent
+	if adjustForRent {
+		if mode.BoundaryRent != nil {
+			rent = *mode.BoundaryRent
+		} else {
+			// Direct callers may supply a bank with the applicable Rent sysvar.
+			var ok bool
+			rent, ok = slotCtx.BankSysvars().Rent()
+			if !ok {
+				return nil, fmt.Errorf("missing boundary rent for stake rewards at slot %d", slot)
+			}
+		}
+	}
+	preparedVotes := prepareVoteStatesForPoints(voteCache)
+
+	mlog.Log.Infof("Rewards: voteCache has %d entries, minimum stake delegation=%d", len(voteCache), minimum)
+
+	workers := max(1, runtime.GOMAXPROCS(0))
+	if len(shards) > 0 && workers > len(shards) {
+		workers = len(shards)
+	}
+
+	// ==================== PHASE 1: Parallel points calculation ====================
+	workerPoints := make([][]stakeRewardPoints, workers)
+	workerErrors := make([]error, workers)
+	workerTotalPoints := make([]wide.Uint128, workers)
+	var phase1StakeCount atomic.Int64
+	var phase1BelowMinimum atomic.Int64
+	var phase1NoVoteState atomic.Int64
+	var phase1ZeroPoints atomic.Int64
+	var phase1TotalStakeLamports atomic.Uint64
+
+	var nextShard atomic.Uint64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			var localTotalPoints wide.Uint128
+			var localStakeCount, localBelowMin, localNoVote, localZeroPoints int64
+			var localStakeLamports uint64
+			var localPoints []stakeRewardPoints
+			zero128 := wide.Uint128FromUint64(0)
+
+			for {
+				idx := int(nextShard.Add(1) - 1)
+				if idx >= len(shards) {
+					break
+				}
+				shard := shards[idx]
+				for i := range shard {
+					rec := &shard[i]
+					delegation := &rec.Delegation
+					if delegation.StakeLamports < minimum {
+						localBelowMin++
+						continue
+					}
+					// Agave delegation_may_need_adjustment and Firedancer
+					// fd_rewards.c also consider accounts with no admitted voter.
+					// Test the balance first to avoid walking history for funded stakes.
+					adjustRent := false
+					if adjustForRent {
+						if rec.AccountLamports == 0 || rec.DataLen < sealevel.StakeStateV2StakeMinSize {
+							workerErrors[workerID] = fmt.Errorf("missing stake account metadata for %s at slot %d", rec.Pubkey, slot)
+							return
+						}
+						available := safemath.SaturatingSubU64(rec.AccountLamports, rent.MinimumBalance(rec.DataLen))
+						adjustRent = delegation.StakeLamports > available
+					}
+					if removeInactiveStakes || adjustRent {
+						status := activation.Status(delegation, rewardedEpoch, stakeHistory)
+						if status.Effective == 0 && status.Activating == 0 {
+							if removeInactiveStakes {
+								continue
+							}
+							adjustRent = false
+						}
+					}
+					pv := preparedVotes[delegation.VoterPubkey]
+					if pv == nil {
+						localNoVote++
+						if adjustRent {
+							localPoints = append(localPoints, stakeRewardPoints{shard: idx, index: i, adjustRent: true})
+						}
+						continue
+					}
+
+					pcs := calculateStakePointsAndCreditsPrepared(
+						stakeHistory, delegation, rec.CreditsObserved, pv,
+						activation, rewardedEpoch, mode,
+					)
+					if pcs.Points.Eq(zero128) {
+						localZeroPoints++
+					}
+					localTotalPoints = localTotalPoints.Add(pcs.Points)
+					localStakeCount++
+					localStakeLamports += delegation.StakeLamports
+
+					forceCredits := shouldForceCreditsOnly(
+						pcs, pointValue.Rewards, delegation.ActivationEpoch,
+						rewardedEpoch, rec.CreditsObserved, mode,
+					)
+					if pcs.Points.Eq(zero128) && !forceCredits && !adjustRent {
+						continue
+					}
+					localPoints = append(localPoints, stakeRewardPoints{
+						shard: idx, index: i, points: pcs.Points, credits: pcs.NewCreditsObserved,
+						forceCredits: forceCredits, adjustRent: adjustRent,
+					})
+				}
+			}
+
+			workerPoints[workerID] = localPoints
+			workerTotalPoints[workerID] = localTotalPoints
+			phase1StakeCount.Add(localStakeCount)
+			phase1BelowMinimum.Add(localBelowMin)
+			phase1NoVoteState.Add(localNoVote)
+			phase1ZeroPoints.Add(localZeroPoints)
+			phase1TotalStakeLamports.Add(localStakeLamports)
+		}(w)
+	}
+	wg.Wait()
+
+	var totalPoints wide.Uint128
+	totalPointsRecords := 0
+	for w := range workers {
+		if workerErrors[w] != nil {
+			return nil, workerErrors[w]
+		}
+		totalPoints = totalPoints.Add(workerTotalPoints[w])
+		totalPointsRecords += len(workerPoints[w])
+	}
+
+	mlog.Log.Infof("Rewards Phase 1: %d stakes (belowMin=%d, noVote=%d, zeroPoints=%d), totalStakeLamports=%d, totalPoints=%s, totalRewards=%d, pointRecords=%d",
+		phase1StakeCount.Load(), phase1BelowMinimum.Load(), phase1NoVoteState.Load(), phase1ZeroPoints.Load(),
+		phase1TotalStakeLamports.Load(), totalPoints.String(), pointValue.Rewards, totalPointsRecords)
+
+	return finishRewardsFromWorkerPoints(
+		acctsDb, slot, voteCache, preparedVotes,
+		PointValue{Rewards: pointValue.Rewards, Points: totalPoints},
+		rewardedEpoch, blockhash, f, epochSchedule, mode, shards, workerPoints,
+	)
+}
+
+func finishRewardsFromWorkerPoints(
+	acctsDb *accountsdb.AccountsDb,
+	slot uint64,
+	voteCache map[solana.PublicKey]*sealevel.VoteStateVersions,
+	preparedVotes map[solana.PublicKey]*preparedVoteState,
+	pv PointValue,
+	rewardedEpoch uint64,
+	blockhash [32]byte,
+	f *features.Features,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	mode RewardCalculationMode,
+	shards [][]StakeDelegationRecord,
+	workerPoints [][]stakeRewardPoints,
+) (result *StreamingRewardsResult, resultErr error) {
+	// ==================== PHASE 2: Parallel reward & commission calculation ====================
+	var commissionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions
+	if f.IsActive(features.DelayCommissionUpdates) {
+		var err error
+		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch)
+		if err != nil {
+			return nil, err
+		}
+	}
+	useBasisPoints := f.IsActive(features.CommissionRateInBasisPoints)
+	customCollector := f.IsActive(features.CustomCommissionCollector)
+
+	var voteCommissions map[solana.PublicKey]uint8
+	if !customCollector && !useBasisPoints {
+		voteCommissions = make(map[solana.PublicKey]uint8, len(voteCache))
+		for votePubkey, selected := range voteCache {
+			if historical := commissionVoteStates[votePubkey]; historical != nil {
+				selected = historical
+			}
+			if selected != nil {
+				voteCommissions[votePubkey] = uint8(voteInflationCommissionBPS(selected, false) / 100)
+			}
+		}
+	}
+
+	// Precompute per-vote commission BPS and collector once (~2k-5k entries).
+	for votePubkey, entry := range preparedVotes {
+		commissionVoteState := entry.voteState
+		if commissionVoteStates != nil {
+			if historical := commissionVoteStates[votePubkey]; historical != nil {
+				commissionVoteState = historical
+			}
+		}
+		entry.commissionBPS = uint64(voteInflationCommissionBPS(commissionVoteState, useBasisPoints))
+		entry.collector = voteInflationRewardsCollector(votePubkey, entry.voteState, customCollector)
+		entry.isSelfCollector = entry.collector == votePubkey
+	}
+
+	workers := len(workerPoints)
+	workerRewards := make([][]PartitionRewardRecord, workers)
+	workerValidatorRewards := make([]map[solana.PublicKey]uint64, workers)
+	workerSelfCollectorRewards := make([]map[solana.PublicKey]uint64, workers)
+	workerStakerRewards := make([]uint64, workers)
+	workerSkippedNil := make([]int64, workers)
+
+	// A Tower epoch with no points has no reward plan. Full Alpenglow
+	// uses the vote credits directly and can have only rent adjustments.
+	noTowerPoints := !mode.FullAlpenglow && pv.Points.Eq(wide.Uint128{})
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			pts := workerPoints[workerID]
+			if len(pts) == 0 || noTowerPoints {
+				return
+			}
+			out := make([]PartitionRewardRecord, 0, len(pts))
+			localValRewards := make(map[solana.PublicKey]uint64, min(len(preparedVotes), len(pts)))
+			localSelfRewards := make(map[solana.PublicKey]uint64, min(len(preparedVotes), len(pts)))
+			var localStakerTotal uint64
+			var localSkipped int64
+
+			for i := range pts {
+				work := &pts[i]
+				stake := &shards[work.shard][work.index]
+				record := PartitionRewardRecord{
+					StakePubkey:     stake.Pubkey,
+					VotePubkey:      stake.Delegation.VoterPubkey,
+					StakeLamports:   stake.Delegation.StakeLamports,
+					CreditsObserved: work.credits,
+				}
+				pvs := preparedVotes[record.VotePubkey]
+				var splitResult CommissionSplit
+				// A forced credit update is a successful zero-lamport reward.
+				// Retain the real voter's collector, even when its share is zero.
+				payable := work.forceCredits
+				if !payable && pvs != nil {
+					splitResult, payable = splitStakePoints(work.points, pv, pvs.commissionBPS, mode.FullAlpenglow)
+				}
+				if !payable {
+					if !work.adjustRent {
+						localSkipped++
+						continue
+					}
+					// Only schedule a rewrite. Recheck the live balance in the
+					// distribution bank in case the stake was topped up meanwhile.
+					record.CreditsObserved = stake.CreditsObserved
+				}
+				record.RewardLamports = splitResult.StakerPortion
+				out = append(out, record)
+				localStakerTotal += splitResult.StakerPortion
+				if pvs == nil {
+					continue
+				}
+
+				// Zero commission still produces a vote reward record.
+				collector := pvs.collector
+				if pvs.isSelfCollector {
+					var err error
+					localSelfRewards[collector], err = safemath.CheckedAddU64(localSelfRewards[collector], splitResult.VoterPortion)
+					if err != nil {
+						panic(fmt.Sprintf("overflow in self-collected voting rewards for %s", collector))
+					}
+				}
+				localValRewards[collector] += splitResult.VoterPortion
+			}
+
+			workerRewards[workerID] = out
+			workerValidatorRewards[workerID] = localValRewards
+			workerSelfCollectorRewards[workerID] = localSelfRewards
+			workerStakerRewards[workerID] = localStakerTotal
+			workerSkippedNil[workerID] = localSkipped
+			// Release Phase 1 points memory before Phase 3 allocates partition output.
+			workerPoints[workerID] = nil
+		}(w)
+	}
+	wg.Wait()
+
+	validatorRewards := make(map[solana.PublicKey]*atomic.Uint64, len(preparedVotes))
+	selfCollectorRewards := make(map[solana.PublicKey]uint64, len(preparedVotes))
+	var phase2TotalStakerRewards uint64
+	var phase2SkippedNilReward int64
+	var actualRewardCount uint64
+
+	for w := range workers {
+		phase2TotalStakerRewards += workerStakerRewards[w]
+		phase2SkippedNilReward += workerSkippedNil[w]
+		actualRewardCount += uint64(len(workerRewards[w]))
+		for collector, amount := range workerValidatorRewards[w] {
+			acc := validatorRewards[collector]
+			if acc == nil {
+				acc = &atomic.Uint64{}
+				validatorRewards[collector] = acc
+			}
+			acc.Add(amount)
+		}
+		for collector, amount := range workerSelfCollectorRewards[w] {
+			var err error
+			selfCollectorRewards[collector], err = safemath.CheckedAddU64(selfCollectorRewards[collector], amount)
+			if err != nil {
+				panic(fmt.Sprintf("overflow in self-collected voting rewards for %s", collector))
+			}
+		}
+	}
+
+	numPartitions := CalculateNumRewardPartitions(actualRewardCount, f, epochSchedule, slot)
+
+	var totalVotingRewards uint64
+	for _, v := range validatorRewards {
+		totalVotingRewards += v.Load()
+	}
+	mlog.Log.Infof("Rewards Phase 2: %d records (skippedNilReward=%d), totalStakerRewards=%d, totalVotingRewards=%d, validatorCount=%d, numPartitions=%d",
+		actualRewardCount, phase2SkippedNilReward,
+		phase2TotalStakerRewards, totalVotingRewards, len(validatorRewards), numPartitions)
+
+	// ==================== PHASE 3: Parallel partition bucketing ====================
+	numPartsInt := int(numPartitions)
+	partitions := make([][]PartitionRewardRecord, numPartsInt)
+
+	if actualRewardCount > 0 {
+		workerPartIdx := make([][]uint32, workers)
+		workerPartCounts := make([][]int, workers)
+
+		wg.Add(workers)
+		for w := range workers {
+			go func(workerID int) {
+				defer wg.Done()
+				recs := workerRewards[workerID]
+				if len(recs) == 0 {
+					return
+				}
+				pIdxs := make([]uint32, len(recs))
+				counts := make([]int, numPartsInt)
+				for i := range recs {
+					p := uint32(CalculateRewardPartitionForPubkey(recs[i].StakePubkey, blockhash, numPartitions))
+					pIdxs[i] = p
+					counts[p]++
+				}
+				workerPartIdx[workerID] = pIdxs
+				workerPartCounts[workerID] = counts
+			}(w)
+		}
+		wg.Wait()
+
+		// Prefix-sum partition sizes and per-worker write offsets into one
+		// contiguous pointer-free backing slice (zero GC scan overhead).
+		backing := make([]PartitionRewardRecord, actualRewardCount)
+		workerOffsets := make([][]int, workers)
+		for w := range workers {
+			if len(workerRewards[w]) > 0 {
+				workerOffsets[w] = make([]int, numPartsInt)
+			}
+		}
+		cursor := 0
+		for p := range numPartsInt {
+			partStart := cursor
+			for w := range workers {
+				if workerPartCounts[w] == nil {
+					continue
+				}
+				c := workerPartCounts[w][p]
+				workerOffsets[w][p] = cursor - partStart
+				cursor += c
+			}
+			if cursor > partStart {
+				partitions[p] = backing[partStart:cursor:cursor]
+			}
+		}
+
+		// Lock-free parallel scatter: each worker writes disjoint index ranges.
+		wg.Add(workers)
+		for w := range workers {
+			go func(workerID int) {
+				defer wg.Done()
+				recs := workerRewards[workerID]
+				if len(recs) == 0 {
+					return
+				}
+				pIdxs := workerPartIdx[workerID]
+				offsets := workerOffsets[workerID]
+				for i := range recs {
+					p := pIdxs[i]
+					pos := offsets[p]
+					partitions[p][pos] = recs[i]
+					offsets[p] = pos + 1
+				}
+				workerRewards[workerID] = nil
+				workerPartIdx[workerID] = nil
+			}(w)
+		}
+		wg.Wait()
+	}
+
+	// Optional disk spool materialization for legacy callers/tests that inspect
+	// SpoolDir files directly. Production replay sets mode.InMemory=true.
+	var spoolDir string
+	if !mode.InMemory {
+		var err error
+		spoolDir, err = os.MkdirTemp(filepath.Join(acctsDb.AcctsDir, ".."), fmt.Sprintf("reward-plan-%d-", slot))
+		if err != nil {
+			return nil, fmt.Errorf("creating reward plan directory: %w", err)
+		}
+		defer func() {
+			if result == nil {
+				_ = os.RemoveAll(spoolDir)
+			}
+		}()
+
+		if err := writePartitionsToSpoolDir(spoolDir, slot, partitions); err != nil {
+			return nil, err
+		}
+	}
+
+	if noTowerPoints {
+		// Agave calculate_validator_rewards returns None and the bank uses
+		// the default PointValue (zero points and zero rewards).
+		pv = PointValue{}
+	} else if mode.FullAlpenglow {
+		// Agave records zero total_points for a full Alpenglow epoch. The
+		// per-delegation values above are already final lamport rewards.
+		pv.Points = wide.Uint128{}
+	}
+
+	return &StreamingRewardsResult{
+		SpoolDir:             spoolDir,
+		SpoolSlot:            slot,
+		Partitions:           partitions,
+		TotalPoints:          pv.Points,
+		RewardBudget:         pv.Rewards,
+		TotalStakerRewards:   phase2TotalStakerRewards,
+		ValidatorRewards:     validatorRewards,
+		SelfCollectorRewards: selfCollectorRewards,
+		VoteCommissions:      voteCommissions,
+		NumStakeRewards:      actualRewardCount,
+		NumPartitions:        numPartitions,
+	}, nil
+}
+
+func writePartitionsToSpoolDir(spoolDir string, slot uint64, partitions [][]PartitionRewardRecord) error {
+	workers := min(len(partitions), max(1, runtime.GOMAXPROCS(0)))
+	if workers == 0 {
+		return nil
+	}
+	var nextPart atomic.Uint64
+	var firstErr error
+	var errOnce sync.Once
+	setErr := func(err error) {
+		errOnce.Do(func() { firstErr = err })
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			var buf [SpoolRecordSize]byte
+			for {
+				p := int(nextPart.Add(1) - 1)
+				if p >= len(partitions) {
+					return
+				}
+				recs := partitions[p]
+				if len(recs) == 0 {
+					continue
+				}
+				path := partitionFilePath(spoolDir, slot, uint32(p))
+				f, err := os.Create(path)
+				if err != nil {
+					setErr(fmt.Errorf("creating partition %d spool file: %w", p, err))
+					return
+				}
+				bw := bufio.NewWriterSize(f, 64<<10)
+				for i := range recs {
+					r := &recs[i]
+					copy(buf[0:32], r.StakePubkey[:])
+					copy(buf[32:64], r.VotePubkey[:])
+					binary.LittleEndian.PutUint64(buf[64:72], r.StakeLamports)
+					binary.LittleEndian.PutUint64(buf[72:80], r.CreditsObserved)
+					binary.LittleEndian.PutUint64(buf[80:88], r.RewardLamports)
+					if _, err := bw.Write(buf[:]); err != nil {
+						f.Close()
+						setErr(fmt.Errorf("writing partition %d spool: %w", p, err))
+						return
+					}
+				}
+				if err := bw.Flush(); err != nil {
+					f.Close()
+					setErr(fmt.Errorf("flushing partition %d spool: %w", p, err))
+					return
+				}
+				if err := f.Close(); err != nil {
+					setErr(fmt.Errorf("closing partition %d spool: %w", p, err))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// CalculateRewardsStreaming performs a parallel calculation of stake rewards
+// from a stake account stream. When mode.InMemory is true, partitions stay in
+// memory without creating temporary spool files.
 func CalculateRewardsStreaming(
 	acctsDb *accountsdb.AccountsDb,
 	slot uint64,
@@ -978,7 +1838,7 @@ func CalculateRewardsStreaming(
 		return nil, fmt.Errorf("reward calculation requires a single parent stake stream")
 	}
 	source := StakeAccountStream(func(visit StakeAccountVisitor) (int, error) {
-		return global.StreamStakeAccounts(acctsDb, slot, visit)
+		return global.StreamStakeAccountsWithMeta(context.Background(), acctsDb, slot, visit)
 	})
 	if len(stakeSources) == 1 {
 		if stakeSources[0] == nil {
@@ -986,362 +1846,39 @@ func CalculateRewardsStreaming(
 		}
 		source = stakeSources[0]
 	}
-	minimum := minimumStakeDelegation(slotCtx)
-	removeInactiveStakes := f.IsActive(features.RemoveInactiveStakes)
-	// Distinct parent banks can calculate the same boundary slot. Their plans
-	// must never share filenames: a later speculative calculation must not
-	// truncate partitions retained by another bank.
-	spoolDir, err := os.MkdirTemp(filepath.Join(acctsDb.AcctsDir, ".."), fmt.Sprintf("reward-plan-%d-", slot))
-	if err != nil {
-		return nil, fmt.Errorf("creating reward plan directory: %w", err)
-	}
-	defer func() {
-		if result == nil {
-			_ = os.RemoveAll(spoolDir)
+
+	// Collect into bounded chunks so Phase 1, 2, and 3 execute in parallel across
+	// all cores without intermediate disk spools.
+	const chunkCap = 4096
+	var shardsMu sync.Mutex
+	var shards [][]StakeDelegationRecord
+	chunk := make([]StakeDelegationRecord, 0, chunkCap)
+
+	_, err := source(func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs, lamports, dataLen uint64) {
+		rec := StakeDelegationRecord{
+			Pubkey:          pk,
+			Delegation:      *delegation,
+			CreditsObserved: creditsObs,
+			AccountLamports: lamports,
+			DataLen:         dataLen,
 		}
-	}()
-
-	mlog.Log.Infof("Rewards: voteCache has %d entries, minimum stake delegation=%d", len(voteCache), minimum)
-
-	// ==================== PHASE 1: Calculate total points + write points spool ====================
-	pointsWriter, err := NewPointsSpoolWriter(spoolDir, slot)
-	if err != nil {
-		return nil, fmt.Errorf("creating points spool: %w", err)
-	}
-	pointsPath := pointsWriter.Path()
-
-	var totalPoints wide.Uint128
-	var totalPointsMu sync.Mutex
-	var phase1StakeCount atomic.Int64
-	var phase1BelowMinimum atomic.Int64
-	var phase1NoVoteState atomic.Int64
-	var phase1ZeroPoints atomic.Int64
-	var phase1TotalStakeLamports atomic.Uint64
-
-	// Channel + single-writer goroutine for points spool writes
-	type pointsWriteRequest struct {
-		record *PointsSpoolRecord
-	}
-	pointsWriteChan := make(chan pointsWriteRequest, 10000)
-	var pointsWriteErr atomic.Pointer[error]
-	var pointsWriterWg sync.WaitGroup
-	pointsWriterWg.Add(1)
-
-	go func() {
-		defer pointsWriterWg.Done()
-		for req := range pointsWriteChan {
-			if pointsWriteErr.Load() != nil {
-				continue
-			}
-			if err := pointsWriter.WriteRecord(req.record); err != nil {
-				pointsWriteErr.Store(&err)
-			}
+		shardsMu.Lock()
+		chunk = append(chunk, rec)
+		if len(chunk) == chunkCap {
+			shards = append(shards, chunk)
+			chunk = make([]StakeDelegationRecord, 0, chunkCap)
 		}
-	}()
-
-	_, err = source(
-		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs uint64) {
-			if delegation.StakeLamports < minimum {
-				phase1BelowMinimum.Add(1)
-				return
-			}
-
-			// Check the rewarded epoch before calculating points or scheduling
-			// credits-only writes. Stake cooling down in that epoch remains eligible.
-			if removeInactiveStakes {
-				status := delegation.StakeActivatingAndDeactivatingV2(rewardedEpoch, stakeHistory, newWarmupCooldownRateEpoch)
-				if status.Effective == 0 && status.Activating == 0 {
-					return
-				}
-			}
-
-			voterPk := delegation.VoterPubkey
-			voteState := voteCache[voterPk]
-			if voteState == nil {
-				phase1NoVoteState.Add(1)
-				return
-			}
-
-			delegWithCredits := *delegation
-			delegWithCredits.CreditsObserved = creditsObs
-			pcs := calculateStakePointsAndCredits(pk, stakeHistory, &delegWithCredits, voteState, newWarmupCooldownRateEpoch, rewardedEpoch, mode)
-
-			zero128 := wide.Uint128FromUint64(0)
-			if pcs.Points.Eq(zero128) {
-				phase1ZeroPoints.Add(1)
-			}
-
-			totalPointsMu.Lock()
-			totalPoints = totalPoints.Add(pcs.Points)
-			totalPointsMu.Unlock()
-			phase1StakeCount.Add(1)
-			phase1TotalStakeLamports.Add(delegation.StakeLamports)
-
-			// Precompute the full forceCreditsUpdate flag using the same three
-			// triggers as CalculateStakeRewardsForAcct:
-			forceCredits := shouldForceCreditsOnly(
-				pcs, pointValue.Rewards, delegation.ActivationEpoch,
-				rewardedEpoch, creditsObs, mode,
-			)
-
-			// Only write points records that Phase 2 will actually use:
-			// - forceCredits records produce spool records with 0 rewards
-			// - Non-zero points records produce actual rewards
-			// - Zero points without forceCredits → nil reward → skip
-			if pcs.Points.Eq(zero128) && !forceCredits {
-				return
-			}
-
-			pointsWriteChan <- pointsWriteRequest{record: &PointsSpoolRecord{
-				StakePubkey:                         pk,
-				VotePubkey:                          delegation.VoterPubkey,
-				Points:                              pcs.Points,
-				NewCreditsObserved:                  pcs.NewCreditsObserved,
-				StakeLamports:                       delegation.StakeLamports,
-				ForceCreditsUpdateWithSkippedReward: forceCredits,
-			}}
-		})
-
-	close(pointsWriteChan)
-	pointsWriterWg.Wait()
-
+		shardsMu.Unlock()
+	})
 	if err != nil {
-		pointsWriter.Close()
-		CleanupPointsSpoolFile(pointsPath)
 		return nil, fmt.Errorf("phase 1 streaming stakes for points: %w", err)
 	}
-
-	if werr := pointsWriteErr.Load(); werr != nil {
-		pointsWriter.Close()
-		CleanupPointsSpoolFile(pointsPath)
-		return nil, fmt.Errorf("points spool write failed: %w", *werr)
+	if len(chunk) > 0 {
+		shards = append(shards, chunk)
 	}
 
-	if err := pointsWriter.Close(); err != nil {
-		CleanupPointsSpoolFile(pointsPath)
-		return nil, fmt.Errorf("points spool close failed: %w", err)
-	}
-
-	mlog.Log.Infof("Rewards Phase 1: %d stakes (belowMin=%d, noVote=%d, zeroPoints=%d), totalStakeLamports=%d, totalPoints=%s, totalRewards=%d, pointsSpoolRecords=%d",
-		phase1StakeCount.Load(), phase1BelowMinimum.Load(), phase1NoVoteState.Load(), phase1ZeroPoints.Load(),
-		phase1TotalStakeLamports.Load(), totalPoints.String(), pointValue.Rewards, pointsWriter.Count())
-
-	// ==================== PHASE 2: Replay points spool → compute rewards → write temp spool ====================
-	pv := PointValue{Rewards: pointValue.Rewards, Points: totalPoints}
-	var commissionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions
-	if f.IsActive(features.DelayCommissionUpdates) {
-		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch)
-		if err != nil {
-			CleanupPointsSpoolFile(pointsPath)
-			return nil, err
-		}
-	}
-	var voteCommissions map[solana.PublicKey]uint8
-	if !f.IsActive(features.CustomCommissionCollector) && !f.IsActive(features.CommissionRateInBasisPoints) {
-		voteCommissions = make(map[solana.PublicKey]uint8, len(voteCache))
-		for votePubkey, selected := range voteCache {
-			if historical := commissionVoteStates[votePubkey]; historical != nil {
-				selected = historical
-			}
-			if selected != nil {
-				voteCommissions[votePubkey] = uint8(voteInflationCommissionBPS(selected, false) / 100)
-			}
-		}
-	}
-
-	tempWriter, err := NewTempSpoolWriter(spoolDir, slot)
-	if err != nil {
-		CleanupPointsSpoolFile(pointsPath)
-		return nil, fmt.Errorf("creating temp spool: %w", err)
-	}
-	tempPath := tempWriter.Path()
-
-	validatorRewards := make(map[solana.PublicKey]*atomic.Uint64)
-	selfCollectorRewards := make(map[solana.PublicKey]uint64)
-
-	pointsReader, err := NewPointsSpoolReader(pointsPath)
-	if err != nil {
-		CleanupPointsSpoolFile(pointsPath)
-		tempWriter.Close()
-		CleanupTempSpoolFile(tempPath)
-		return nil, fmt.Errorf("opening points spool reader: %w", err)
-	}
-
-	var phase2SkippedNilReward int64
-	var phase2TotalStakerRewards uint64
-	zero128 := wide.Uint128FromUint64(0)
-
-	for {
-		rec, err := pointsReader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			pointsReader.Close()
-			CleanupPointsSpoolFile(pointsPath)
-			tempWriter.Close()
-			CleanupTempSpoolFile(tempPath)
-			return nil, fmt.Errorf("reading points spool: %w", err)
-		}
-
-		// ForceCreditsUpdateWithSkippedReward was fully precomputed in Phase 1
-		// (covers pcs.ForceCredits, pointValue.Rewards==0, activationEpoch==rewardedEpoch)
-		if rec.ForceCreditsUpdateWithSkippedReward {
-			// Credits update only — write spool record with 0 rewards
-			if err := tempWriter.WriteRecord(&SpoolRecord{
-				StakePubkey:     rec.StakePubkey,
-				VotePubkey:      rec.VotePubkey,
-				StakeLamports:   rec.StakeLamports,
-				CreditsObserved: rec.NewCreditsObserved,
-				RewardLamports:  0,
-			}); err != nil {
-				pointsReader.Close()
-				CleanupPointsSpoolFile(pointsPath)
-				tempWriter.Close()
-				CleanupTempSpoolFile(tempPath)
-				return nil, fmt.Errorf("temp spool write failed: %w", err)
-			}
-			continue
-		}
-
-		// 2. Zero points or zero totalPoints → nil reward
-		if rec.Points.Eq(zero128) || pv.Points.Eq(zero128) {
-			phase2SkippedNilReward++
-			continue
-		}
-
-		// 3. Tower points are scaled across the inflation pool. Full
-		// Alpenglow points are already the delegation's lamport reward.
-		rewards128 := rec.Points
-		if !mode.FullAlpenglow {
-			rewards128 = rec.Points.Mul(wide.Uint128FromUint64(pv.Rewards)).Div(pv.Points)
-		}
-		if !rewards128.IsUint64() {
-			phase2SkippedNilReward++
-			continue
-		}
-		rewards := rewards128.Uint64()
-		if rewards == 0 {
-			phase2SkippedNilReward++
-			continue
-		}
-
-		// 4. Commission split
-		voteState := voteCache[rec.VotePubkey]
-		if voteState == nil {
-			phase2SkippedNilReward++
-			continue
-		}
-		commissionVoteState := voteState
-		if commissionVoteStates != nil {
-			if historicalVoteState := commissionVoteStates[rec.VotePubkey]; historicalVoteState != nil {
-				commissionVoteState = historicalVoteState
-			}
-		}
-		useBasisPoints := f.IsActive(features.CommissionRateInBasisPoints)
-		splitResult := voteCommissionSplit(commissionVoteState, rewards, mode.FullAlpenglow, useBasisPoints)
-		if !mode.FullAlpenglow && splitResult.IsSplit && (splitResult.VoterPortion == 0 || splitResult.StakerPortion == 0) {
-			phase2SkippedNilReward++
-			continue
-		}
-
-		phase2TotalStakerRewards += splitResult.StakerPortion
-
-		if err := tempWriter.WriteRecord(&SpoolRecord{
-			StakePubkey:     rec.StakePubkey,
-			VotePubkey:      rec.VotePubkey,
-			StakeLamports:   rec.StakeLamports,
-			CreditsObserved: rec.NewCreditsObserved,
-			RewardLamports:  splitResult.StakerPortion,
-		}); err != nil {
-			pointsReader.Close()
-			CleanupPointsSpoolFile(pointsPath)
-			tempWriter.Close()
-			CleanupTempSpoolFile(tempPath)
-			return nil, fmt.Errorf("temp spool write failed: %w", err)
-		}
-
-		accumulateVotingReward(validatorRewards, rec.VotePubkey, voteState,
-			f.IsActive(features.CustomCommissionCollector), splitResult.VoterPortion, selfCollectorRewards)
-	}
-
-	pointsReader.Close()
-	CleanupPointsSpoolFile(pointsPath)
-
-	if err := tempWriter.Close(); err != nil {
-		CleanupTempSpoolFile(tempPath)
-		return nil, fmt.Errorf("temp spool close failed: %w", err)
-	}
-
-	// ==================== Calculate numPartitions from ACTUAL count ====================
-	actualRewardCount := uint64(tempWriter.Count())
-	numPartitions := CalculateNumRewardPartitions(actualRewardCount, f, epochSchedule, slot)
-
-	var totalVotingRewards uint64
-	for _, v := range validatorRewards {
-		totalVotingRewards += v.Load()
-	}
-	mlog.Log.Infof("Rewards Phase 2: %d records (skippedNilReward=%d), totalStakerRewards=%d, totalVotingRewards=%d, validatorCount=%d, numPartitions=%d",
-		actualRewardCount, phase2SkippedNilReward,
-		phase2TotalStakerRewards, totalVotingRewards, len(validatorRewards), numPartitions)
-
-	// ==================== PHASE 3: Read temp spool, assign partitions, write per-partition spools ====================
-	tempReader, err := NewTempSpoolReader(tempPath)
-	if err != nil {
-		CleanupTempSpoolFile(tempPath)
-		return nil, fmt.Errorf("opening temp spool reader: %w", err)
-	}
-
-	partitionWriters := NewPartitionedSpoolWriters(spoolDir, slot, numPartitions)
-
-	for {
-		rec, err := tempReader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			tempReader.Close()
-			partitionWriters.Close()
-			CleanupTempSpoolFile(tempPath)
-			CleanupPartitionedSpoolFiles(spoolDir, slot, numPartitions)
-			return nil, fmt.Errorf("reading temp spool: %w", err)
-		}
-
-		rec.PartitionIndex = uint32(CalculateRewardPartitionForPubkey(rec.StakePubkey, blockhash, numPartitions))
-
-		if err := partitionWriters.WriteRecord(rec); err != nil {
-			tempReader.Close()
-			partitionWriters.Close()
-			CleanupTempSpoolFile(tempPath)
-			CleanupPartitionedSpoolFiles(spoolDir, slot, numPartitions)
-			return nil, fmt.Errorf("partition spool write: %w", err)
-		}
-	}
-
-	tempReader.Close()
-	CleanupTempSpoolFile(tempPath)
-
-	if err := partitionWriters.Close(); err != nil {
-		CleanupPartitionedSpoolFiles(spoolDir, slot, numPartitions)
-		return nil, fmt.Errorf("partition spool close failed: %w", err)
-	}
-
-	reportedPoints := totalPoints
-	if mode.FullAlpenglow {
-		// Agave records zero total_points for a full Alpenglow epoch. The
-		// per-delegation values above are already final lamport rewards.
-		reportedPoints = wide.Uint128{}
-	}
-
-	return &StreamingRewardsResult{
-		SpoolDir:             spoolDir,
-		SpoolSlot:            slot,
-		TotalPoints:          reportedPoints,
-		TotalStakerRewards:   phase2TotalStakerRewards,
-		ValidatorRewards:     validatorRewards,
-		SelfCollectorRewards: selfCollectorRewards,
-		VoteCommissions:      voteCommissions,
-		NumStakeRewards:      actualRewardCount,
-		NumPartitions:        numPartitions,
-	}, nil
+	return CalculateRewardsFromShards(
+		acctsDb, slot, stakeHistory, newWarmupCooldownRateEpoch,
+		voteCache, pointValue, rewardedEpoch, blockhash, slotCtx, f, epochSchedule, mode, shards,
+	)
 }

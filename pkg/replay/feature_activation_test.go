@@ -26,6 +26,11 @@ func TestSIMD0433ActivatesInBoundaryBank(t *testing.T) {
 	testFeatureActivatesInBoundaryBank(t, features.LoaderV3SetProgramDataToELFLength, "EhisBfVtGvEA8bVCVN5VMaYEaX6iTfoUrmcDi8LY7Kxy", 480384000)
 }
 
+func TestSIMD0391ActivatesWithoutProgramBuffer(t *testing.T) {
+	// Agave enables fixed-point math even when the program upgrade fails.
+	testFeatureActivatesInBoundaryBank(t, features.UpgradeBpfStakeProgramToV5_1, "s51VGwCAgebo2745DSUris72RavoLkXGUmVJosESCXr", 1234)
+}
+
 func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate, featureKey string, slot uint64) {
 	t.Helper()
 	dir := t.TempDir()
@@ -187,14 +192,8 @@ func testPubkey(seed byte) solana.PublicKey {
 	return solana.PublicKeyFromBytes(raw[:])
 }
 
-func TestBuildCoreBpfProgramUpgrade(t *testing.T) {
-	slot := uint64(1234)
-	upgradeAuthority := testPubkey(9)
-	rentSysvar := &sealevel.SysvarRent{
-		LamportsPerUint8Year: 1,
-		ExemptionThreshold:   2,
-	}
-
+func stakeProgramUpgradeFixture(t *testing.T, rentSysvar *sealevel.SysvarRent, upgradeAuthority solana.PublicKey, newElf []byte) (*accounts.Account, *accounts.Account, *accounts.Account) {
+	t.Helper()
 	programDataAddress, err := deriveUpgradeableLoaderProgramDataAddress(a.StakeProgramAddr)
 	require.NoError(t, err)
 
@@ -234,7 +233,6 @@ func TestBuildCoreBpfProgramUpgrade(t *testing.T) {
 		RentEpoch: math.MaxUint64,
 	}
 
-	newElf := fixtures.Load(t, "sbpf", "noop_aligned.so")
 	sourceBufferStateBytes, err := marshalUpgradeableLoaderStateSized(&sealevel.UpgradeableLoaderState{
 		Type: sealevel.UpgradeableLoaderStateTypeBuffer,
 		Buffer: sealevel.UpgradeableLoaderStateBuffer{
@@ -252,12 +250,24 @@ func TestBuildCoreBpfProgramUpgrade(t *testing.T) {
 		RentEpoch: math.MaxUint64,
 	}
 
+	return targetProgram, targetProgramData, sourceBuffer
+}
+
+func TestBuildCoreBpfProgramUpgrade(t *testing.T) {
+	slot := uint64(1234)
+	upgradeAuthority := testPubkey(9)
+	rentSysvar := &sealevel.SysvarRent{
+		LamportsPerUint8Year: 1,
+		ExemptionThreshold:   2,
+	}
+	newElf := fixtures.Load(t, "sbpf", "noop_aligned.so")
+	targetProgram, targetProgramData, sourceBuffer := stakeProgramUpgradeFixture(t, rentSysvar, upgradeAuthority, newElf)
 	migration, err := buildCoreBpfProgramUpgrade(slot, rentSysvar, targetProgram, targetProgramData, sourceBuffer, "Stake")
 	require.NoError(t, err)
 
 	require.Len(t, migration.modifiedAccts, 2)
 	upgradedProgramData := migration.modifiedAccts[0]
-	assert.Equal(t, programDataAddress, upgradedProgramData.Key)
+	assert.Equal(t, targetProgramData.Key, upgradedProgramData.Key)
 	assert.Equal(t, a.BpfLoaderUpgradeableAddr, upgradedProgramData.Owner)
 	assert.False(t, upgradedProgramData.Executable)
 	assert.Equal(t, rentSysvar.MinimumBalance(uint64(upgradeableLoaderProgramDataMetadataSize+len(newElf))), upgradedProgramData.Lamports)
@@ -281,6 +291,110 @@ func TestBuildCoreBpfProgramUpgrade(t *testing.T) {
 	assert.Equal(t, sourceBuffer.Data, migration.parentAccts[1].Data)
 	assert.Equal(t, targetProgramData.Lamports+sourceBuffer.Lamports, migration.lamportsToBurn)
 	assert.Equal(t, upgradedProgramData.Lamports, migration.lamportsToFund)
+}
+
+func TestStakeProgramFeatureActivation(t *testing.T) {
+	const slot, capitalization = uint64(1234), uint64(1_000_000_000)
+	oldRent := sealevel.SysvarCache.Rent
+	t.Cleanup(func() { sealevel.SysvarCache.Rent = oldRent })
+	rent := sealevel.NewDefaultRentSysvar()
+	// Seed the on-chain features and buffers independently of the gate registry.
+	type upgrade struct {
+		gate            features.FeatureGate
+		feature, buffer solana.PublicKey
+		elf             []byte
+	}
+	v5 := upgrade{
+		gate:    features.UpgradeBpfStakeProgramToV5,
+		feature: solana.MustPublicKeyFromBase58("STk5Xj8hdAx3sTzmtJ3QysKkq6X2A3yj73JtxttiRyk"),
+		buffer:  solana.MustPublicKeyFromBase58("4EBQBjw1kqF1dqUBb6fc5Ji4tCEQgNf9ESGGX3smwXwh"),
+		elf:     fixtures.Load(t, "sbpf", "noop_aligned.so"),
+	}
+	v51 := upgrade{
+		gate:    features.UpgradeBpfStakeProgramToV5_1,
+		feature: solana.MustPublicKeyFromBase58("s51VGwCAgebo2745DSUris72RavoLkXGUmVJosESCXr"),
+		buffer:  solana.MustPublicKeyFromBase58("p51x11QCYMHwuVS1MBcLHKb3MezWyqGS5BEB41CA1dk"),
+		elf:     fixtures.Load(t, "sbpf", "rodata.so"),
+	}
+	for _, tc := range []struct {
+		name    string
+		pending []upgrade
+	}{
+		{"v5", []upgrade{v5}},
+		{"v5.1 after v5", []upgrade{v51}},
+		{"both at one boundary", []upgrade{v5, v51}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+			db, err := accountsdb.OpenDb(dir)
+			require.NoError(t, err)
+			t.Cleanup(db.CloseDb)
+			db.InitCaches()
+			program, oldData, _ := stakeProgramUpgradeFixture(t, &rent, testPubkey(9), nil)
+			inputs := []*accounts.Account{program, oldData,
+				{Key: sealevel.SysvarRentAddr, Lamports: 1, Data: rent.MustMarshal()}}
+			if tc.pending[0].gate == v51.gate {
+				previous := slot - 100
+				data, err := features.MarshalFeatureAcct(&features.FeatureAcct{ActivatedAt: &previous})
+				require.NoError(t, err)
+				inputs = append(inputs, &accounts.Account{Key: v5.feature, Owner: a.FeatureAddr, Lamports: 1, Data: data})
+			}
+			burn := oldData.Lamports
+			for _, step := range tc.pending {
+				_, _, buffer := stakeProgramUpgradeFixture(t, &rent, testPubkey(9), step.elf)
+				buffer.Key = step.buffer
+				inputs = append(inputs, buffer, &accounts.Account{Key: step.feature, Owner: a.FeatureAddr, Lamports: 1, Data: make([]byte, 9)})
+				burn += buffer.Lamports
+			}
+			seedDurableAccounts(t, db, inputs, slot-1)
+			ctx := &ReplayCtx{Capitalization: capitalization}
+			before, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+			require.Empty(t, writes)
+			require.Empty(t, parents)
+			require.Equal(t, tc.pending[0].gate == v51.gate, before.IsActive(v5.gate))
+			require.False(t, before.IsActive(v51.gate))
+
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, nil, db))
+			db.AddProgramToCache(oldData.Key, &accountsdb.ProgramCacheEntry{})
+			active, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+			require.False(t, db.ProgramCached(oldData.Key))
+			require.Len(t, writes, 2*len(tc.pending)+1)
+			require.Len(t, parents, len(writes))
+			byKey := make(map[solana.PublicKey]*accounts.Account)
+			for i, acct := range writes {
+				require.Equal(t, acct.Key, parents[i].Key)
+				require.NotContains(t, byKey, acct.Key)
+				byKey[acct.Key] = acct
+				if acct.Key == oldData.Key {
+					require.Equal(t, oldData.Data, parents[i].Data)
+				}
+			}
+			for _, step := range tc.pending {
+				activation, ok := active.ActivationSlot(step.gate)
+				require.True(t, ok)
+				require.Equal(t, slot, activation)
+				require.Contains(t, byKey, step.buffer)
+				require.Zero(t, byKey[step.buffer].Lamports)
+				require.Empty(t, byKey[step.buffer].Data)
+			}
+			final := tc.pending[len(tc.pending)-1]
+			require.Contains(t, byKey, oldData.Key)
+			require.Equal(t, final.elf, byKey[oldData.Key].Data[upgradeableLoaderProgramDataMetadataSize:])
+			wantCap := capitalization - burn + rent.MinimumBalance(uint64(upgradeableLoaderProgramDataMetadataSize+len(final.elf)))
+			require.Equal(t, wantCap, ctx.Capitalization)
+
+			seedDurableAccounts(t, db, writes, slot)
+			for _, boundary := range []bool{false, true} {
+				resumed, writes, parents := scanAndEnableFeatures(db, ctx, slot+1, boundary)
+				require.True(t, active.Equal(resumed))
+				require.Empty(t, writes)
+				require.Empty(t, parents)
+				require.Equal(t, wantCap, ctx.Capitalization)
+			}
+		})
+	}
 }
 
 func TestBuildCoreBpfProgramUpgrade_UpgradeAuthorityMismatch(t *testing.T) {
