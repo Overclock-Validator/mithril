@@ -424,13 +424,14 @@ func writeDifferentialDump(t *testing.T, w io.Writer, n int) {
 	t.Logf("generated=%d verified=%d verified_by_version=%v", generated, verified, verifiedByVersion)
 }
 
-// Golden derived from the pre-optimization e1204b32 interpreter with this
-// generator (seed 12345). Do not regenerate from candidate output alone.
+// Golden derived from the pre-optimization e1204b32 interpreter with only
+// the NEG32 result masked to 32 bits, using this generator (seed 12345).
+// Do not regenerate from candidate output alone.
 // Covers 1024 programs per version; dumps compare results, errors, CU and memory.
 func TestDifferentialGolden(t *testing.T) {
 	h := sha256.New()
 	writeDifferentialDump(t, h, 4096)
-	const want = "ccc16b4021e784342a7200a3d8911d362d2ab11a5ddefccf1c93880a704426b0"
+	const want = "d49975ef5edd2af3393e0d675896606c8683cd1290f3aa5eb92e54cef7420e83"
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != want {
 		t.Fatalf("differential drift: got %s, want %s", got, want)
 	}

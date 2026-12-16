@@ -366,7 +366,7 @@ func main() {
 		"MOVQ Frame_RetAddr(R13), R8", "DECQ R8")
 
 	add("Neg64", dst, "NEGQ "+rDst)
-	add("Neg32", dst, "MOVL "+rDst+", DX", "NEGL DX", "MOVLQSX DX, DX", "MOVQ DX, "+rDst)
+	add("Neg32", dst, "MOVL "+rDst+", DX", "NEGL DX", "MOVQ DX, "+rDst)
 	add("Hor64", dst, "SHRQ $32, AX", "SHLQ $32, AX", "ORQ AX, "+rDst)
 
 	// Append the alternatives so every original handler retains its ID.

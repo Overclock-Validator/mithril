@@ -252,8 +252,47 @@ func TestRunFastCaseClasses(t *testing.T) {
 	}
 }
 
+// NEG32 must clear the upper 32 bits even when bit 31 of the result is set.
+func TestNeg32ZeroExtends(t *testing.T) {
+	oldFast, oldAsm := useFastLoop, useAsmLoop
+	defer func() { useFastLoop, useAsmLoop = oldFast, oldAsm }()
+	for _, mode := range []struct {
+		name      string
+		fast, asm bool
+	}{
+		{"interpreter", false, false},
+		{"fast", true, false},
+		{"assembly", true, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.asm && !asmLoopAvailable() {
+				t.Skip("assembly interpreter unavailable")
+			}
+			useFastLoop, useAsmLoop = mode.fast, mode.asm
+			for _, ver := range []uint32{sbpfver.SbpfVersionV0, sbpfver.SbpfVersionV1, sbpfver.SbpfVersionV3} {
+				p := mkProgram([]Slot{
+					slot(OpMov64Imm, 6, 0, 0, 19),
+					slot(OpNeg32, 6, 0, 0, 0),
+					slot(OpMov64Reg, 0, 6, 0, 0),
+					slot(OpExit, 0, 0, 0, 0),
+				}, ver)
+				if err := p.Verify(); err != nil {
+					t.Fatal(err)
+				}
+				meter := cu.NewComputeMeter(100)
+				ip := NewInterpreter(p, &VMOpts{HeapMax: 32768, ComputeMeter: &meter, Syscalls: noSyscalls})
+				got, _, err := ip.Run()
+				ip.Finish()
+				if err != nil || got != 0x00000000ffffffed {
+					t.Errorf("v%d NEG32(19) = %#016x, err %v, want 0x00000000ffffffed", ver, got, err)
+				}
+			}
+		})
+	}
+}
+
 // neg64, neg32 and hor64 run in the fast loop wherever the version has them,
-// with the reference's results (neg32 sign-extends its 32-bit result), and the
+// with the reference's results (neg32 zero-extends its 32-bit result), and the
 // loop itself completes them instead of handing them back.
 func TestFastLoopNegAndHor(t *testing.T) {
 	values := []uint64{0, 1, 5, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x8000000000000000, 0xfffffffffffffffb, 0x123456789abcdef0}
@@ -275,7 +314,7 @@ func TestFastLoopNegAndHor(t *testing.T) {
 		}
 		if !v.DisableNeg() {
 			add("neg64", OpNeg64, 0, func(x uint64) uint64 { return uint64(-int64(x)) })
-			add("neg32", OpNeg32, 0, func(x uint64) uint64 { return uint64(-int32(x)) })
+			add("neg32", OpNeg32, 0, func(x uint64) uint64 { return uint64(-uint32(x)) })
 		}
 		if v.DisableLddw() {
 			add("hor64", OpHor64Imm, 0x9abcdef1, func(x uint64) uint64 { return x | 0x9abcdef1<<32 })

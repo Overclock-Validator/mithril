@@ -520,7 +520,7 @@ func (ip *Interpreter) runFast(r *[16]uint64, pc int64, due, budget uint64, f fa
 			if f.disableNeg {
 				return pc, due
 			}
-			r[ins.Dst()] = uint64(-int32(r[ins.Dst()]))
+			r[ins.Dst()] = uint64(-uint32(r[ins.Dst()]))
 		case OpHor64Imm:
 			if !f.disableLddw {
 				return pc, due

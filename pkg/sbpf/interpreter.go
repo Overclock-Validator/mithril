@@ -1855,7 +1855,7 @@ func (ip *Interpreter) executeCold(ins Slot, pc int64, r *[16]uint64) (int64, er
 			err = ExcInvalidInstr
 			break
 		}
-		r[ins.Dst()] = uint64(-int32(r[ins.Dst()]))
+		r[ins.Dst()] = uint64(-uint32(r[ins.Dst()]))
 		pc++
 	case OpNeg64:
 		if !ip.sbpfVersion.DisableNeg() {
