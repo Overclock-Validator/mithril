@@ -61,3 +61,29 @@ func TestSIMD0317RootedActivation(t *testing.T) {
 	require.True(t, policy.atSlot(proofEnforcement).EnforceCorrectProofSize)
 	require.True(t, policy.atSlot(proofEnforcement).EnforceFixedFECSet)
 }
+
+func TestDiscardUnexpectedDataCompleteStartsTheEpochAfterActivation(t *testing.T) {
+	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 432000}
+	activation := uint64(434160000) // mainnet
+	const enforcement = uint64(434592000)
+	data, err := features.MarshalFeatureAcct(&features.FeatureAcct{ActivatedAt: &activation})
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "accounts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+	db, err := accountsdb.OpenDb(dir)
+	require.NoError(t, err)
+	db.InitCaches()
+	t.Cleanup(db.CloseDb)
+
+	var policy rootedShredFeatures
+	require.NoError(t, policy.refresh(db, schedule, activation-1))
+	require.Equal(t, turbine.ShredFeatures{}, policy.atSlot(enforcement))
+
+	seedDurableAccounts(t, db, []*accounts.Account{
+		{Key: features.DiscardUnexpectedDataCompleteShreds.Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: data},
+	}, activation)
+	require.NoError(t, policy.refresh(db, schedule, activation))
+	require.Equal(t, turbine.ShredFeatures{}, policy.atSlot(enforcement-1))
+	require.Equal(t, turbine.ShredFeatures{DiscardUnexpectedDataComplete: true}, policy.atSlot(enforcement))
+}
