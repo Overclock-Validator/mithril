@@ -52,9 +52,10 @@ type localVotingRewardSnapshot struct {
 }
 
 type rpcVotingRewardSnapshot struct {
-	RewardCount   int                 `json:"reward_count"`
-	TotalLamports int64               `json:"total_lamports"`
-	Rewards       []votingRewardEntry `json:"rewards"`
+	MetadataReported bool                `json:"reward_metadata_reported"`
+	RewardCount      int                 `json:"reward_count"`
+	TotalLamports    int64               `json:"total_lamports"`
+	Rewards          []votingRewardEntry `json:"rewards"`
 }
 
 type votingRewardValue struct {
@@ -107,7 +108,7 @@ type epochBoundaryVotingRewardArtifact struct {
 	RPCFinalized      *rpcVotingRewardSnapshot `json:"rpc_finalized,omitempty"`
 	RPCFinalizedError string                   `json:"rpc_finalized_error,omitempty"`
 
-	LocalVsSource        votingRewardComparisonSummary  `json:"local_vs_source"`
+	LocalVsSource        *votingRewardComparisonSummary `json:"local_vs_source,omitempty"`
 	LocalVsRPCConfirmed  *votingRewardComparisonSummary `json:"local_vs_rpc_confirmed,omitempty"`
 	LocalVsRPCFinalized  *votingRewardComparisonSummary `json:"local_vs_rpc_finalized,omitempty"`
 	SourceVsRPCConfirmed *votingRewardComparisonSummary `json:"source_vs_rpc_confirmed,omitempty"`
@@ -171,7 +172,11 @@ func collectLocalVotingRewards(validatorRewards map[solana.PublicKey]*atomic.Uin
 }
 
 func collectRPCVotingRewards(blockRewards []rpc.BlockReward) (rpcVotingRewardSnapshot, map[string]votingRewardValue) {
-	rewardsByPubkey := make(map[string]votingRewardValue)
+	// A nil map means this source did not supply a rewards list, not that nobody earned voting rewards.
+	var rewardsByPubkey map[string]votingRewardValue
+	if blockRewards != nil {
+		rewardsByPubkey = make(map[string]votingRewardValue)
+	}
 	var totalLamports int64
 
 	for _, reward := range blockRewards {
@@ -189,9 +194,10 @@ func collectRPCVotingRewards(blockRewards []rpc.BlockReward) (rpcVotingRewardSna
 	}
 
 	return rpcVotingRewardSnapshot{
-		RewardCount:   len(rewardsByPubkey),
-		TotalLamports: totalLamports,
-		Rewards:       rewardEntriesFromValues(rewardsByPubkey),
+		MetadataReported: blockRewards != nil,
+		RewardCount:      len(rewardsByPubkey),
+		TotalLamports:    totalLamports,
+		Rewards:          rewardEntriesFromValues(rewardsByPubkey),
 	}, rewardsByPubkey
 }
 
@@ -199,7 +205,10 @@ func rewardValueEqual(left, right votingRewardValue) bool {
 	return left.Lamports == right.Lamports
 }
 
-func summarizeVotingRewardComparison(left, right map[string]votingRewardValue) votingRewardComparisonSummary {
+func summarizeVotingRewardComparison(left, right map[string]votingRewardValue) *votingRewardComparisonSummary {
+	if left == nil || right == nil {
+		return nil
+	}
 	summary := votingRewardComparisonSummary{}
 
 	for _, reward := range left {
@@ -233,24 +242,13 @@ func summarizeVotingRewardComparison(left, right map[string]votingRewardValue) v
 		}
 	}
 
-	return summary
+	return &summary
 }
 
-func buildVotingRewardMismatchRows(local map[string]votingRewardValue, source map[string]votingRewardValue, rpcConfirmed map[string]votingRewardValue, haveRPCConfirmed bool, rpcFinalized map[string]votingRewardValue, haveRPCFinalized bool) []votingRewardMismatchRow {
+func buildVotingRewardMismatchRows(local, source, rpcConfirmed, rpcFinalized map[string]votingRewardValue) []votingRewardMismatchRow {
 	keys := make(map[string]struct{}, len(local)+len(source)+len(rpcConfirmed)+len(rpcFinalized))
-	for pubkey := range local {
-		keys[pubkey] = struct{}{}
-	}
-	for pubkey := range source {
-		keys[pubkey] = struct{}{}
-	}
-	if haveRPCConfirmed {
-		for pubkey := range rpcConfirmed {
-			keys[pubkey] = struct{}{}
-		}
-	}
-	if haveRPCFinalized {
-		for pubkey := range rpcFinalized {
+	for _, snapshot := range []map[string]votingRewardValue{local, source, rpcConfirmed, rpcFinalized} {
+		for pubkey := range snapshot {
 			keys[pubkey] = struct{}{}
 		}
 	}
@@ -276,9 +274,9 @@ func buildVotingRewardMismatchRows(local map[string]votingRewardValue, source ma
 
 		presences := []rewardPresence{
 			{enabled: true, present: localOK, reward: localReward},
-			{enabled: true, present: sourceOK, reward: sourceReward},
-			{enabled: haveRPCConfirmed, present: confirmedOK, reward: confirmedReward},
-			{enabled: haveRPCFinalized, present: finalizedOK, reward: finalizedReward},
+			{enabled: source != nil, present: sourceOK, reward: sourceReward},
+			{enabled: rpcConfirmed != nil, present: confirmedOK, reward: confirmedReward},
+			{enabled: rpcFinalized != nil, present: finalizedOK, reward: finalizedReward},
 		}
 
 		var baseline rewardPresence
@@ -315,11 +313,11 @@ func buildVotingRewardMismatchRows(local map[string]votingRewardValue, source ma
 			SourceBlockLamports:   sourceReward.Lamports,
 			SourceBlockCommission: cloneUint8Ptr(sourceReward.Commission),
 
-			PresentInRPCConfirmed:  haveRPCConfirmed && confirmedOK,
+			PresentInRPCConfirmed:  confirmedOK,
 			RPCConfirmedLamports:   confirmedReward.Lamports,
 			RPCConfirmedCommission: cloneUint8Ptr(confirmedReward.Commission),
 
-			PresentInRPCFinalized:  haveRPCFinalized && finalizedOK,
+			PresentInRPCFinalized:  finalizedOK,
 			RPCFinalizedLamports:   finalizedReward.Lamports,
 			RPCFinalizedCommission: cloneUint8Ptr(finalizedReward.Commission),
 		})
@@ -346,12 +344,52 @@ func writeReplayArtifact(subdir string, filename string, data any) {
 	}
 
 	artifactPath := filepath.Join(dir, filename)
-	if err := os.WriteFile(artifactPath, artifactJSON, 0644); err != nil {
+	file, err := openPrivateArtifact(artifactPath)
+	if err != nil {
 		mlog.Log.Warnf("artifact: failed to write %s: %v", artifactPath, err)
+		return
+	}
+	defer discardPrivateArtifact(file)
+	if _, err := file.Write(artifactJSON); err != nil {
+		mlog.Log.Warnf("artifact: failed to write %s: %v", artifactPath, err)
+		return
+	}
+	if err := publishPrivateArtifact(file, artifactPath); err != nil {
+		mlog.Log.Warnf("artifact: failed to publish %s: %v", artifactPath, err)
 		return
 	}
 
 	mlog.Log.FileOnlyf("artifact written: %s", artifactPath)
+}
+
+func openPrivateArtifact(path string) (*os.File, error) {
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := file.Chmod(0600); err != nil {
+		name := file.Name()
+		_ = file.Close()
+		_ = os.Remove(name)
+		return nil, err
+	}
+	return file, nil
+}
+
+func publishPrivateArtifact(file *os.File, path string) error {
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func discardPrivateArtifact(file *os.File) {
+	_ = file.Close()
+	_ = os.Remove(file.Name())
 }
 
 func maybeDumpEpochVotingRewardDiff(dbgOpts *DebugOptions, rpcc *rpcclient.RpcClient, block *block.Block, epoch uint64, slot uint64, validatorRewards map[solana.PublicKey]*atomic.Uint64) {
@@ -360,7 +398,12 @@ func maybeDumpEpochVotingRewardDiff(dbgOpts *DebugOptions, rpcc *rpcclient.RpcCl
 	}
 
 	localSnapshot, localRewards := collectLocalVotingRewards(validatorRewards)
-	sourceSnapshot, sourceRewards := collectRPCVotingRewards(block.Rewards)
+	// Shred streams and local production do not supply an independent payout list.
+	sourceRows := block.Rewards
+	if block.FromLiveStream || block.FromLocalProduction {
+		sourceRows = nil
+	}
+	sourceSnapshot, sourceRewards := collectRPCVotingRewards(sourceRows)
 
 	artifact := epochBoundaryVotingRewardArtifact{
 		Slot:          slot,
@@ -374,44 +417,36 @@ func maybeDumpEpochVotingRewardDiff(dbgOpts *DebugOptions, rpcc *rpcclient.RpcCl
 
 	var confirmedRewards map[string]votingRewardValue
 	var finalizedRewards map[string]votingRewardValue
-	haveRPCConfirmed := false
-	haveRPCFinalized := false
 
 	if rpcc != nil {
-		artifact.RPCEndpoint = rpcc.Endpoint()
+		artifact.RPCEndpoint = rpcc.EndpointForDisplay()
 
 		confirmedBlockRewards, err := rpcc.GetRewardsForSlotWithCommitment(slot, rpc.CommitmentConfirmed, 2*time.Second)
 		if err != nil {
-			artifact.RPCConfirmedError = err.Error()
+			artifact.RPCConfirmedError = rpcclient.SanitizeErrorForDisplay(err)
 		} else {
 			confirmedSnapshot, rewardsByPubkey := collectRPCVotingRewards(confirmedBlockRewards)
 			artifact.RPCConfirmed = &confirmedSnapshot
-			artifact.LocalVsRPCConfirmed = ptrToVotingRewardSummary(summarizeVotingRewardComparison(localRewards, rewardsByPubkey))
-			artifact.SourceVsRPCConfirmed = ptrToVotingRewardSummary(summarizeVotingRewardComparison(sourceRewards, rewardsByPubkey))
+			artifact.LocalVsRPCConfirmed = summarizeVotingRewardComparison(localRewards, rewardsByPubkey)
+			artifact.SourceVsRPCConfirmed = summarizeVotingRewardComparison(sourceRewards, rewardsByPubkey)
 			confirmedRewards = rewardsByPubkey
-			haveRPCConfirmed = true
 		}
 
 		finalizedBlockRewards, err := rpcc.GetRewardsForSlotWithCommitment(slot, rpc.CommitmentFinalized, 2*time.Second)
 		if err != nil {
-			artifact.RPCFinalizedError = err.Error()
+			artifact.RPCFinalizedError = rpcclient.SanitizeErrorForDisplay(err)
 		} else {
 			finalizedSnapshot, rewardsByPubkey := collectRPCVotingRewards(finalizedBlockRewards)
 			artifact.RPCFinalized = &finalizedSnapshot
-			artifact.LocalVsRPCFinalized = ptrToVotingRewardSummary(summarizeVotingRewardComparison(localRewards, rewardsByPubkey))
-			artifact.SourceVsRPCFinalized = ptrToVotingRewardSummary(summarizeVotingRewardComparison(sourceRewards, rewardsByPubkey))
+			artifact.LocalVsRPCFinalized = summarizeVotingRewardComparison(localRewards, rewardsByPubkey)
+			artifact.SourceVsRPCFinalized = summarizeVotingRewardComparison(sourceRewards, rewardsByPubkey)
 			finalizedRewards = rewardsByPubkey
-			haveRPCFinalized = true
 		}
 	}
 
-	artifact.Mismatches = buildVotingRewardMismatchRows(localRewards, sourceRewards, confirmedRewards, haveRPCConfirmed, finalizedRewards, haveRPCFinalized)
+	artifact.Mismatches = buildVotingRewardMismatchRows(localRewards, sourceRewards, confirmedRewards, finalizedRewards)
 
 	writeReplayArtifact("rewards", fmt.Sprintf("epoch_boundary_voting_rewards_slot_%d.json", slot), artifact)
-}
-
-func ptrToVotingRewardSummary(summary votingRewardComparisonSummary) *votingRewardComparisonSummary {
-	return &summary
 }
 
 // epochRewardAccountLoader composes same-bank staged epoch writes over the

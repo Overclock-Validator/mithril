@@ -66,7 +66,9 @@ func FromLaserStream(lsBlock *proto.SubscribeUpdateBlock, rpcc *rpcclient.RpcCli
 	}
 	block.UnixTimestamp = lsBlock.BlockTime.Timestamp
 
-	// rewards
+	// The required rewards message can report an empty list; preserve that
+	// distinction from native shred streams, which carry no reward metadata.
+	block.Rewards = make([]rpc.BlockReward, 0, len(lsBlock.Rewards.Rewards))
 	for rewardIdx, r := range lsBlock.Rewards.Rewards {
 		convertedReward, err := lsBlockRewardToBlockReward(r)
 		if err != nil {

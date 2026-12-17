@@ -4,6 +4,7 @@ import (
 	"math"
 	"runtime"
 	"runtime/metrics"
+	"syscall"
 	"testing"
 	"time"
 
@@ -177,15 +178,15 @@ func TestRuntimeSamplerReadsProcessCounters(t *testing.T) {
 	s := newRuntimeInterferenceSampler()
 	var baseline mmetrics.RuntimeInterference
 	s.record(&baseline)
-	// Touch fresh memory so the window has minor faults.
-	buf := make([]byte, 64<<20)
-	for i := 0; i < len(buf); i += 4096 {
-		buf[i] = 1
-	}
+	// A Go allocation can reuse resident heap pages. Touch a new mapping so
+	// the kernel must back the page during this sampling window.
+	page, err := syscall.Mmap(-1, 0, syscall.Getpagesize(), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, syscall.Munmap(page)) })
+	page[0] = 1
 	var r mmetrics.RuntimeInterference
 	s.record(&r)
 	require.Positive(t, r.MinorPageFaults)
-	runtime.KeepAlive(buf)
 }
 
 func TestLastShredToReplayed(t *testing.T) {

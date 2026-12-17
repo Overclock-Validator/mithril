@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -13,7 +12,6 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -23,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
@@ -44,6 +43,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/progress"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/rewardcerts"
+	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
 	"github.com/Overclock-Validator/mithril/pkg/rpcserver"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -306,7 +306,7 @@ func newReadyStateForBootstrap(snapshotSlot, snapshotEpoch uint64, buildMode, cl
 	}), nil
 }
 
-func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.SnapshotManifest, buildMode, cluster, genesisHash string) (*state.MithrilState, error) {
+func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.SnapshotManifest, buildMode, cluster, genesisHash string, buildStartedAt time.Time) (*state.MithrilState, error) {
 	if manifest == nil || manifest.Bank == nil {
 		return nil, fmt.Errorf("cannot mark AccountsDB ready without a snapshot manifest")
 	}
@@ -316,6 +316,7 @@ func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.Snapshot
 	if err != nil {
 		return nil, err
 	}
+	mithrilState.BuildStartedAt = buildStartedAt
 	snapshot.PopulateManifestSeed(mithrilState, manifest)
 	if err := mithrilState.Save(accountsPath); err != nil {
 		return nil, fmt.Errorf("save ready state: %w", err)
@@ -616,7 +617,7 @@ func init() {
 	Run.Flags().Int64Var(&rewindToSlot, "rewind-to-slot", 0, "Rewind durable account state to the fold batch boundary at this slot before replaying (must be a retained boundary; run once to list boundaries on mismatch)")
 
 	// [tuning.pprof] section flags
-	Run.Flags().Int64Var(&pprofPort, "pprof-port", -1, "Port to serve HTTP pprof endpoint")
+	Run.Flags().Int64Var(&pprofPort, "pprof-port", -1, "Port to serve the loopback-only HTTP pprof endpoint (-1 disables it)")
 	Run.Flags().StringVar(&cpuprofPath, "cpu-profile-path", "", "Filename to write CPU profile")
 
 	// [debug] section flags
@@ -1408,8 +1409,15 @@ func buildSnapshotConfig(rpcEndpoints []string) snapshotdl.SnapshotConfig {
 }
 
 func runLive(c *cobra.Command, args []string) error {
+	if shouldCheckOtherMithril(backtestMode, offlineReplay) {
+		if err := checkOtherMithrilProcesses(c); err != nil {
+			return err
+		}
+	}
 	if pprofPort != -1 {
-		startPprofHandlers(int(pprofPort))
+		if err := startPprofHandlers(int(pprofPort)); err != nil {
+			klog.Errorf("pprof server unavailable: %v", err)
+		}
 	}
 	ctx, cancelRun := context.WithCancel(c.Context())
 	defer cancelRun()
@@ -1486,15 +1494,6 @@ func runLive(c *cobra.Command, args []string) error {
 	stopMemoryDiagnostics := startMemoryDiagnostics(ctx, mlog.GetLogDir(), heapProfileThreshold)
 	defer stopMemoryDiagnostics()
 
-	// Kill any existing mithril processes to prevent zombie accumulation.
-	// A backtest or an offline replay may share the host with other nodes and
-	// must not stop them.
-	if shouldKillExistingMithril(backtestMode, offlineReplay) {
-		if killed := killExistingMithrilProcesses(); killed > 0 {
-			fmt.Printf("  ⚠ Killed %d existing mithril process(es)\n\n", killed)
-		}
-	}
-
 	// Discover once, before constructing any turbine, consensus, or production
 	// component. Gossip clients can discover a missing version internally, but
 	// leaving the shared CLI value at zero makes Alpenglow BLS verification hash
@@ -1517,7 +1516,9 @@ func runLive(c *cobra.Command, args []string) error {
 	printStartupInfo("run")
 
 	// Now start the metrics server (after banner so errors don't appear first)
-	statsd.StartMetricsServer(metricsBindAddr)
+	if err := statsd.StartMetricsServer(metricsBindAddr); err != nil {
+		klog.Errorf("metrics server unavailable: %v", err)
+	}
 
 	// Chain lineage is a startup gate, not part of AccountsDB bootstrap. Resolve
 	// it before Lightbringer can open ledger storage and before history records
@@ -1894,6 +1895,7 @@ func runLive(c *cobra.Command, args []string) error {
 				legacyGenesisHash, networkGenesisHash)
 		}
 	}
+	var snapshotBuildStartedAt time.Time
 
 	// Handle explicit --snapshot flag (bypasses all auto-discovery, does NOT delete snapshot files)
 	if snapshotArchivePath != "" {
@@ -1922,13 +1924,14 @@ func runLive(c *cobra.Command, args []string) error {
 		// Build directly from the specified files (BuildAccountsDbPaths handles AccountsDB cleanup internally)
 		// NOTE: We do NOT clean snapshot files in explicit mode - user wants to keep their explicit snapshots
 		dp := progress.NewDualProgress()
+		snapshotBuildStartedAt = time.Now().UTC()
 		accountsDb, manifest, err = snapshot.BuildAccountsDbPaths(ctx, snapshotArchivePath, incrementalSnapshotFilename, accountsPaths, dp)
 		if err != nil {
 			klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
 		}
 
 		// Write the genesis-bound state file only after a complete build.
-		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 		if err != nil {
 			klog.Fatalf("failed to persist ready state: %v", err)
 		}
@@ -1982,6 +1985,7 @@ func runLive(c *cobra.Command, args []string) error {
 		if snapshotDownloadPath == "" {
 			klog.Fatalf("mode=new-snapshot requires a snapshot directory (set storage.snapshots or snapshot.download_path in config)")
 		}
+		snapshotBuildStartedAt = time.Now().UTC()
 		mlog.Log.Infof("mode=new-snapshot: Downloading fresh snapshot")
 		if accountsPath != "" {
 			// Record rebuild in history before cleanup (history file is preserved)
@@ -2004,10 +2008,10 @@ func runLive(c *cobra.Command, args []string) error {
 		}
 		accountsDb, manifest, err = downloadAndBuildFromSnapshot(ctx, rpcEndpoints, snapshotDownloadPath, accountsPaths, blockstorePath)
 		if err != nil {
-			klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
+			klog.Fatalf("failed to build AccountsDB from snapshot: %s", rpcclient.SanitizeErrorForDisplay(err))
 		}
 		// Write state file to mark build as complete.
-		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 		if err != nil {
 			klog.Fatalf("failed to persist ready state: %v", err)
 		}
@@ -2039,11 +2043,12 @@ func runLive(c *cobra.Command, args []string) error {
 			mlog.Log.Infof("Cleaning up previous AccountsDB artifacts in %s", accountsPath)
 			snapshot.CleanAccountsDbDirs(accountsPaths)
 		}
+		snapshotBuildStartedAt = time.Now().UTC()
 		accountsDb, manifest, err = buildFromExistingSnapshot(ctx, existingSnap, snapshotDownloadPath, accountsPaths, blockstorePath, rpcEndpoints)
 		if err != nil {
 			klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
 		}
-		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 		if err != nil {
 			klog.Fatalf("failed to persist ready state: %v", err)
 		}
@@ -2054,6 +2059,7 @@ func runLive(c *cobra.Command, args []string) error {
 		if snapshotDownloadPath == "" {
 			klog.Fatalf("mode=snapshot requires a snapshot directory (set storage.snapshots or snapshot.download_path in config)")
 		}
+		snapshotBuildStartedAt = time.Now().UTC()
 		mlog.Log.Infof("mode=snapshot: Will rebuild AccountsDB from snapshot")
 		if accountsPath != "" {
 			// Record rebuild in history before cleanup (history file is preserved)
@@ -2091,10 +2097,10 @@ func runLive(c *cobra.Command, args []string) error {
 			accountsDb, manifest, err = downloadAndBuildFromSnapshot(ctx, rpcEndpoints, snapshotDownloadPath, accountsPaths, blockstorePath)
 		}
 		if err != nil {
-			klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
+			klog.Fatalf("failed to build AccountsDB from snapshot: %s", rpcclient.SanitizeErrorForDisplay(err))
 		}
 		// Write state file to mark build as complete.
-		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 		if err != nil {
 			klog.Fatalf("failed to persist ready state: %v", err)
 		}
@@ -2122,7 +2128,7 @@ func runLive(c *cobra.Command, args []string) error {
 			}
 			currentSlot, err := queryCurrentSlot(ctx, rpcEndpoints)
 			if err != nil {
-				mlog.Log.Infof("could not query current slot: %v (continuing with existing AccountsDB)", err)
+				mlog.Log.Infof("could not query current slot: %s (continuing with existing AccountsDB)", rpcclient.SanitizeErrorForDisplay(err))
 			} else if mithrilState.IsStale(currentSlot, uint64(stalePromptThreshold)) {
 				slotsBehind := currentSlot - mithrilState.GetCurrentSlot()
 				mlog.Log.Infof("AccountsDB is %d slots behind chain tip", slotsBehind)
@@ -2144,6 +2150,7 @@ func runLive(c *cobra.Command, args []string) error {
 					if snapshotDownloadPath == "" {
 						klog.Fatalf("cannot rebuild from snapshot: no snapshot directory configured (set storage.snapshots or snapshot.download_path in config)")
 					}
+					snapshotBuildStartedAt = time.Now().UTC()
 					switch choice {
 					case 2:
 						mlog.Log.Infof("User chose to rebuild from the best available snapshot")
@@ -2187,9 +2194,9 @@ func runLive(c *cobra.Command, args []string) error {
 						accountsDb, manifest, err = downloadAndBuildFromSnapshot(ctx, rpcEndpoints, snapshotDownloadPath, accountsPaths, blockstorePath)
 					}
 					if err != nil {
-						klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
+						klog.Fatalf("failed to build AccountsDB from snapshot: %s", rpcclient.SanitizeErrorForDisplay(err))
 					}
-					mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+					mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 					if err != nil {
 						klog.Fatalf("failed to persist ready state: %v", err)
 					}
@@ -2253,6 +2260,7 @@ func runLive(c *cobra.Command, args []string) error {
 			if snapshotDownloadPath == "" {
 				klog.Fatalf("mode=auto requires a snapshot directory to rebuild (set storage.snapshots or snapshot.download_path in config)")
 			}
+			snapshotBuildStartedAt = time.Now().UTC()
 			if hasAccountsDB {
 				mlog.Log.Infof("mode=auto: AccountsDB exists but state invalid, rebuilding from snapshot")
 			} else {
@@ -2291,10 +2299,10 @@ func runLive(c *cobra.Command, args []string) error {
 				accountsDb, manifest, err = downloadAndBuildFromSnapshot(ctx, rpcEndpoints, snapshotDownloadPath, accountsPaths, blockstorePath)
 			}
 			if err != nil {
-				klog.Fatalf("failed to build AccountsDB from snapshot: %v", err)
+				klog.Fatalf("failed to build AccountsDB from snapshot: %s", rpcclient.SanitizeErrorForDisplay(err))
 			}
 			// Write state file to mark build as complete.
-			mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+			mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 			if err != nil {
 				klog.Fatalf("failed to persist ready state: %v", err)
 			}
@@ -2338,7 +2346,7 @@ postBootstrap:
 
 	if mithrilState == nil {
 		// Initialize state for this session
-		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash)
+		mithrilState, err = saveReadyStateForBootstrap(accountsPath, manifest, bootstrapMode, cluster, networkGenesisHash, snapshotBuildStartedAt)
 		if err != nil {
 			klog.Fatalf("failed to persist ready state: %v", err)
 		}
@@ -3069,9 +3077,9 @@ postBootstrap:
 
 	if result.Error != nil {
 		if result.LastPersistedSlot == 0 {
-			mlog.Log.Errorf("Replay stopped before persisting the first post-start slot: %v", result.Error)
+			mlog.Log.Errorf("Replay stopped before persisting the first post-start slot: %s", rpcclient.SanitizeErrorForDisplay(result.Error))
 		} else {
-			mlog.Log.Errorf("Replay stopped with error after persisting slot %d: %v", result.LastPersistedSlot, result.Error)
+			mlog.Log.Errorf("Replay stopped with error after persisting slot %d: %s", result.LastPersistedSlot, rpcclient.SanitizeErrorForDisplay(result.Error))
 		}
 	}
 
@@ -3210,7 +3218,7 @@ func fetchGenesisHash(ctx context.Context) string {
 	client := solrpc.New(rpcEndpoints[0])
 	hash, err := client.GetGenesisHash(ctx)
 	if err != nil {
-		mlog.Log.Infof("WARNING: failed to fetch genesis hash from RPC: %v", err)
+		mlog.Log.Infof("WARNING: failed to fetch genesis hash from RPC: %s", rpcclient.SanitizeErrorForDisplay(err))
 		return ""
 	}
 	return hash.String()
@@ -3409,7 +3417,7 @@ func printStartupInfo(commandName string) {
 			// Last shutdown reason (if available)
 			if mithrilState.LastShutdownReason != "" {
 				reasonColor := dim
-				reason := mithrilState.LastShutdownReason
+				reason := rpcclient.SanitizeTextForDisplay(mithrilState.LastShutdownReason)
 				// Choose color based on reason type
 				switch {
 				case reason == state.ShutdownReasonNormal:
@@ -3494,9 +3502,9 @@ func printStartupInfo(commandName string) {
 
 	// RPC endpoints - show auxiliary (network.rpc) endpoints
 	if len(rpcEndpoints) > 0 {
-		fmt.Printf("  RPC:          %s%s%s (primary)\n", gold, rpcEndpoints[0], reset)
+		fmt.Printf("  RPC:          %s%s%s (primary)\n", gold, rpcclient.SanitizeEndpointForDisplay(rpcEndpoints[0]), reset)
 		for _, ep := range rpcEndpoints[1:] {
-			fmt.Printf("                %s%s%s (fallback)\n", gold, ep, reset)
+			fmt.Printf("                %s%s%s (fallback)\n", gold, rpcclient.SanitizeEndpointForDisplay(ep), reset)
 		}
 	}
 	if blockSource == "lightbringer" && lightbringerEndpoint != "" {
@@ -3714,7 +3722,7 @@ func detectLocalFullSnapshot(snapshotDir string, fullThreshold int, rpcEndpoints
 	// Get current slot estimate from RPC
 	currentSlot, err := queryCurrentSlot(ctx, rpcEndpoints)
 	if err != nil {
-		mlog.Log.Infof("could not query current slot: %v", err)
+		mlog.Log.Infof("could not query current slot: %s", rpcclient.SanitizeErrorForDisplay(err))
 		return nil
 	}
 
@@ -3937,6 +3945,9 @@ func queryLatestSnapshotSlot(ctx context.Context, rpcEndpoints []string) (uint64
 
 // buildFromExistingSnapshot builds AccountsDB from an existing downloaded snapshot file.
 func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshotDir string, accountsPaths []string, blockstorePath string, rpcEndpoints []string) (*accountsdb.AccountsDb, *snapshot.SnapshotManifest, error) {
+	finishBootstrap := statsd.BeginSnapshotBootstrap()
+	defer finishBootstrap()
+
 	snapCfg := buildSnapshotConfig(rpcEndpoints)
 
 	// Construct full path to snapshot file
@@ -3957,6 +3968,9 @@ func buildFromExistingSnapshot(ctx context.Context, snap *snapshotInfo, snapshot
 
 // downloadAndBuildFromSnapshot finds, downloads, and builds AccountsDB from a snapshot
 func downloadAndBuildFromSnapshot(ctx context.Context, rpcEndpoints []string, snapshotDownloadPath string, accountsPaths []string, blockstorePath string) (*accountsdb.AccountsDb, *snapshot.SnapshotManifest, error) {
+	finishBootstrap := statsd.BeginSnapshotBootstrap()
+	defer finishBootstrap()
+
 	snapCfg := buildSnapshotConfig(rpcEndpoints)
 	fullSnapshotDlStart := time.Now()
 	fullSnapshotInfo, err := snapshotdl.GetSnapshotURLWithInfo(ctx, snapCfg)
@@ -3989,69 +4003,49 @@ func downloadAndBuildFromSnapshot(ctx context.Context, rpcEndpoints []string, sn
 	return accountsDb, manifest, nil
 }
 
-// shouldKillExistingMithril reports whether startup stops the other Mithril
-// processes on the host. A normal run does, so a stale instance cannot hold
-// its ports and disk or double its traffic to the cluster. A backtest and an
-// offline replay (--offline) use no network and are benchmarks that are
-// expected to run beside other nodes, a live validator included, so they
-// leave every other process alone.
-func shouldKillExistingMithril(backtest, offline bool) bool {
+// Backtests and offline replays intentionally share a host with a live node.
+func shouldCheckOtherMithril(backtest, offline bool) bool {
 	return !backtest && !offline
 }
 
-// killExistingMithrilProcesses finds and kills any other running mithril processes.
-// This prevents zombie processes from accumulating and holding disk space.
-// Returns the number of processes killed.
-func killExistingMithrilProcesses() int {
-	myPID := os.Getpid()
-	myPPID := os.Getppid()
-
-	// Use pgrep to find mithril processes by executable name (not full command line)
-	// This avoids matching sudo or shell processes that have "mithril" in args
-	cmd := exec.Command("pgrep", "-x", "mithril")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	err := cmd.Run()
+// A name identifies a candidate, not its role or ownership. Never signal it.
+func checkOtherMithrilProcesses(run *cobra.Command) error {
+	pids, err := mithrilProcessIDs()
 	if err != nil {
-		// No processes found or pgrep not available
-		return 0
+		return fmt.Errorf("cannot check for another Mithril node; check process visibility before retrying: %w", err)
 	}
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	killed := 0
-
-	for _, line := range lines {
-		if line == "" {
+	for _, pid := range pids {
+		if pid == os.Getpid() {
 			continue
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(line))
-		if err != nil {
-			continue
-		}
-
-		// Don't kill ourselves or our parent (sudo)
-		if pid == myPID || pid == myPPID {
-			continue
-		}
-
-		// Try to kill the process
-		proc, err := os.FindProcess(pid)
-		if err != nil {
-			continue
-		}
-
-		// Send SIGKILL
-		if err := proc.Signal(syscall.SIGKILL); err == nil {
-			killed++
-		} else {
-			// A survivor competes for ports AND doubles our repair/gossip
-			// traffic against the cluster (peer-side rate limiting then
-			// throttles BOTH instances) — never skip one silently.
-			fmt.Printf("  ⚠ could not kill existing mithril process %d: %v — kill it manually before continuing\n", pid, err)
+		argv, readErr := mithrilProcessArgs(pid)
+		if err := checkOtherMithrilCommand(run, argv, readErr); err != nil {
+			return fmt.Errorf("Mithril PID %d: %w", pid, err)
 		}
 	}
+	return nil
+}
 
-	return killed
+func checkOtherMithrilCommand(run *cobra.Command, argv []string, readErr error) error {
+	if errors.Is(readErr, os.ErrProcessDone) {
+		return nil // Exited since enumeration; no signal or subsequent PID use.
+	}
+	if readErr != nil {
+		return fmt.Errorf("cannot read the command; inspect it before retrying: %w", readErr)
+	}
+	// Use the same command tree as startup; a flag value or an argument to
+	// `mcp` named `run` is not a node. Do not echo arguments: they may be secret.
+	if len(argv) >= 2 && filepath.Base(argv[0]) == "mithril" {
+		root := run.Root()
+		cmd, _, err := root.Find(argv[1:])
+		if err == nil && cmd != root {
+			if cmd == run {
+				return errors.New("another node run is present; verify its ownership and stop it explicitly before retrying")
+			}
+			return nil
+		}
+	}
+	return errors.New("cannot identify the command; inspect it before retrying")
 }
 
 // decodeRecentBlockhashes converts state.BlockhashEntry list to sealevel.SysvarRecentBlockhashes
@@ -4522,11 +4516,138 @@ func rewindStoreBelowDivergence(accountsDbPath string, accountsDb *accountsdb.Ac
 // maxForkSwitchRetries bounds fork-aware dump-then-repair re-replays per run.
 const maxForkSwitchRetries = 3
 
+const (
+	maxSanitizedPanicValueBytes = 4 * 1024
+	maxSanitizedPanicStackBytes = 64 * 1024
+)
+
+type replayPanic struct {
+	Value string
+	Stack string
+}
+
+// captureSanitizedPanic records the faulting stack while the original panic is
+// active. The caller can log this bounded, sanitized diagnostic after the
+// original panic has fully unwound, then re-panic with only the safe value.
+func captureSanitizedPanic(run func()) (captured replayPanic, recovered bool) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				captured.Value = truncatePanicText(rpcclient.SanitizeTextForDisplay(fmt.Sprint(r)), maxSanitizedPanicValueBytes)
+				captured.Stack = sanitizePanicStack(debug.Stack())
+				recovered = true
+			}
+		}()
+		run()
+	}()
+	return captured, recovered
+}
+
+func sanitizePanicStack(raw []byte) string {
+	lines := strings.Split(string(raw), "\n")
+	for i := range lines {
+		lines[i] = rpcclient.SanitizeTextForDisplay(lines[i])
+	}
+	return truncatePanicText(strings.Join(lines, "\n"), maxSanitizedPanicStackBytes)
+}
+
+func truncatePanicText(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	const suffix = "\n...[truncated]"
+	if maxBytes <= len(suffix) {
+		return suffix[:maxBytes]
+	}
+	end := maxBytes - len(suffix)
+	for end > 0 && !utf8.ValidString(value[:end]) {
+		end--
+	}
+	return value[:end] + suffix
+}
+
+func reportReplayPanic(captured replayPanic, accountsDbPath string, mithrilState *state.MithrilState) {
+	runID := replay.CurrentRunID
+	mlog.Log.Errorf("[run:%s] Panic during replay; AccountsDB changes only through folds. Resume continues from the last rooted slot.", runID)
+	if captured.Stack != "" {
+		mlog.Log.Errorf("[run:%s] Sanitized panic stack:\n%s", runID, captured.Stack)
+	}
+
+	mlog.Log.Errorf("[run:%s] Debug info:", runID)
+	if mithrilState != nil {
+		mlog.Log.Errorf("[run:%s]   Snapshot slot: %d", runID, mithrilState.SnapshotSlot)
+		if mithrilState.FullSnapshot != nil {
+			mlog.Log.Errorf("[run:%s]   Full snapshot:  %s (slot %d)", runID, mithrilState.FullSnapshot.Path, mithrilState.FullSnapshot.Slot)
+		}
+		if mithrilState.IncrSnapshot != nil {
+			mlog.Log.Errorf("[run:%s]   Incr snapshot:  %s (base %d -> slot %d)", runID, mithrilState.IncrSnapshot.Path, mithrilState.IncrSnapshot.BaseSlot, mithrilState.IncrSnapshot.Slot)
+		}
+		if mithrilState.LastSlot > 0 {
+			mlog.Log.Errorf("[run:%s]   Last persisted: slot %d, bankhash %s", runID, mithrilState.LastSlot, mithrilState.LastBankhash)
+		}
+	}
+	mlog.Log.Errorf("[run:%s] Debug files:", runID)
+	mlog.Log.Errorf("[run:%s]   Bankhash log: %s/bankhash.log", runID, accountsDbPath)
+	mlog.Log.Errorf("[run:%s]   State file:   %s/mithril_state.json", runID, accountsDbPath)
+	panic(captured.Value)
+}
+
 // runReplayWithRecovery wraps replay.ReplayBlocks with panic recovery. Replay
 // only buffers slots in the unrooted tail; AccountsDB changes solely through
 // crash-safe folds, so a replay panic never leaves it half-written. The handler
-// logs debug context and re-panics to propagate the error.
+// logs bounded sanitized debug context and re-panics with the sanitized value.
 func runReplayWithRecovery(
+	ctx context.Context,
+	accountsDb *accountsdb.AccountsDb,
+	accountsDbPath string,
+	manifest *snapshot.SnapshotManifest,
+	resumeState *replay.ResumeState,
+	startSlot, endSlot uint64,
+	rpcEndpoints []string,
+	lightbringerEndpoint string,
+	turbineBindAddr string,
+	turbineGossipEntrypoint string,
+	turbineGossipBindAddr string,
+	turbineAdvertisedIP string,
+	turbineShredVersion uint16,
+	turbineAlpenglowAddr string,
+	turbineIdentity *identity.Holder,
+	blockDir string,
+	txParallelism int,
+	isLive bool,
+	useLightbringer bool,
+	useTurbine bool,
+	dbgOpts *replay.DebugOptions,
+	metricsWriter io.Writer,
+	rpcServer replay.SlotCtxSetter,
+	mithrilState *state.MithrilState,
+	blockFetchOpts *replay.BlockFetchOpts,
+	consensusOpts *replay.ConsensusOpts,
+	rewindHorizon uint64,
+	replayStartTime time.Time,
+) *replay.ReplayResult {
+	var result *replay.ReplayResult
+	captured, recovered := captureSanitizedPanic(func() {
+		result = runReplayWithForkRecovery(
+			ctx, accountsDb, accountsDbPath, manifest, resumeState,
+			startSlot, endSlot, rpcEndpoints, lightbringerEndpoint,
+			turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr,
+			turbineAdvertisedIP, turbineShredVersion, turbineAlpenglowAddr,
+			turbineIdentity, blockDir, txParallelism, isLive, useLightbringer,
+			useTurbine, dbgOpts, metricsWriter, rpcServer, mithrilState,
+			blockFetchOpts, consensusOpts, rewindHorizon, replayStartTime,
+		)
+	})
+	if recovered {
+		reportReplayPanic(captured, accountsDbPath, mithrilState)
+	}
+	return result
+}
+
+func runReplayWithForkRecovery(
 	ctx context.Context,
 	accountsDb *accountsdb.AccountsDb,
 	accountsDbPath string,
@@ -4628,32 +4749,6 @@ func runReplayWithRecovery(
 		mlog.Log.Infof("State saved to %s/mithril_state.json at slot %d", accountsDbPath, r.LastPersistedSlot)
 		return nil
 	}
-
-	defer func() {
-		if r := recover(); r != nil {
-			runID := replay.CurrentRunID
-			mlog.Log.Errorf("[run:%s] Panic during replay; AccountsDB changes only through folds and is intact. Resume continues from the last rooted slot.", runID)
-			// Print debug info and paths
-			mlog.Log.Errorf("[run:%s] Debug info:", runID)
-			if mithrilState != nil {
-				mlog.Log.Errorf("[run:%s]   Snapshot slot: %d", runID, mithrilState.SnapshotSlot)
-				if mithrilState.FullSnapshot != nil {
-					mlog.Log.Errorf("[run:%s]   Full snapshot:  %s (slot %d)", runID, mithrilState.FullSnapshot.Path, mithrilState.FullSnapshot.Slot)
-				}
-				if mithrilState.IncrSnapshot != nil {
-					mlog.Log.Errorf("[run:%s]   Incr snapshot:  %s (base %d -> slot %d)", runID, mithrilState.IncrSnapshot.Path, mithrilState.IncrSnapshot.BaseSlot, mithrilState.IncrSnapshot.Slot)
-				}
-				if mithrilState.LastSlot > 0 {
-					mlog.Log.Errorf("[run:%s]   Last persisted: slot %d, bankhash %s", runID, mithrilState.LastSlot, mithrilState.LastBankhash)
-				}
-			}
-			mlog.Log.Errorf("[run:%s] Debug files:", runID)
-			mlog.Log.Errorf("[run:%s]   Bankhash log: %s/bankhash.log", runID, accountsDbPath)
-			mlog.Log.Errorf("[run:%s]   State file:   %s/mithril_state.json", runID, accountsDbPath)
-			// Re-panic to propagate the error
-			panic(r)
-		}
-	}()
 
 	result = replay.ReplayBlocks(ctx, accountsDb, accountsDbPath, mithrilState, resumeState, startSlot, endSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, turbineShredVersion, turbineAlpenglowAddr, turbineIdentity, blockDir, txParallelism, isLive, useLightbringer, useTurbine, dbgOpts, metricsWriter, rpcServer, blockFetchOpts, consensusOpts, onCancelWriteState)
 	if consensusOpts == nil {
