@@ -15,6 +15,7 @@ func (db *AccountsDb) scanAccountsDir(
 	ctx context.Context,
 	dir string,
 	throughSlot uint64,
+	includeParked bool,
 	manifests map[string]struct{},
 	data []inventoryDataFile,
 ) ([]inventoryDataFile, error) {
@@ -45,9 +46,13 @@ func (db *AccountsDb) scanAccountsDir(
 			}
 			name := e.Name()
 			if isTrackedManifestName(name) {
-				if dir == db.AcctsDir && strings.HasSuffix(name, segManifestSuffix) {
-					mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
-					if !mok || mslot <= throughSlot {
+				if dir == db.AcctsDir {
+					if strings.HasSuffix(name, segManifestSuffix) {
+						mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
+						if !mok || mslot <= throughSlot {
+							manifests[name] = struct{}{}
+						}
+					} else if includeParked && strings.HasSuffix(name, segManifestRewoundSuffix) {
 						manifests[name] = struct{}{}
 					}
 				}

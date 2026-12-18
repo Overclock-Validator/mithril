@@ -144,20 +144,25 @@ func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
 		acct.Data = make([]byte, 0)
 		return nil
 	}
-	if rem, known := remainingReadableBytes(buf); known && rem < int64(acct.DataLen) {
-		if rem <= 0 {
-			return io.EOF
-		}
-		return io.ErrUnexpectedEOF
-	}
 	const unmarshalChunkBytes = 1 << 20
 	if acct.DataLen <= unmarshalChunkBytes {
 		acct.Data = make([]byte, acct.DataLen)
 		_, err := io.ReadFull(buf, acct.Data)
 		return err
 	}
-	// Stream large payloads in bounded chunks so corrupt headers on short streams fail
-	// before eagerly allocating up to maxAppendVecAccountDataLen bytes.
+	if rem, known := remainingReadableBytes(buf); known {
+		if rem < int64(acct.DataLen) {
+			if rem <= 0 {
+				return io.EOF
+			}
+			return io.ErrUnexpectedEOF
+		}
+		acct.Data = make([]byte, acct.DataLen)
+		_, err := io.ReadFull(buf, acct.Data)
+		return err
+	}
+	// Stream large payloads on unknown-length readers in bounded chunks so corrupt
+	// headers fail before eagerly allocating up to maxAppendVecAccountDataLen bytes.
 	var data []byte
 	var chunk [unmarshalChunkBytes]byte
 	remaining := int64(acct.DataLen)

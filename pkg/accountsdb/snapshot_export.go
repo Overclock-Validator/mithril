@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -151,24 +152,91 @@ func (db *AccountsDb) IsFoldDiskBusy() bool {
 	}
 }
 
-func (db *AccountsDb) invalidateSnapshotCompactionLocked() {
-	db.compactGeneration++
-	if db.compactScan != nil {
-		db.compactScan.stale = true
+func (db *AccountsDb) ensureSnapshotPinCondLocked() *sync.Cond {
+	if db.snapshotPinCond == nil {
+		db.snapshotPinCond = sync.NewCond(&db.snapshotPinMu)
 	}
+	return db.snapshotPinCond
 }
 
-func (db *AccountsDb) pinSnapshotFilesLocked(ids []uint64) {
+func (db *AccountsDb) setSnapshotRewindActive(active bool) {
+	if db == nil {
+		return
+	}
+	db.snapshotPinMu.Lock()
+	db.snapshotRewindActive = active
+	if !active {
+		db.snapshotRewindEpoch++
+	}
+	db.snapshotPinMu.Unlock()
+}
+
+func (db *AccountsDb) snapshotCompactionPins() (pinGen uint64, incrBases []uint64) {
+	db.snapshotPinMu.Lock()
+	pinGen = db.snapshotPinGen
+	if len(db.snapshotPinnedIncrBases) > 0 {
+		incrBases = make([]uint64, 0, len(db.snapshotPinnedIncrBases))
+		for baseSlot, count := range db.snapshotPinnedIncrBases {
+			if count > 0 {
+				incrBases = append(incrBases, baseSlot)
+			}
+		}
+	}
+	db.snapshotPinMu.Unlock()
+	return pinGen, incrBases
+}
+
+func (db *AccountsDb) isFileOrSlotSnapshotPinned(fileId, slot uint64) bool {
+	db.snapshotPinMu.Lock()
+	pinned := db.snapshotPinnedFiles[fileId] > 0 || db.isSlotFullSnapshotPinnedLocked(slot)
+	db.snapshotPinMu.Unlock()
+	return pinned
+}
+
+// tryBeginCompactMutation atomically verifies under the leaf snapshotPinMu lock
+// that candidate c has not been pinned since startPinGen and marks compaction
+// mutation active for c so concurrent replay-thread BeginFullSnapshotPin /
+// AddSnapshotIncrBase calls wait until the mutation finishes.
+func (db *AccountsDb) tryBeginCompactMutation(c compactCandidate, startPinGen uint64) bool {
+	db.snapshotPinMu.Lock()
+	defer db.snapshotPinMu.Unlock()
+	if db.snapshotPinnedFiles[c.fileId] > 0 || db.isSlotFullSnapshotPinnedLocked(c.slot) {
+		return false
+	}
+	if c.isFold && db.snapshotPinGen != startPinGen {
+		// Re-evaluate fold anchor eligibility on the next cycle if any pin changed.
+		return false
+	}
+	db.compactMutating = true
+	db.compactMutatingSlot = c.slot
+	db.compactMutatingIsFold = c.isFold
+	return true
+}
+
+func (db *AccountsDb) endCompactMutation() {
+	db.snapshotPinMu.Lock()
+	db.compactMutating = false
+	db.compactMutatingSlot = 0
+	db.compactMutatingIsFold = false
+	if db.snapshotPinCond != nil {
+		db.snapshotPinCond.Broadcast()
+	}
+	db.snapshotPinMu.Unlock()
+}
+
+func (db *AccountsDb) pinSnapshotFiles(ids []uint64) {
 	if len(ids) == 0 {
 		return
 	}
+	db.snapshotPinMu.Lock()
 	if db.snapshotPinnedFiles == nil {
 		db.snapshotPinnedFiles = make(map[uint64]int, len(ids))
 	}
 	for _, id := range ids {
 		db.snapshotPinnedFiles[id]++
 	}
-	db.invalidateSnapshotCompactionLocked()
+	db.snapshotPinGen++
+	db.snapshotPinMu.Unlock()
 }
 
 func (db *AccountsDb) isSlotFullSnapshotPinnedLocked(slot uint64) bool {
@@ -180,31 +248,24 @@ func (db *AccountsDb) isSlotFullSnapshotPinnedLocked(slot uint64) bool {
 	return false
 }
 
-func (db *AccountsDb) isFoldNeededForIncrBaseLocked(throughSlot uint64) bool {
-	for baseSlot, count := range db.snapshotPinnedIncrBases {
-		// Retain both folds > baseSlot and the anchor fold at ThroughSlot == baseSlot
-		// so PinFoldSegmentsSince can verify contiguous BatchSeq continuity.
-		if count > 0 && throughSlot >= baseSlot {
-			return true
-		}
-	}
-	return false
-}
-
 // AddSnapshotIncrBase registers an active incremental export base slot so
-// CompactOnce will not sparsify or delete fold segments >= baseSlot
-// until ReleaseSnapshotIncrBase is called.
+// CompactOnce will not sparsify or delete fold segments >= baseSlot (or the
+// preceding anchor fold <= baseSlot) until ReleaseSnapshotIncrBase is called.
+// Uses leaf snapshotPinMu only so replay-thread callers never stall on foldMu.
 func (db *AccountsDb) AddSnapshotIncrBase(baseSlot uint64) {
 	if db == nil {
 		return
 	}
-	db.foldMu.LockAs("snapshot_incr_base_pin")
-	defer db.foldMu.Unlock()
+	db.snapshotPinMu.Lock()
+	for db.compactMutating && db.compactMutatingIsFold {
+		db.ensureSnapshotPinCondLocked().Wait()
+	}
 	if db.snapshotPinnedIncrBases == nil {
 		db.snapshotPinnedIncrBases = make(map[uint64]int)
 	}
 	db.snapshotPinnedIncrBases[baseSlot]++
-	db.invalidateSnapshotCompactionLocked()
+	db.snapshotPinGen++
+	db.snapshotPinMu.Unlock()
 }
 
 // ReleaseSnapshotIncrBase releases a base slot hold registered via AddSnapshotIncrBase.
@@ -212,21 +273,20 @@ func (db *AccountsDb) ReleaseSnapshotIncrBase(baseSlot uint64) {
 	if db == nil {
 		return
 	}
-	db.foldMu.LockAs("snapshot_incr_base_unpin")
-	defer db.foldMu.Unlock()
+	db.snapshotPinMu.Lock()
 	if n := db.snapshotPinnedIncrBases[baseSlot]; n <= 1 {
 		delete(db.snapshotPinnedIncrBases, baseSlot)
 	} else {
 		db.snapshotPinnedIncrBases[baseSlot] = n - 1
 	}
+	db.snapshotPinMu.Unlock()
 }
 
 func (db *AccountsDb) releaseSnapshotPin(ids []uint64, fullHeld bool, fullSlot uint64) {
 	if db == nil {
 		return
 	}
-	db.foldMu.LockAs("snapshot_unpin")
-	defer db.foldMu.Unlock()
+	db.snapshotPinMu.Lock()
 	for _, id := range ids {
 		if n := db.snapshotPinnedFiles[id]; n <= 1 {
 			delete(db.snapshotPinnedFiles, id)
@@ -241,44 +301,82 @@ func (db *AccountsDb) releaseSnapshotPin(ids []uint64, fullHeld bool, fullSlot u
 			db.snapshotPinnedFullSlots[fullSlot] = n - 1
 		}
 	}
+	db.snapshotPinMu.Unlock()
 }
 
-// BeginFullSnapshotPin registers an O(1) slot-barrier pin under foldMu without
-// scanning or stat'ing AppendVec files on the replay/fold critical path. Call
-// Resolve(ctx) on a background worker before reading b.Files, and always call
+// BeginFullSnapshotPin registers an O(1) slot-barrier pin under leaf snapshotPinMu
+// without acquiring foldMu or scanning AppendVec files on the replay critical path.
+// Call Resolve(ctx) on a background worker before reading b.Files, and always call
 // Release() when finished.
 func (db *AccountsDb) BeginFullSnapshotPin(throughSlot uint64) (*SnapshotBoundary, error) {
 	if db == nil {
 		return nil, fmt.Errorf("accountsdb is nil")
 	}
-	db.foldMu.LockAs("snapshot_pin_full")
-	defer db.foldMu.Unlock()
+	for {
+		db.snapshotPinMu.Lock()
+		for db.compactMutating && db.compactMutatingSlot <= throughSlot {
+			db.ensureSnapshotPinCondLocked().Wait()
+		}
+		if db.snapshotRewindActive {
+			db.snapshotPinMu.Unlock()
+			return nil, fmt.Errorf("accountsdb: rewind pending; cannot pin full snapshot at slot %d", throughSlot)
+		}
+		if durable := db.durableThrough.Load(); durable > 0 && durable >= throughSlot {
+			if db.snapshotPinnedFullSlots == nil {
+				db.snapshotPinnedFullSlots = make(map[uint64]int)
+			}
+			db.snapshotPinnedFullSlots[throughSlot]++
+			db.snapshotPinGen++
+			db.snapshotPinMu.Unlock()
+			return &SnapshotBoundary{
+				ThroughSlot:   throughSlot,
+				db:            db,
+				fullPinSlot:   throughSlot,
+				fullPinHeld:   true,
+				bootstrapHigh: db.bootstrapHighFileId(),
+			}, nil
+		}
+		epoch := db.snapshotRewindEpoch
+		db.snapshotPinMu.Unlock()
 
-	if db.rewindPending {
-		return nil, fmt.Errorf("accountsdb: rewind pending; cannot pin full snapshot at slot %d", throughSlot)
+		// Slow path (startup before RecoverFoldState or slot > durableThrough):
+		// verify durable fold meta outside snapshotPinMu, then re-check epoch.
+		meta, haveFold, err := db.readFoldMeta()
+		if err != nil {
+			return nil, fmt.Errorf("accountsdb: read fold meta for full snapshot: %w", err)
+		}
+		if !haveFold {
+			return nil, fmt.Errorf("accountsdb: no durable fold exists; cannot pin full snapshot at slot %d", throughSlot)
+		}
+		if meta.ThroughSlot < throughSlot {
+			return nil, fmt.Errorf("accountsdb: requested full snapshot slot %d exceeds durable fold %d", throughSlot, meta.ThroughSlot)
+		}
+		db.snapshotPinMu.Lock()
+		for db.compactMutating && db.compactMutatingSlot <= throughSlot {
+			db.ensureSnapshotPinCondLocked().Wait()
+		}
+		if db.snapshotRewindActive {
+			db.snapshotPinMu.Unlock()
+			return nil, fmt.Errorf("accountsdb: rewind pending; cannot pin full snapshot at slot %d", throughSlot)
+		}
+		if db.snapshotRewindEpoch != epoch {
+			db.snapshotPinMu.Unlock()
+			continue
+		}
+		if db.snapshotPinnedFullSlots == nil {
+			db.snapshotPinnedFullSlots = make(map[uint64]int)
+		}
+		db.snapshotPinnedFullSlots[throughSlot]++
+		db.snapshotPinGen++
+		db.snapshotPinMu.Unlock()
+		return &SnapshotBoundary{
+			ThroughSlot:   throughSlot,
+			db:            db,
+			fullPinSlot:   throughSlot,
+			fullPinHeld:   true,
+			bootstrapHigh: db.bootstrapHighFileId(),
+		}, nil
 	}
-	meta, haveFold, err := db.readFoldMeta()
-	if err != nil {
-		return nil, fmt.Errorf("accountsdb: read fold meta for full snapshot: %w", err)
-	}
-	if !haveFold {
-		return nil, fmt.Errorf("accountsdb: no durable fold exists; cannot pin full snapshot at slot %d", throughSlot)
-	}
-	if meta.ThroughSlot < throughSlot {
-		return nil, fmt.Errorf("accountsdb: requested full snapshot slot %d exceeds durable fold %d", throughSlot, meta.ThroughSlot)
-	}
-	if db.snapshotPinnedFullSlots == nil {
-		db.snapshotPinnedFullSlots = make(map[uint64]int)
-	}
-	db.snapshotPinnedFullSlots[throughSlot]++
-	db.invalidateSnapshotCompactionLocked()
-	return &SnapshotBoundary{
-		ThroughSlot:   throughSlot,
-		db:            db,
-		fullPinSlot:   throughSlot,
-		fullPinHeld:   true,
-		bootstrapHigh: db.bootstrapHighFileId(),
-	}, nil
 }
 
 // WarmSnapshotInventory scans accounts directories once (typically at node
@@ -301,7 +399,7 @@ func (db *AccountsDb) WarmSnapshotInventory(ctx context.Context) error {
 		db.foldMu.Unlock()
 		return nil
 	}
-	gen := db.compactGeneration
+	gen := db.manifestMutationGen
 	bootHigh := db.bootstrapHighFileId()
 	dirs := db.AccountsDirs()
 	db.foldMu.Unlock()
@@ -310,7 +408,7 @@ func (db *AccountsDb) WarmSnapshotInventory(ctx context.Context) error {
 	var data []inventoryDataFile
 	for _, dir := range dirs {
 		var err error
-		data, err = db.scanAccountsDir(ctx, dir, ^uint64(0), manifests, data)
+		data, err = db.scanAccountsDir(ctx, dir, ^uint64(0), true, manifests, data)
 		if err != nil {
 			return err
 		}
@@ -344,7 +442,7 @@ func (db *AccountsDb) WarmSnapshotInventory(ctx context.Context) error {
 
 	db.foldMu.LockAs("snapshot_warm_inventory_install")
 	defer db.foldMu.Unlock()
-	if db.compactGeneration != gen {
+	if db.manifestMutationGen != gen {
 		return nil
 	}
 	db.snapshotBootstrapFiles = compact
@@ -378,7 +476,11 @@ func (b *SnapshotBoundary) resolveFromPrewarmed(ctx context.Context) (bool, erro
 	}
 	manifests := make(map[string]struct{}, len(db.compactInventory.manifests))
 	for name := range db.compactInventory.manifests {
-		if len(name) > len(segManifestSuffix) && name[len(name)-len(segManifestSuffix):] == segManifestSuffix {
+		if !strings.HasSuffix(name, segManifestSuffix) {
+			continue
+		}
+		mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
+		if !mok || mslot <= b.ThroughSlot {
 			manifests[name] = struct{}{}
 		}
 	}
@@ -568,7 +670,7 @@ func (b *SnapshotBoundary) Resolve(ctx context.Context) error {
 
 	for _, dir := range db.AccountsDirs() {
 		var err error
-		data, err = db.scanAccountsDir(ctx, dir, b.ThroughSlot, manifests, data)
+		data, err = db.scanAccountsDir(ctx, dir, b.ThroughSlot, false, manifests, data)
 		if err != nil {
 			return err
 		}
@@ -814,23 +916,39 @@ func (db *AccountsDb) PinFoldSegmentsSince(baseSlot uint64, throughSlot uint64) 
 			return nil, fmt.Errorf("accountsdb: manifest inventory for incremental snapshot: %w", err)
 		}
 		if attempt == maxScanAttempts-1 {
-			headers, err = db.manifestHeadersFromNames(inv.manifests)
+			filtered := make(map[string]struct{}, len(inv.manifests))
+			for name := range inv.manifests {
+				if !strings.HasSuffix(name, segManifestSuffix) {
+					continue
+				}
+				mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
+				if !mok || mslot <= throughSlot {
+					filtered[name] = struct{}{}
+				}
+			}
+			headers, err = db.manifestHeadersFromNames(filtered)
 			if err != nil {
 				return nil, fmt.Errorf("accountsdb: list manifests for incremental snapshot: %w", err)
 			}
 			break
 		}
-		gen := db.compactGeneration
+		gen := db.manifestMutationGen
 		namesCopy := make(map[string]struct{}, len(inv.manifests))
-		for k := range inv.manifests {
-			namesCopy[k] = struct{}{}
+		for name := range inv.manifests {
+			if !strings.HasSuffix(name, segManifestSuffix) {
+				continue
+			}
+			mslot, _, mok := parseDataFileName(strings.TrimSuffix(name, segManifestSuffix))
+			if !mok || mslot <= throughSlot {
+				namesCopy[name] = struct{}{}
+			}
 		}
 		db.foldMu.Unlock()
 		unlocked = true
 		hdrs, herr := db.manifestHeadersFromNames(namesCopy)
 		db.foldMu.LockAs("snapshot_pin_incr_recheck")
 		unlocked = false
-		if db.compactGeneration != gen {
+		if db.manifestMutationGen != gen {
 			// Concurrent compaction/fold altered active manifests during unlocked read; retry cleanly.
 			continue
 		}
@@ -863,10 +981,11 @@ func (db *AccountsDb) PinFoldSegmentsSince(baseSlot uint64, throughSlot uint64) 
 		return folds[i].ThroughSlot < folds[j].ThroughSlot
 	})
 	first := folds[0]
-	if first.FromSlot > baseSlot {
-		// Slots (baseSlot .. first.FromSlot] had no deltas; this is still
-		// contiguous iff there is no unrepresented fold between baseSlot and first:
-		// either first is BatchSeq==1 or BatchSeq-1 ended at/before baseSlot.
+	if first.FromSlot > baseSlot || (first.FromSlot == 0 && baseSlot > 0) {
+		// Slots (baseSlot .. first.FromSlot] had no deltas (or first was an
+		// empty-deltas batch with FromSlot == 0); this is still contiguous iff
+		// there is no unrepresented fold between baseSlot and first: either
+		// first is BatchSeq==1 or BatchSeq-1 ended at/before baseSlot.
 		if first.BatchSeq > 1 {
 			prevSeqFound := false
 			for _, h := range headers {
@@ -914,7 +1033,7 @@ func (db *AccountsDb) PinFoldSegmentsSince(baseSlot uint64, throughSlot uint64) 
 	if startID == ^uint64(0) {
 		return nil, fmt.Errorf("accountsdb: file ID space exhausted")
 	}
-	db.pinSnapshotFilesLocked(pinnedIDs)
+	db.pinSnapshotFiles(pinnedIDs)
 	db.foldMu.Unlock()
 	unlocked = true
 
@@ -946,8 +1065,8 @@ func (db *AccountsDb) SnapshotPinCount(fileId uint64) int {
 	if db == nil {
 		return 0
 	}
-	db.foldMu.LockAs("snapshot_pin_inspect")
-	defer db.foldMu.Unlock()
+	db.snapshotPinMu.Lock()
+	defer db.snapshotPinMu.Unlock()
 	return db.snapshotPinnedFiles[fileId]
 }
 
@@ -956,8 +1075,8 @@ func (db *AccountsDb) FullSnapshotPinCount(throughSlot uint64) int {
 	if db == nil {
 		return 0
 	}
-	db.foldMu.LockAs("snapshot_pin_inspect")
-	defer db.foldMu.Unlock()
+	db.snapshotPinMu.Lock()
+	defer db.snapshotPinMu.Unlock()
 	return db.snapshotPinnedFullSlots[throughSlot]
 }
 

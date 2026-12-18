@@ -152,11 +152,11 @@ func TestSparseRelocationKeepsCurrentRecordsAlsoReferencedByUndo(t *testing.T) {
 	cycle.lock()
 	defer cycle.unlock()
 	var cache sparseIndexCache
-	moved, err := cycle.compactSparseLive(c, keep, &cache, defaultMinDeadFraction, 1<<20)
+	moved, err := cycle.compactSparseLive(c, 0, keep, &cache, defaultMinDeadFraction, 1<<20)
 	require.NoError(t, err)
 	require.Greater(t, moved.moved, int64(0))
 	cache = sparseIndexCache{}
-	_, _, _, err = cycle.sparsifyFile(c, keep, &cache)
+	_, _, _, err = cycle.sparsifyFile(c, 0, keep, &cache)
 	require.NoError(t, err)
 	marker, err := ReadSegmentManifest(source + segManifestSuffix)
 	require.NoError(t, err)

@@ -257,15 +257,27 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		return res, fmt.Errorf("accountsdb: rewind: boundary seq %d is not below the committed head seq %d", seqT, meta.BatchSeq)
 	}
 	// Every batch in (seqT, head] must be present to unwind completely.
+	// Atomically verify no snapshot export pins cover (seqT, head] and mark
+	// rewind active under snapshotPinMu so concurrent BeginFullSnapshotPin
+	// cannot slip in before manifests are parked and durableThrough rolls back.
+	db.snapshotPinMu.Lock()
 	for seq := seqT + 1; seq <= meta.BatchSeq; seq++ {
 		if bySeq[seq] == nil {
+			db.snapshotPinMu.Unlock()
 			return res, fmt.Errorf("accountsdb: rewind: fold manifest seq %d missing — cannot unwind past it (horizon GC'd?)", seq)
 		}
 		sm := bySeq[seq].manifest
 		if db.snapshotPinnedFiles[sm.FileId] > 0 || db.isSlotFullSnapshotPinnedLocked(sm.ThroughSlot) {
+			db.snapshotPinMu.Unlock()
 			return res, fmt.Errorf("accountsdb: rewind: fold segment slot=%d fileId=%d is pinned by an active snapshot export", sm.ThroughSlot, sm.FileId)
 		}
 	}
+	db.snapshotRewindActive = true
+	db.durableThrough.Store(0)
+	db.snapshotPinMu.Unlock()
+	defer func() {
+		db.setSnapshotRewindActive(db.rewindPending)
+	}()
 
 	// Step 1: park suffix manifests (ascending) so recovery treats the
 	// batches as undone even if we crash mid-rewind.

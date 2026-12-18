@@ -192,6 +192,7 @@ func (db *AccountsDb) RewindToBatchBoundaryAndPersist(target uint64, persist fun
 		return RewindResult{}, fmt.Errorf("rewind requires durable state callback")
 	}
 	db.rewindPending = true
+	db.setSnapshotRewindActive(true)
 	if err := db.beginRewindIntentLocked(target); err != nil {
 		return RewindResult{}, err
 	}
@@ -211,5 +212,6 @@ func (db *AccountsDb) RewindToBatchBoundaryAndPersist(target uint64, persist fun
 		return res, err
 	}
 	db.rewindPending = false
+	db.setSnapshotRewindActive(false)
 	return res, nil
 }

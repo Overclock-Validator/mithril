@@ -74,9 +74,10 @@ type AccountsDb struct {
 
 	// Keep compaction cycles serialized across unlocked scans. foldMu guards
 	// the inventory generation and the active candidate's validity.
-	compactMu         sync.Mutex
-	compactGeneration uint64
-	compactScan       *compactionView
+	compactMu           sync.Mutex
+	compactGeneration   uint64
+	manifestMutationGen uint64 // guarded by foldMu; bumped on any manifest/bootstrap mutation (incl. compaction)
+	compactScan         *compactionView
 
 	compactCursor    string // guarded by foldMu; scan resume point across CompactOnce cycles
 	sparseCursor     string // independent cursor so bootstrap scanning cannot starve large segments
@@ -93,12 +94,25 @@ type AccountsDb struct {
 	// compactInventory is the in-memory view of the accounts directory that
 	// compaction scans (nil = rebuild from the directory); compactPinCache holds
 	// pins computed from unchanged retained manifests. Both guarded by foldMu.
-	compactInventory        *compactionInventory
-	compactInventoryDrift   uint64
-	compactPinCache         *compactionPinCache
-	compactCRCBuf           []byte         // reused to stream retained manifests through their CRC
-	snapshotPinnedFiles     map[uint64]int // refcounted fileIds pinned by active snapshot exports (guarded by foldMu)
-	snapshotPinnedFullSlots map[uint64]int // refcounted full-snapshot ThroughSlot pins blocking compaction on slot <= pinSlot (guarded by foldMu)
+	compactInventory      *compactionInventory
+	compactInventoryDrift uint64
+	compactPinCache       *compactionPinCache
+	compactCRCBuf         []byte // reused to stream retained manifests through their CRC
+	// Leaf lock for snapshot export pins and compaction-mutation barriers.
+	// Lock order: foldMu -> appendVecReadMu -> readCacheEpochMu -> snapshotPinMu.
+	// Never held across disk/Pebble I/O or any other lock so replay-thread pin
+	// registration never stalls on foldMu during compaction scans.
+	snapshotPinMu           sync.Mutex
+	snapshotPinCond         *sync.Cond
+	snapshotPinGen          uint64
+	snapshotPinnedFiles     map[uint64]int // refcounted fileIds pinned by active snapshot exports
+	snapshotPinnedFullSlots map[uint64]int // refcounted full-snapshot ThroughSlot pins blocking compaction on slot <= pinSlot
+	snapshotPinnedIncrBases map[uint64]int // refcounted incremental base slots protecting fold chains from compaction
+	snapshotRewindActive    bool           // true while rewind is pending or executing
+	snapshotRewindEpoch     uint64         // bumped when rewind completes/clears
+	compactMutating         bool           // true while CompactOnce is mutating/unlinking one candidate
+	compactMutatingSlot     uint64
+	compactMutatingIsFold   bool
 	// Pre-warmed pointer-free bootstrap file inventory for zero-getdents64
 	// full-snapshot Resolve() during replay. Guarded by foldMu; invalidated
 	// alongside compactInventory on rewind/recovery and updated on compaction removal.
@@ -106,8 +120,7 @@ type AccountsDb struct {
 	snapshotBootstrapDirs    []string
 	snapshotBootstrapRemoved map[uint64]struct{}
 	snapshotBootstrapHigh    uint64
-	snapshotPinnedIncrBases  map[uint64]int // refcounted incremental base slots protecting fold segments >= baseSlot from sparsification (guarded by foldMu)
-	rewindPending            bool           // guarded by foldMu until lowered state is saved
+	rewindPending            bool // guarded by foldMu until lowered state is saved
 	rewindHooks              rewindTestHooks
 }
 

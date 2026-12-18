@@ -5,7 +5,9 @@ package accountsdb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"syscall"
 	"time"
@@ -14,6 +16,32 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	maxUint64Div10  = math.MaxUint64 / 10
+	maxUint64Mod10  = math.MaxUint64 % 10
+	direntReclenOff = int(unsafe.Offsetof(unix.Dirent{}.Reclen))
+	direntTypeOff   = int(unsafe.Offsetof(unix.Dirent{}.Type))
+	direntNameOff   = int(unsafe.Offsetof(unix.Dirent{}.Name))
+)
+
+func parseUint64Bytes(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if v > maxUint64Div10 || (v == maxUint64Div10 && d > maxUint64Mod10) {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
+}
+
 // parseDataFileNameBytes parses "<slot>.<fileId>" directly from a directory
 // entry byte slice without allocating a Go string.
 func parseDataFileNameBytes(name []byte) (uint64, uint64, bool) {
@@ -21,48 +49,28 @@ func parseDataFileNameBytes(name []byte) (uint64, uint64, bool) {
 	if dot <= 0 || dot >= len(name)-1 {
 		return 0, 0, false
 	}
-	var slot uint64
-	for i := 0; i < dot; i++ {
-		c := name[i]
-		if c < '0' || c > '9' {
-			return 0, 0, false
-		}
-		next := slot*10 + uint64(c-'0')
-		if next < slot {
-			return 0, 0, false
-		}
-		slot = next
+	slot, ok := parseUint64Bytes(name[:dot])
+	if !ok {
+		return 0, 0, false
 	}
-	var fileId uint64
-	for i := dot + 1; i < len(name); i++ {
-		c := name[i]
-		if c < '0' || c > '9' {
-			return 0, 0, false
-		}
-		next := fileId*10 + uint64(c-'0')
-		if next < fileId {
-			return 0, 0, false
-		}
-		fileId = next
+	fileId, ok := parseUint64Bytes(name[dot+1:])
+	if !ok {
+		return 0, 0, false
 	}
 	return slot, fileId, true
 }
 
 var (
-	segManifestSuffixBytes    = []byte(segManifestSuffix)
-	manifestTmpSuffixBytes    = []byte(".manifest.tmp")
-	manifestPrefixCompact     = []byte("compact.")
-	manifestPrefixSparse      = []byte("sparse.")
-	manifestPrefixFold        = []byte("fold.")
+	segManifestSuffixBytes        = []byte(segManifestSuffix)
+	segManifestRewoundSuffixBytes = []byte(segManifestRewoundSuffix)
+	manifestTmpSuffixBytes        = []byte(segManifestTmpSuffix)
 )
 
 func isTrackedManifestBytes(name []byte) bool {
-	if bytes.HasSuffix(name, segManifestSuffixBytes) || bytes.HasSuffix(name, manifestTmpSuffixBytes) {
-		return true
+	if bytes.HasSuffix(name, manifestTmpSuffixBytes) {
+		return false
 	}
-	return bytes.HasPrefix(name, manifestPrefixCompact) ||
-		bytes.HasPrefix(name, manifestPrefixSparse) ||
-		bytes.HasPrefix(name, manifestPrefixFold)
+	return bytes.HasSuffix(name, segManifestSuffixBytes) || bytes.HasSuffix(name, segManifestRewoundSuffixBytes)
 }
 
 // scanAccountsDir enumerates one accounts directory using raw Linux getdents64
@@ -72,6 +80,7 @@ func (db *AccountsDb) scanAccountsDir(
 	ctx context.Context,
 	dir string,
 	throughSlot uint64,
+	includeParked bool,
 	manifests map[string]struct{},
 	data []inventoryDataFile,
 ) ([]inventoryDataFile, error) {
@@ -109,16 +118,15 @@ func (db *AccountsDb) scanAccountsDir(
 		}
 		var off int
 		for off < n {
-			if off+int(unsafe.Offsetof(unix.Dirent{}.Name)) > n {
+			if off+direntNameOff > n {
 				break
 			}
-			dirent := (*unix.Dirent)(unsafe.Pointer(&buf[off]))
-			reclen := int(dirent.Reclen)
-			if reclen <= 0 || off+reclen > n {
+			reclen := int(binary.NativeEndian.Uint16(buf[off+direntReclenOff:]))
+			if reclen < direntNameOff || off+reclen > n {
 				break
 			}
-			nameStart := off + int(unsafe.Offsetof(unix.Dirent{}.Name))
-			nameSlice := buf[nameStart : off+reclen]
+			dtype := buf[off+direntTypeOff]
+			nameSlice := buf[off+direntNameOff : off+reclen]
 			if nul := bytes.IndexByte(nameSlice, 0); nul >= 0 {
 				nameSlice = nameSlice[:nul]
 			}
@@ -127,14 +135,18 @@ func (db *AccountsDb) scanAccountsDir(
 			if len(nameSlice) == 0 || (len(nameSlice) == 1 && nameSlice[0] == '.') || (len(nameSlice) == 2 && nameSlice[0] == '.' && nameSlice[1] == '.') {
 				continue
 			}
-			if dirent.Type == unix.DT_DIR {
+			if dtype == unix.DT_DIR {
 				continue
 			}
 			if isTrackedManifestBytes(nameSlice) {
-				if isMainDir && bytes.HasSuffix(nameSlice, segManifestSuffixBytes) {
-					stem := nameSlice[:len(nameSlice)-len(segManifestSuffixBytes)]
-					mslot, _, mok := parseDataFileNameBytes(stem)
-					if !mok || mslot <= throughSlot {
+				if isMainDir {
+					if bytes.HasSuffix(nameSlice, segManifestSuffixBytes) {
+						stem := nameSlice[:len(nameSlice)-len(segManifestSuffixBytes)]
+						mslot, _, mok := parseDataFileNameBytes(stem)
+						if !mok || mslot <= throughSlot {
+							manifests[string(nameSlice)] = struct{}{}
+						}
+					} else if includeParked && bytes.HasSuffix(nameSlice, segManifestRewoundSuffixBytes) {
 						manifests[string(nameSlice)] = struct{}{}
 					}
 				}
