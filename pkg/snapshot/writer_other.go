@@ -13,7 +13,7 @@ func dropCleanReadPages(*os.File, int64, int64) {}
 
 func LowerBackgroundThreadPriority() {}
 
-func LowerAndPinSingleBackgroundThread() {}
+func LowerAndPinSingleBackgroundThread(int) {}
 
 func lowerBackgroundThreadPriority() {}
 
@@ -67,7 +67,7 @@ func newArchiveSinkWriter(f *os.File) archiveSinkWriter {
 
 type appendVecPageFlusher struct{}
 
-func newAppendVecPageFlusher() *appendVecPageFlusher { return &appendVecPageFlusher{} }
+func newAppendVecPageFlusher(func(error)) *appendVecPageFlusher { return &appendVecPageFlusher{} }
 
 func (*appendVecPageFlusher) WriteFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)

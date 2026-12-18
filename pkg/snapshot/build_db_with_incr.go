@@ -18,7 +18,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/progress"
 	"github.com/Overclock-Validator/mithril/pkg/snapshotdl"
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/panjf2000/ants/v2"
 )
 
 func snapshotArchiveBaseName(source string) string {
@@ -67,9 +66,9 @@ func BuildAccountsDbAuto(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Attach operator-configured RPC/source endpoints to ctx so HTTP downloads
+	// Attach operator-configured RPC endpoints to ctx so HTTP downloads
 	// enforce public-only dialing and redirect policies against unapproved peers.
-	ctx = snapshotdl.WithAllowedPrivateHosts(ctx, append(append([]string(nil), snapCfg.RPCAddresses...), snapCfg.PreferredFullSourceRPC)...)
+	ctx = snapshotdl.WithAllowedPrivateHosts(ctx, snapCfg.RPCAddresses...)
 	ctx = snapshotdl.WithSnapshotDownloadRedirectPolicy(ctx, snapCfg)
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
@@ -91,8 +90,6 @@ func BuildAccountsDbAuto(
 	defer appendVecDirs.close()
 	logSnapshotBootstrapTuning()
 
-	defer ants.Release()
-
 	incrementalManifest := &SnapshotManifest{}
 	wg := &sync.WaitGroup{}
 
@@ -102,7 +99,10 @@ func BuildAccountsDbAuto(
 		return nil, nil, err
 	}
 	defer cleanupIndexWorkDir()
-	sl := NewShardLogger(numShards, logsDir)
+	sl, err := NewShardLogger(numShards, logsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initializing shard logger: %w", err)
+	}
 	defer sl.Abort()
 
 	// Create stake pubkey collector for building stake index during appendvec processing
@@ -233,13 +233,19 @@ func BuildAccountsDbAuto(
 		}
 
 		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
+		stageDir, serr := os.MkdirTemp(accountsDbDir, ".snapshot-incr-manifest-*")
+		if serr != nil {
+			return nil, nil, fmt.Errorf("create incremental manifest stage dir: %w", serr)
+		}
 		var incrementalManifestCopy *SnapshotManifest
-		incrementalManifestCopy, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
+		incrementalManifestCopy, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, stageDir)
 		if err != nil {
+			_ = os.RemoveAll(stageDir)
 			mlog.Log.Errorf("reading incremental snapshot manifest: %v", err)
 			continue
 		}
 		if verr := validateIncrementalAgainstFull(manifest, incrementalManifestCopy, uint64(incrBase), uint64(incrSlot), incrementalSnapshotPath); verr != nil {
+			_ = os.RemoveAll(stageDir)
 			err = verr
 			mlog.Log.Errorf("%v", err)
 			continue
@@ -257,6 +263,7 @@ func BuildAccountsDbAuto(
 			if snapshotDownloadPath != "" {
 				// Ensure snapshot download directory exists (may not exist if full was local)
 				if err := os.MkdirAll(snapshotDownloadPath, 0o755); err != nil {
+					_ = os.RemoveAll(stageDir)
 					return nil, nil, fmt.Errorf("failed to create snapshot download directory %s: %w", snapshotDownloadPath, err)
 				}
 				filename := snapshotArchiveBaseName(incrementalSnapshotPath)
@@ -277,17 +284,25 @@ func BuildAccountsDbAuto(
 		workerErr = waitForSnapshotWorkers(wg, pools)
 		if workerErr != nil {
 			incrFinalize.Abort()
+			_ = os.RemoveAll(stageDir)
 			return nil, nil, fmt.Errorf("processing incremental snapshot workers: %w", workerErr)
 		}
 		if err != nil {
 			incrFinalize.Abort()
+			_ = os.RemoveAll(stageDir)
 			// Do not retry a second incremental into already-dirty ShardLogger / appendVecDirs;
 			// fail out cleanly so caller resets AccountsDB dirs if falling back to another source.
 			return nil, nil, fmt.Errorf("streaming incremental snapshot %s: %w", snapshotdl.RedactURL(incrementalSnapshotPath), err)
 		}
 		if err := incrFinalize.Commit(); err != nil {
+			_ = os.RemoveAll(stageDir)
 			return nil, nil, fmt.Errorf("finalizing incremental snapshot %s: %w", snapshotdl.RedactURL(incrementalSnapshotPath), err)
 		}
+		if err := os.Rename(filepath.Join(stageDir, "manifest"), filepath.Join(accountsDbDir, "manifest")); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return nil, nil, fmt.Errorf("installing incremental manifest: %w", err)
+		}
+		_ = os.RemoveAll(stageDir)
 		break
 	}
 	if err != nil {

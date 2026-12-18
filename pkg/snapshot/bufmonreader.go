@@ -78,6 +78,7 @@ func NewBufMonReader(name string, r io.ReadCloser, totalSize int64) *bufmonreade
 	return &bufmonreader{
 		name:      name,
 		b:         r,
+		c:         r,
 		totalSize: totalSize,
 	}
 }
@@ -136,7 +137,7 @@ func NewBufMonReaderHTTP(ctx context.Context, url string) (*bufmonreader, error)
 const PartialSuffix = ".partial"
 
 // NewBufMonReaderHTTPWithSave streams from HTTP URL with explicit timeouts,
-// non-bot User-Agent, mid-stream Range/If-Range resume, and optional buffered
+// explicit User-Agent, mid-stream Range/If-Range resume, and optional buffered
 // .partial disk saving.
 func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath string) (*bufmonreader, error) {
 	ctx = snapshotdl.ContextForSnapshotURL(ctx, url)
@@ -153,14 +154,19 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 	acceptRanges := strings.Contains(strings.ToLower(headResp.Header.Get("Accept-Ranges")), "bytes")
 	ifRangeValidator := pickIfRangeValidator(headResp.Header)
 	finalURL := url
-	if headResp.Request != nil && headResp.Request.URL != nil {
-		finalURL = headResp.Request.URL.String()
-		ctx = snapshotdl.ContextForSnapshotURL(ctx, finalURL)
+	if headResp.Request != nil {
+		if snapshotdl.IsPublicDialOnly(headResp.Request.Context()) {
+			ctx = snapshotdl.WithPublicDialOnly(ctx)
+		}
+		if headResp.Request.URL != nil {
+			finalURL = headResp.Request.URL.String()
+			ctx = snapshotdl.ContextForSnapshotURL(ctx, finalURL)
+		}
 	}
 	headStatus := headResp.StatusCode
 	headStatusStr := headResp.Status
 	_ = headResp.Body.Close()
-	if headStatus == http.StatusMethodNotAllowed || headStatus == http.StatusNotImplemented {
+	if headStatus == http.StatusMethodNotAllowed || headStatus == http.StatusNotImplemented || headStatus == http.StatusForbidden {
 		totalSize = -1
 		acceptRanges = false
 		ifRangeValidator = ""
@@ -175,30 +181,42 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 		streamReadCloser = mr
 		aborter = mr
 	} else {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, finalURL, nil)
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, finalURL, nil)
 		if err != nil {
+			reqCancel()
 			return nil, fmt.Errorf("creating GET %s request: %s", snapshotdl.RedactURL(finalURL), snapshotdl.SanitizeURLError(err))
 		}
 		req.Header.Set("User-Agent", snapshotHTTPUserAgent)
 		resp, err := snapshotHTTPClient.Do(req)
 		if err != nil {
+			reqCancel()
 			return nil, fmt.Errorf("GET %s: %s", snapshotdl.RedactURL(finalURL), snapshotdl.SanitizeURLError(err))
 		}
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
+			reqCancel()
 			return nil, fmt.Errorf("GET %s: had not-ok status: %s", snapshotdl.RedactURL(finalURL), resp.Status)
 		}
-		if resp.Request != nil && resp.Request.URL != nil {
-			finalURL = resp.Request.URL.String()
-			ctx = snapshotdl.ContextForSnapshotURL(ctx, finalURL)
+		if resp.Request != nil {
+			if snapshotdl.IsPublicDialOnly(resp.Request.Context()) {
+				ctx = snapshotdl.WithPublicDialOnly(ctx)
+			}
+			if resp.Request.URL != nil {
+				finalURL = resp.Request.URL.String()
+				ctx = snapshotdl.ContextForSnapshotURL(ctx, finalURL)
+			}
 		}
+		streamCtx, streamCancel := context.WithCancel(ctx)
 		// Never retain potentially stale HEAD metadata once a GET stream takes over.
 		totalSize = resp.ContentLength
 		acceptRanges = strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes")
 		ifRangeValidator = pickIfRangeValidator(resp.Header)
 
 		rs := &resumableHTTPStream{
-			ctx:              ctx,
+			ctx:              streamCtx,
+			streamCancel:     streamCancel,
+			reqCancel:        reqCancel,
 			url:              finalURL,
 			body:             resp.Body,
 			totalSize:        totalSize,
@@ -238,9 +256,11 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 }
 
 // pickIfRangeValidator returns an HTTP validator suitable for Range/If-Range
-// stitching: only a strong ETag (non-W/ prefixed) guarantees byte-identity.
+// stitching: only a quoted strong ETag (RFC 9110 §8.8.3, excluding weak W/ or w/)
+// guarantees byte-identity.
 func pickIfRangeValidator(h http.Header) string {
-	if etag := strings.TrimSpace(h.Get("ETag")); etag != "" && !strings.HasPrefix(etag, "W/") {
+	etag := strings.TrimSpace(h.Get("ETag"))
+	if len(etag) >= 2 && etag[0] == '"' && etag[len(etag)-1] == '"' {
 		return etag
 	}
 	return ""
@@ -292,19 +312,55 @@ type resumableHTTPStream struct {
 	acceptRanges     bool
 	ifRangeValidator string
 	idleTimeout      time.Duration
+	streamCancel     context.CancelFunc
+	reqCancel        context.CancelFunc
 	resumes          int
 	closed           bool
+	stickyErr        error
+	pendingErr       error
+	timedOutGen      uint64
 	mu               sync.Mutex
 }
 
+var errSnapshotStreamIdleTimeout = errors.New("snapshot HTTP stream read idle timeout")
+
 func (s *resumableHTTPStream) Read(p []byte) (int, error) {
 	for {
+		if s.stickyErr != nil {
+			return 0, s.stickyErr
+		}
 		if err := s.ctx.Err(); err != nil {
+			s.stickyErr = err
 			return 0, err
 		}
 		if s.totalSize > 0 && s.offset >= s.totalSize {
 			return 0, io.EOF
 		}
+
+		// Handle an error or watchdog timeout observed on the previous (n > 0) read
+		// before attempting another read from the invalidated body.
+		if s.pendingErr != nil {
+			err := s.pendingErr
+			s.pendingErr = nil
+			if errors.Is(err, io.EOF) && (s.totalSize <= 0 || s.offset >= s.totalSize) {
+				return 0, io.EOF
+			}
+			if !s.canResume() || !s.reconnect() {
+				if errors.Is(err, io.EOF) && s.totalSize > 0 && s.offset < s.totalSize {
+					err = io.ErrUnexpectedEOF
+				}
+				s.stickyErr = err
+				return 0, err
+			}
+		}
+
+		readBuf := p
+		if s.totalSize > 0 {
+			if rem := s.totalSize - s.offset; int64(len(readBuf)) > rem {
+				readBuf = readBuf[:int(rem)]
+			}
+		}
+
 		s.mu.Lock()
 		body := s.body
 		closed := s.closed
@@ -316,29 +372,84 @@ func (s *resumableHTTPStream) Read(p []byte) (int, error) {
 				s.mu.Lock()
 				match := !s.closed && s.body == body && s.readGen == gen
 				if match {
-					s.body = nil
+					s.timedOutGen = gen
 				}
+				rc := s.reqCancel
 				s.mu.Unlock()
-				if match {
+				if !match {
+					return
+				}
+				if rc != nil {
+					// Cancel only this attempt's request context rather than racing
+					// body.Close() concurrently with body.Read().
+					rc()
+				} else {
 					_ = body.Close()
 				}
 			})
 		}
 		s.mu.Unlock()
-		if closed || body == nil {
+		if closed {
 			if timer != nil {
 				timer.Stop()
 			}
-			return 0, io.EOF
+			if err := s.ctx.Err(); err != nil {
+				s.stickyErr = err
+				return 0, err
+			}
+			s.stickyErr = net.ErrClosed
+			return 0, net.ErrClosed
+		}
+		if body == nil {
+			if timer != nil {
+				timer.Stop()
+			}
+			if s.canResume() && s.reconnect() {
+				continue
+			}
+			s.stickyErr = errSnapshotStreamIdleTimeout
+			return 0, s.stickyErr
 		}
 
-		n, err := body.Read(p)
+		n, err := body.Read(readBuf)
 		if timer != nil {
 			timer.Stop()
 		}
+		s.mu.Lock()
+		timedOut := s.timedOutGen == gen
+		wasClosed := s.closed
+		s.readGen++
+		s.mu.Unlock()
+
 		if n > 0 {
 			s.offset += int64(n)
+			if wasClosed {
+				if cErr := s.ctx.Err(); cErr != nil {
+					s.stickyErr = cErr
+				} else {
+					s.stickyErr = net.ErrClosed
+				}
+			} else if timedOut {
+				if err != nil && !errors.Is(err, io.EOF) {
+					s.pendingErr = err
+				} else {
+					s.pendingErr = errSnapshotStreamIdleTimeout
+				}
+			} else if err != nil {
+				s.pendingErr = err
+			}
 			return n, nil
+		}
+		if wasClosed {
+			if cErr := s.ctx.Err(); cErr != nil {
+				s.stickyErr = cErr
+				return 0, cErr
+			}
+			s.stickyErr = net.ErrClosed
+			return 0, net.ErrClosed
+		}
+		if timedOut && (err == nil || errors.Is(err, io.EOF)) {
+			err = errSnapshotStreamIdleTimeout
 		}
 		if err == nil {
 			continue
@@ -348,8 +459,9 @@ func (s *resumableHTTPStream) Read(p []byte) (int, error) {
 		}
 		if !s.canResume() || !s.reconnect() {
 			if errors.Is(err, io.EOF) && s.totalSize > 0 && s.offset < s.totalSize {
-				return 0, io.ErrUnexpectedEOF
+				err = io.ErrUnexpectedEOF
 			}
+			s.stickyErr = err
 			return 0, err
 		}
 	}
@@ -373,16 +485,23 @@ func (s *resumableHTTPStream) reconnect() bool {
 	}
 	s.readGen++
 	oldBody := s.body
+	oldCancel := s.reqCancel
 	s.body = nil
+	s.reqCancel = nil
 	s.resumes++
 	resumes := s.resumes
 	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 	if oldBody != nil {
 		_ = oldBody.Close()
 	}
 
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.url, nil)
+	reqCtx, reqCancel := context.WithCancel(s.ctx)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.url, nil)
 	if err != nil {
+		reqCancel()
 		return false
 	}
 	req.Header.Set("User-Agent", snapshotHTTPUserAgent)
@@ -392,17 +511,23 @@ func (s *resumableHTTPStream) reconnect() bool {
 	}
 	resp, err := snapshotHTTPClient.Do(req)
 	if err != nil {
+		reqCancel()
 		return false
 	}
 	// Only resume if server honors 206 Partial Content; 200 OK means file rotated or range refused.
 	if resp.StatusCode != http.StatusPartialContent {
 		_ = resp.Body.Close()
+		reqCancel()
 		return false
 	}
-	if respETag := pickIfRangeValidator(resp.Header); respETag != "" && s.ifRangeValidator != "" && respETag != s.ifRangeValidator {
-		_ = resp.Body.Close()
-		mlog.Log.Warnf("HTTP snapshot resume rejected validator mismatch (%q != %q): %s", respETag, s.ifRangeValidator, snapshotdl.RedactURL(s.url))
-		return false
+	if s.ifRangeValidator != "" {
+		if respETag := pickIfRangeValidator(resp.Header); respETag != s.ifRangeValidator {
+			_ = resp.Body.Close()
+			reqCancel()
+			mlog.Log.Warnf("HTTP snapshot resume rejected missing/weak/mismatched validator (raw=%q != %q): %s",
+				resp.Header.Get("ETag"), s.ifRangeValidator, snapshotdl.RedactURL(s.url))
+			return false
+		}
 	}
 	wantEnd := int64(-1)
 	if s.totalSize > 0 {
@@ -411,12 +536,14 @@ func (s *resumableHTTPStream) reconnect() bool {
 	gotEnd, gotTotal, err := parseAndValidateContentRange(resp.Header.Get("Content-Range"), s.offset, wantEnd, s.totalSize)
 	if err != nil {
 		_ = resp.Body.Close()
+		reqCancel()
 		mlog.Log.Warnf("HTTP snapshot resume rejected invalid Content-Range (%v): %s", err, snapshotdl.RedactURL(s.url))
 		return false
 	}
 	if s.totalSize <= 0 {
 		if gotEnd != gotTotal-1 {
 			_ = resp.Body.Close()
+			reqCancel()
 			mlog.Log.Warnf("HTTP snapshot resume rejected truncated Content-Range span (%d != %d): %s", gotEnd, gotTotal-1, snapshotdl.RedactURL(s.url))
 			return false
 		}
@@ -426,9 +553,11 @@ func (s *resumableHTTPStream) reconnect() bool {
 	if s.closed {
 		s.mu.Unlock()
 		_ = resp.Body.Close()
+		reqCancel()
 		return false
 	}
 	s.body = resp.Body
+	s.reqCancel = reqCancel
 	s.mu.Unlock()
 	mlog.Log.Warnf("HTTP snapshot stream resumed at offset %d (%d/%d): %s", s.offset, resumes, snapshotMaxAutoResumes, snapshotdl.RedactURL(s.url))
 	return true
@@ -442,8 +571,17 @@ func (s *resumableHTTPStream) Abort() {
 	s.closed = true
 	s.readGen++
 	body := s.body
+	reqCancel := s.reqCancel
+	streamCancel := s.streamCancel
 	s.body = nil
+	s.reqCancel = nil
 	s.mu.Unlock()
+	if reqCancel != nil {
+		reqCancel()
+	}
+	if streamCancel != nil {
+		streamCancel()
+	}
 	if body != nil {
 		_ = body.Close()
 	}
@@ -454,8 +592,17 @@ func (s *resumableHTTPStream) Close() error {
 	s.closed = true
 	s.readGen++
 	body := s.body
+	reqCancel := s.reqCancel
+	streamCancel := s.streamCancel
 	s.body = nil
+	s.reqCancel = nil
 	s.mu.Unlock()
+	if reqCancel != nil {
+		reqCancel()
+	}
+	if streamCancel != nil {
+		streamCancel()
+	}
 	if body != nil {
 		return body.Close()
 	}

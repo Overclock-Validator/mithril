@@ -786,7 +786,7 @@ type TransactionStatusSnapshot interface {
 }
 
 // AgaveTransactionStatusExporter is optionally implemented by TransactionStatusSnapshot
-// instances that can export Agave's snapshots/status_cache slot deltas.
+// instances that can export snapshots/status_cache slot deltas.
 type AgaveTransactionStatusExporter interface {
 	ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta
 }
@@ -805,7 +805,7 @@ func (s *transactionStatusSnapshot) MarshalBinary() ([]byte, error) {
 	return marshalTransactionStatusNodes(s.nodes, s.rootedSinceSeed, s.complete, s.coverageFromGenesis)
 }
 
-// ToAgaveSlotDeltas converts an immutable transaction-status snapshot into Agave's
+// ToAgaveSlotDeltas converts an immutable transaction-status snapshot into the
 // SnapshotSlotDelta representation for encoding snapshots/status_cache.
 func (s *transactionStatusSnapshot) ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta {
 	if s == nil {

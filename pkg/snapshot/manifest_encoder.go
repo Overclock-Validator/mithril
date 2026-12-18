@@ -11,8 +11,8 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
-// MarshalBinary encodes SnapshotManifest using Agave's bincode wire layout so
-// UnmarshalManifestFromSnapshot / UnmarshalWithDecoder (and Agave) decode it.
+// MarshalBinary encodes SnapshotManifest using Solana's snapshot bincode wire
+// layout so UnmarshalManifestFromSnapshot / UnmarshalWithDecoder decode it.
 func (m *SnapshotManifest) MarshalBinary() ([]byte, error) {
 	if m == nil {
 		return nil, fmt.Errorf("snapshot: cannot marshal nil manifest")

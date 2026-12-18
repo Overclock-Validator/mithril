@@ -30,7 +30,8 @@ func TestSnapshotWorkerParseFailurePropagatesAfterDrain(t *testing.T) {
 
 	accountsDir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(accountsDir, "accounts"), 0o755))
-	shardLogger := NewShardLogger(1, t.TempDir())
+	shardLogger, err := NewShardLogger(1, t.TempDir())
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, shardLogger.Close(context.Background()))
 	})
@@ -133,7 +134,8 @@ func TestSnapshotWorkersSupportArchiveSizedAppendVecs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			accountsDir := t.TempDir()
 			require.NoError(t, os.MkdirAll(filepath.Join(accountsDir, "accounts"), 0o755))
-			shardLogger := NewShardLogger(1, t.TempDir())
+			shardLogger, err := NewShardLogger(1, t.TempDir())
+			require.NoError(t, err)
 			closeShardLogger := sync.OnceFunc(func() { require.NoError(t, shardLogger.Close(context.Background())) })
 			t.Cleanup(closeShardLogger)
 			wg := &sync.WaitGroup{}
@@ -215,7 +217,8 @@ func TestTarBufPoolByteBudgetAndCancel(t *testing.T) {
 
 func TestShardLoggerAbortReleasesWorkersAndFiles(t *testing.T) {
 	dir := t.TempDir()
-	sl := NewShardLogger(8, dir)
+	sl, err := NewShardLogger(8, dir)
+	require.NoError(t, err)
 	sl.EnqueueRequest(solana.PublicKey{1}, accountsdb.AccountIndexEntry{Slot: 1, FileId: 1, Offset: 0})
 	sl.Abort()
 	// Idempotent second Abort and verify every shard file handle was closed.
@@ -226,7 +229,8 @@ func TestShardLoggerAbortReleasesWorkersAndFiles(t *testing.T) {
 	}
 
 	// Abort after CloseWithProgress must also remain an idempotent no-op.
-	sl2 := NewShardLogger(4, t.TempDir())
+	sl2, err := NewShardLogger(4, t.TempDir())
+	require.NoError(t, err)
 	sl2.EnqueueRequest(solana.PublicKey{2}, accountsdb.AccountIndexEntry{Slot: 2, FileId: 2, Offset: 0})
 	require.NoError(t, sl2.CloseWithProgress(context.Background(), nil))
 	sl2.Abort()

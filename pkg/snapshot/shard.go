@@ -64,12 +64,12 @@ func (s *shard) closeFile() error {
 // NewShardLogger creates a new ShardLogger with the specified number of
 // shards for logging entries. Entries are flushed to shardedSetter
 // when log reaches a certain size or on shard closure.
-func NewShardLogger(numShards int, filePrefix string) *ShardLogger {
+func NewShardLogger(numShards int, filePrefix string) (*ShardLogger, error) {
 	if numShards <= 0 {
 		numShards = DefaultSnapshotIndexShards
 	}
 	if numShards > 1000 {
-		panic(fmt.Sprintf("numShards=%d > 1000 is too many shards", numShards))
+		return nil, fmt.Errorf("shardlogger: numShards=%d exceeds maximum 1000", numShards)
 	}
 	flushers := snapshotMaxConcurrentFlushers()
 	sl := &ShardLogger{
@@ -79,21 +79,32 @@ func NewShardLogger(numShards int, filePrefix string) *ShardLogger {
 		flushSem:   semaphore.NewWeighted(int64(flushers)),
 	}
 
-	sl.wg.Add(numShards)
 	for i := range numShards {
-		sl.shards[i] = newShard(i, filePrefix)
-		go sl.shards[i].processRequests(sl.wg)
+		s, err := newShard(i, filePrefix)
+		if err != nil {
+			for j := 0; j < i; j++ {
+				close(sl.shards[j].requests)
+			}
+			sl.wg.Wait()
+			for j := 0; j < i; j++ {
+				_ = sl.shards[j].closeFile()
+			}
+			return nil, err
+		}
+		sl.shards[i] = s
+		sl.wg.Add(1)
+		go s.processRequests(sl.wg)
 	}
 
-	return sl
+	return sl, nil
 }
 
-// newShard creates a new shard with the given ID
-func newShard(id int, filePrefix string) *shard {
+// newShard creates a new shard with the given ID.
+func newShard(id int, filePrefix string) (*shard, error) {
 	filename := filepath.Join(filePrefix, fmt.Sprintf("%03d", id))
 	file, err := os.Create(filename)
 	if err != nil {
-		panic(fmt.Sprintf("shardlogger setup: %v", err))
+		return nil, fmt.Errorf("shardlogger setup (%s): %w", filename, err)
 	}
 
 	s := &shard{
@@ -103,7 +114,7 @@ func newShard(id int, filePrefix string) *shard {
 		requests: make(chan shardRequest, 256),
 	}
 
-	return s
+	return s, nil
 }
 
 const vlen = /*Slot*/ 8 + /*FileId*/ 8 + /*Offset*/ 8

@@ -69,6 +69,23 @@ type VoteAccount struct {
 	Owner                         solana.PublicKey
 	Executable                    byte
 	RentEpoch                     uint64
+	voteStateDecodeErr            error
+}
+
+// ManifestSnapshotHash returns the canonical 32-byte snapshot hash for m:
+// legacy BankHashInfo.SnapshotHash when populated, otherwise BLAKE3(LtHash)
+// per SIMD-0215/0220. Never falls back to BankHashInfo.Hash (accounts delta hash).
+func ManifestSnapshotHash(m *SnapshotManifest) [32]byte {
+	if m == nil {
+		return [32]byte{}
+	}
+	if m.AccountsDb != nil && m.AccountsDb.BankHashInfo.SnapshotHash != ([32]byte{}) {
+		return m.AccountsDb.BankHashInfo.SnapshotHash
+	}
+	if m.LtHash != nil {
+		return [32]byte(m.LtHash.Checksum())
+	}
+	return [32]byte{}
 }
 
 type VoteAccountsPair struct {
@@ -298,6 +315,9 @@ func (bhv *BlockHashVec) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	}
 
 	hasLastHash, err := decoder.ReadBool()
+	if err != nil {
+		return err
+	}
 	if hasLastHash {
 		lastHash, err := decoder.ReadBytes(32)
 		if err != nil {
@@ -411,18 +431,22 @@ func (voteAcct *VoteAccount) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	}
 
 	if dataLen > 0 {
-		if dataLen > uint64(decoder.Remaining()) {
+		if dataLen > uint64(decoder.Remaining()) || dataLen > uint64(math.MaxInt) {
 			return fmt.Errorf("manifest decoder: VoteAccount dataLen %d exceeds remaining %d bytes", dataLen, decoder.Remaining())
 		}
-		positionAfter := decoder.Position() + uint(dataLen)
+		dataBytes, rerr := decoder.ReadBytes(int(dataLen))
+		if rerr != nil {
+			return rerr
+		}
 
 		var voteState sealevel.VoteStateVersions
-		err = voteState.UnmarshalWithDecoder(decoder)
-		decoder.SetPosition(positionAfter)
+		err = voteState.UnmarshalWithDecoder(bin.NewBinDecoder(dataBytes))
 
 		var voteTimestamp sealevel.BlockTimestamp
 
-		if err == nil {
+		if err != nil {
+			voteAcct.voteStateDecodeErr = err
+		} else {
 			switch voteState.Type {
 			case sealevel.VoteStateVersionCurrent:
 				{
@@ -453,9 +477,7 @@ func (voteAcct *VoteAccount) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 				}
 
 			default:
-				{
-					panic("shouldn't be possible - programming error")
-				}
+				return fmt.Errorf("manifest decoder: unsupported vote state version %d", voteState.Type)
 			}
 
 			collector := voteState.BlockRevenueCollector()
@@ -872,12 +894,18 @@ func (versionedEpochStakes *VersionedEpochStakes) UnmarshalWithDecoder(decoder *
 	}
 
 	if version != 0 {
-		panic("only 'Current' version (0) currently supported")
+		return fmt.Errorf("manifest decoder: unsupported VersionedEpochStakes version %d", version)
 	}
 
 	err = versionedEpochStakes.Stakes.UnmarshalWithDecoder(decoder)
 	if err != nil {
 		return err
+	}
+	for i := range versionedEpochStakes.Stakes.VoteAccounts {
+		pair := &versionedEpochStakes.Stakes.VoteAccounts[i]
+		if pair.Stake > 0 && pair.Value.voteStateDecodeErr != nil {
+			return fmt.Errorf("manifest decoder: staked vote account %s decode failed: %w", pair.Key, pair.Value.voteStateDecodeErr)
+		}
 	}
 
 	versionedEpochStakes.TotalStake, err = decoder.ReadUint64(bin.LE)
@@ -1385,11 +1413,11 @@ func (epochRewardStatus *SerializableEpochRewardStatus) UnmarshalWithDecoder(dec
 
 	default:
 		{
-			panic("invalid snapshot")
+			return fmt.Errorf("manifest decoder: invalid SerializableEpochRewardStatus type %d", epochRewardStatus.Type)
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (startBlockHeightAndRewards *StartBlockHeightAndRewards) UnmarshalWithDecoder(decoder *bin.Decoder) error {

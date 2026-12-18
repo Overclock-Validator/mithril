@@ -66,21 +66,16 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 				return nil, fmt.Errorf("snapshot manifest %s exceeded max size (%d bytes)", cleanName, maxManifestBytes)
 			}
 			manifestSlotStr = path.Base(cleanName)
-			err = os.WriteFile(filepath.Join(accountsDbDir, "manifest"), writer.Bytes(), 0644)
-			if err != nil {
-				mlog.Log.Errorf("err copying manifest file out: %s\n", err)
-				return nil, err
-			}
 			break
 		}
 	}
 
-	decoder := bin.NewBinDecoder(writer.Bytes())
+	rawBytes := writer.Bytes()
+	decoder := bin.NewBinDecoder(rawBytes)
 	err = manifest.UnmarshalWithDecoder(decoder)
 	if err != nil {
 		return nil, err
 	}
-	rawBytes := writer.Bytes()
 	manifest.RawManifestSHA256 = sha256.Sum256(rawBytes)
 	manifest.HasRawManifestSHA256 = true
 	if bmr != nil && bmr.strongValidator != "" {
@@ -93,6 +88,12 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 		}
 		if manifest.Bank.Slot != pathSlot {
 			return nil, fmt.Errorf("snapshot manifest path slot %d does not match manifest Bank.Slot %d", pathSlot, manifest.Bank.Slot)
+		}
+	}
+	if accountsDbDir != "" {
+		if err = os.WriteFile(filepath.Join(accountsDbDir, "manifest"), rawBytes, 0644); err != nil {
+			mlog.Log.Errorf("err copying manifest file out: %s\n", err)
+			return nil, err
 		}
 	}
 
@@ -295,18 +296,23 @@ func newSnapshotReaderTracked(ctx context.Context, filename string, savePath str
 	}
 
 	var src io.Reader = bmr
+	cleanupPartialOnErr := func() {
+		bmr.AbortStream()
+		_ = bmr.Close()
+		if savePath != "" {
+			CleanupPartialDownload(savePath)
+		}
+	}
 	if typeErr != nil {
 		br := bufio.NewReaderSize(bmr, 64*1024)
 		peek, perr := br.Peek(4)
 		if perr != nil && len(peek) < 4 {
-			bmr.AbortStream()
-			_ = bmr.Close()
+			cleanupPartialOnErr()
 			return nil, nil, nil, nil, fmt.Errorf("sniff snapshot compression for %s: %w", filename, perr)
 		}
 		snapshotType, typeErr = detectSnapshotTypeFromMagic(peek)
 		if typeErr != nil {
-			bmr.AbortStream()
-			_ = bmr.Close()
+			cleanupPartialOnErr()
 			return nil, nil, nil, nil, fmt.Errorf("%s: %w", filename, typeErr)
 		}
 		src = br
@@ -314,8 +320,7 @@ func newSnapshotReaderTracked(ctx context.Context, filename string, savePath str
 
 	reader, err := readerForCompressionType(snapshotType, src)
 	if err != nil {
-		bmr.AbortStream()
-		_ = bmr.Close()
+		cleanupPartialOnErr()
 		return nil, nil, nil, nil, fmt.Errorf("opening compression reader: %v", err)
 	}
 

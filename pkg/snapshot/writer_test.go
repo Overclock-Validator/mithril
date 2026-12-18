@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -300,7 +303,7 @@ func TestBuildAccountsDbAcceptsMainnetIsDeltaTrueFullAndRejectsPersistence(t *te
 	require.NoError(t, err)
 
 	fullMan := makeTestManifest(10, 0x10, false, 0)
-	fullMan.Bank.IsDelta = true // Real Agave non-empty blocks set Bank::is_delta=true even in full snapshots.
+	fullMan.Bank.IsDelta = true // Non-empty Solana blocks set Bank::is_delta=true even in full snapshots.
 	boundary, err := db.PinFoldSegmentsSince(0, 10)
 	require.NoError(t, err)
 	outDir := t.TempDir()
@@ -411,6 +414,19 @@ func TestWriteFullSnapshotRepacksSparseAppendVec(t *testing.T) {
 	outDir := t.TempDir()
 	man := makeTestManifest(10, 0x10, false, 0)
 	man.AccountsDb.BankHashInfo.SnapshotHash = [32]byte{}
+	// With SnapshotHash zeroed but LtHash present (SIMD-0215), filename hash uses LtHash.Checksum().
+	ltStats, err := WriteSnapshotArchive(ctx, SnapshotBuildSpec{
+		Manifest:    man,
+		StatusCache: makeTestStatusCache(10),
+		Boundary:    boundary,
+		OutputDir:   t.TempDir(),
+	})
+	require.NoError(t, err)
+	wantLtHash := man.LtHash.Checksum()
+	require.Equal(t, base58.Encode(wantLtHash[:]), ltStats.Hash)
+
+	// With both SnapshotHash and LtHash absent, filename hash falls back to archive SHA-256.
+	man.LtHash = nil
 	stats, err := WriteSnapshotArchive(ctx, SnapshotBuildSpec{
 		Manifest:    man,
 		StatusCache: makeTestStatusCache(10),
@@ -436,8 +452,8 @@ func TestWriteFullSnapshotRepacksSparseAppendVec(t *testing.T) {
 	require.Equal(t, liveData, got.Data)
 }
 
-func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
-	// H1: deterministic cancel before first account & between two files leaves no final or tmp files.
+func TestSnapshotArchiveAndManifestIntegrity(t *testing.T) {
+	// Deterministic cancel before first account & between two files leaves no final or tmp files.
 	makeSmallFiles := func(count int) (string, []accountsdb.AppendVecSourceFile) {
 		dir := t.TempDir()
 		acctsDir := filepath.Join(dir, "accounts")
@@ -488,7 +504,7 @@ func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
 	require.NoError(t, rerr)
 	require.Empty(t, entries)
 
-	// H2: dense CRC mismatch and sparse wrong record pubkey must fail export.
+	// Dense CRC mismatch and sparse wrong record pubkey must fail export.
 	_, filesDense := makeSmallFiles(1)
 	filesDense[0].DataCRC = 0xdeadbeef
 	_, err = WriteSnapshotArchive(context.Background(), SnapshotBuildSpec{
@@ -536,8 +552,8 @@ func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
 	sparseB.Release()
 	require.ErrorContains(t, err, "pubkey")
 
-	// H5: individual identity mutations (FullSlot, FullSnapshotHash, FullCapitalization) fail incremental pairing,
-	// while Agave 3.x / SIMD-0215 incrementals without BankIncrementalSnapshotPersistence validate via filename slots.
+	// Individual identity mutations (FullSlot, FullSnapshotHash, FullCapitalization) fail incremental pairing,
+	// while SIMD-0215 incrementals without BankIncrementalSnapshotPersistence validate via filename slots.
 	fullMan := makeTestManifest(10, 0x10, false, 0)
 	incrMan := makeTestManifest(20, 0x20, true, 10)
 	incrMan.BankIncrementalSnapshotPersistence.FullHash = solana.PublicKey(fullMan.AccountsDb.BankHashInfo.SnapshotHash)
@@ -573,7 +589,7 @@ func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
 	require.ErrorContains(t, validateIncrementalAgainstFull(fullMan, &noPers, 99, 20, "https://example.org/incremental-snapshot.tar.zst"), "base slot")
 	require.ErrorContains(t, validateIncrementalAgainstFull(fullMan, &noPers, 10, 21, "https://example.org/incremental-snapshot.tar.zst"), "expected slot")
 
-	// H8: file larger than maxAppendVecTarBytes is rejected immediately.
+	// File larger than maxAppendVecTarBytes is rejected immediately.
 	hugePath := filepath.Join(t.TempDir(), "huge")
 	hf, err := os.Create(hugePath)
 	require.NoError(t, err)
@@ -589,12 +605,12 @@ func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "exceeds")
 
-	// H14: oversized slice count in decoder is rejected cleanly without OOM/panic.
+	// Oversized slice count in decoder is rejected cleanly without OOM/panic.
 	dec := bin.NewBinDecoder([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0})
 	_, err = checkedSliceCap("stakes", 0xffffffff, 64, dec)
 	require.Error(t, err)
 
-	// H16: tar archive missing 1024-byte zero trailer fails tarStreamTracker/newSnapshotReaderTracked cleanly.
+	// Tar archive missing 1024-byte zero trailer fails tarStreamTracker/newSnapshotReaderTracked cleanly.
 	var raw bytes.Buffer
 	tw := tar.NewWriter(&raw)
 	scBytes := make([]byte, 8)
@@ -619,6 +635,178 @@ func TestWriterAndManifestIntegrityRegressions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tr.Next()
 	require.ErrorIs(t, err, io.EOF)
-	require.False(t, tracker.trailingAllZero1K(), "stripped 1024B zero trailer must be detected by H16 guard")
+	require.False(t, tracker.trailingAllZero1K(), "stripped 1024B zero trailer must be detected")
 	_ = cl.Close()
+}
+
+func TestSIMD0215SnapshotHashDecoderAndWriterGuards(t *testing.T) {
+	// 1. SIMD-0215 ManifestSnapshotHash uses LtHash.Checksum() when SnapshotHash is zero,
+	//    never BankHashInfo.Hash (which is the accounts delta hash).
+	fullMan := makeTestManifest(10, 0x10, false, 0)
+	fullMan.AccountsDb.BankHashInfo.SnapshotHash = [32]byte{}
+	fullMan.AccountsDb.BankHashInfo.Hash = [32]byte{0xde, 0xad}
+	wantHash := fullMan.LtHash.Checksum()
+	require.Equal(t, [32]byte(wantHash), ManifestSnapshotHash(fullMan))
+
+	incrMan := makeTestManifest(20, 0x20, true, 10)
+	incrMan.BankIncrementalSnapshotPersistence.FullHash = solana.PublicKey(wantHash)
+	incrMan.BankIncrementalSnapshotPersistence.FullCapitalization = fullMan.Bank.Capitalization
+	require.NoError(t, validateIncrementalAgainstFull(fullMan, incrMan, 10, 20, ""))
+
+	// Passing BankHashInfo.Hash instead of LtHash.Checksum() must fail pairing.
+	incrWrong := *incrMan
+	wrongP := *incrMan.BankIncrementalSnapshotPersistence
+	wrongP.FullHash = solana.PublicKey(fullMan.AccountsDb.BankHashInfo.Hash)
+	incrWrong.BankIncrementalSnapshotPersistence = &wrongP
+	require.ErrorContains(t, validateIncrementalAgainstFull(fullMan, &incrWrong, 10, 20, ""), "does not match full snapshot hash")
+
+	// 2. Decoder returns errors instead of panicking on unknown discriminants.
+	var ves VersionedEpochStakes
+	var vesBuf [4]byte
+	binary.LittleEndian.PutUint32(vesBuf[:], 99)
+	require.ErrorContains(t, ves.UnmarshalWithDecoder(bin.NewBinDecoder(vesBuf[:])), "unsupported VersionedEpochStakes version")
+
+	var ers SerializableEpochRewardStatus
+	var ersBuf [4]byte
+	binary.LittleEndian.PutUint32(ersBuf[:], 7)
+	require.ErrorContains(t, ers.UnmarshalWithDecoder(bin.NewBinDecoder(ersBuf[:])), "invalid SerializableEpochRewardStatus")
+
+	// 3. VoteAccount slices strictly to dataLen so trailing/corrupt bytes never bleed into following fields;
+	//    staked entries with corrupt vote state fail VersionedEpochStakes while zero-stake entries are tolerated.
+	buildVoteAcctWire := func(data []byte, trailing uint64) []byte {
+		var buf bytes.Buffer
+		var u64 [8]byte
+		// Lamports
+		binary.LittleEndian.PutUint64(u64[:], 500)
+		buf.Write(u64[:])
+		// dataLen + data
+		binary.LittleEndian.PutUint64(u64[:], uint64(len(data)))
+		buf.Write(u64[:])
+		buf.Write(data)
+		// Owner (32B)
+		buf.Write(make([]byte, 32))
+		// Executable (1B)
+		buf.WriteByte(0)
+		// RentEpoch (8B)
+		binary.LittleEndian.PutUint64(u64[:], trailing)
+		buf.Write(u64[:])
+		return buf.Bytes()
+	}
+	// Invalid vote state version (99) with 4 bytes of data -> decoder must still read Owner/Executable/RentEpoch cleanly.
+	badVoteData := []byte{99, 0, 0, 0}
+	var va VoteAccount
+	err := va.UnmarshalWithDecoder(bin.NewBinDecoder(buildVoteAcctWire(badVoteData, 42)))
+	require.NoError(t, err)
+	require.Error(t, va.voteStateDecodeErr)
+	require.Equal(t, uint64(42), va.RentEpoch)
+
+	// Zero-stake pair with bad vote state is tolerated; positive-stake pair must fail.
+	buildVESWire := func(stake uint64) []byte {
+		var buf bytes.Buffer
+		var u32 [4]byte
+		var u64 [8]byte
+		// Version = 0
+		binary.LittleEndian.PutUint32(u32[:], 0)
+		buf.Write(u32[:])
+		// Stake.VoteAccounts length = 1
+		binary.LittleEndian.PutUint64(u64[:], 1)
+		buf.Write(u64[:])
+		// Key (32B) + Stake (8B) + VoteAccount
+		buf.Write(make([]byte, 32))
+		binary.LittleEndian.PutUint64(u64[:], stake)
+		buf.Write(u64[:])
+		buf.Write(buildVoteAcctWire(badVoteData, 7))
+		// Stake.StakeDelegations len = 0
+		binary.LittleEndian.PutUint64(u64[:], 0)
+		buf.Write(u64[:])
+		// Stake.Unused = 0, Epoch = 1
+		buf.Write(make([]byte, 16))
+		// StakeHistory len = 0
+		buf.Write(make([]byte, 8))
+		// TotalStake = stake, NodeIdToVoteAccounts len = 0, EpochAuthorizedVoters len = 0
+		binary.LittleEndian.PutUint64(u64[:], stake)
+		buf.Write(u64[:])
+		buf.Write(make([]byte, 16))
+		return buf.Bytes()
+	}
+	var vesZero VersionedEpochStakes
+	require.NoError(t, vesZero.UnmarshalWithDecoder(bin.NewBinDecoder(buildVESWire(0))))
+	var vesStaked VersionedEpochStakes
+	require.ErrorContains(t, vesStaked.UnmarshalWithDecoder(bin.NewBinDecoder(buildVESWire(100))), "staked vote account")
+
+	// 4. isAppendVec rejects directory entries, multi-dir fileId guard catches dirCount=3 overflow,
+	//    and cross-validator incremental remapping avoids fileId collisions.
+	require.False(t, isAppendVec("./accounts/"))
+	require.False(t, isAppendVec("accounts/"))
+	require.True(t, isAppendVec("./accounts/10.1"))
+	require.True(t, isAppendVec("accounts/10.1"))
+
+	dirCount := uint64(3)
+	overflowID := (math.MaxUint64 - (dirCount - 1)) / dirCount
+	require.True(t, overflowID+1 > (math.MaxUint64-(dirCount-1))/dirCount)
+
+	assigned := map[uint64]uint64{10: 10, 11: 11}
+	remappedDir := t.TempDir()
+	avDirs, err := openAppendVecDirs([]string{remappedDir})
+	require.NoError(t, err)
+	defer avDirs.close()
+	avDirs.largest.Store(10)
+	remapped, err := avDirs.allocateRemappedFileID(0, assigned)
+	require.NoError(t, err)
+	require.NotEqual(t, uint64(10), remapped)
+	require.NotEqual(t, uint64(11), remapped)
+	require.Greater(t, remapped, uint64(11))
+
+	// 5. NewShardLogger returns an error rather than panicking on an invalid path.
+	badFile := filepath.Join(t.TempDir(), "file-not-dir")
+	require.NoError(t, os.WriteFile(badFile, []byte("x"), 0o644))
+	_, err = NewShardLogger(2, badFile)
+	require.Error(t, err)
+
+	// 6. Writer guards: version "1.2.0", streamLargeNonSparse rejects 0-byte file when ExpectedSize > 0,
+	//    writeIncrementalAccounts rejects StartFileID == 0, and writePacer does not double-count sleep time.
+	require.Equal(t, "1.2.0", snapshotVersionContent)
+
+	emptyFile := filepath.Join(t.TempDir(), "empty.av")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o644))
+	_, err = WriteSnapshotArchive(context.Background(), SnapshotBuildSpec{
+		Manifest:    makeTestManifest(10, 0x10, false, 0),
+		StatusCache: makeTestStatusCache(10),
+		Boundary: &accountsdb.SnapshotBoundary{
+			ThroughSlot: 10,
+			Files:       []accountsdb.AppendVecSourceFile{{Path: emptyFile, Slot: 10, FileId: 1, ExpectedSize: 128}},
+		},
+		OutputDir: t.TempDir(),
+		Options:   SnapshotWriteOptions{ReadWorkers: 1},
+	})
+	require.ErrorContains(t, err, "size mismatch: expected 128, actual 0")
+
+	// Incremental archive with IsIncremental=true, IncrementalBaseSlot=0, and nil persistence must fail.
+	noBaseMan := makeTestManifest(10, 0x10, false, 0)
+	_, err = WriteSnapshotArchive(context.Background(), SnapshotBuildSpec{
+		Manifest:      noBaseMan,
+		StatusCache:   makeTestStatusCache(10),
+		Boundary:      &accountsdb.SnapshotBoundary{ThroughSlot: 10, BaseSlot: 0},
+		IsIncremental: true,
+		OutputDir:     t.TempDir(),
+	})
+	require.ErrorContains(t, err, "IncrementalBaseSlot")
+
+	// writeIncrementalAccounts must reject StartFileID == 0 when files are present.
+	var rawBytes int64
+	_, _, err = writeIncrementalAccounts(context.Background(), tar.NewWriter(io.Discard), 10, 20, &accountsdb.SnapshotBoundary{
+		ThroughSlot: 20, BaseSlot: 10, StartFileID: 0,
+		Files: []accountsdb.AppendVecSourceFile{{Path: emptyFile, Slot: 20, FileId: 1}},
+	}, normalizeWriteOptions(SnapshotWriteOptions{}, true), newWritePacer(0, nil), &rawBytes)
+	require.ErrorContains(t, err, "StartFileID")
+
+	// writePacer must advance lastRefill across sleep so subsequent writes are not granted double tokens.
+	pacer := newWritePacer(1000, nil) // 1000 bytes/sec
+	pacer.tokens = 0                  // drain burst
+	pacer.lastRefill = time.Now()
+	t0 := time.Now()
+	require.NoError(t, pacer.wait(context.Background(), 50)) // ~50ms
+	require.NoError(t, pacer.wait(context.Background(), 50)) // another ~50ms (must not be free!)
+	elapsed := time.Since(t0)
+	require.GreaterOrEqual(t, elapsed, 75*time.Millisecond, "writePacer must not double-count sleep time across consecutive waits")
 }

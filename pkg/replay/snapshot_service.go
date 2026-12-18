@@ -94,8 +94,8 @@ func NewSnapshotSeedTemplate(manifest *snapshot.SnapshotManifest, st *state.Mith
 	if manifest != nil {
 		if manifest.AccountsDb != nil {
 			tpl.AccountsDbVersion = manifest.AccountsDb.Version
-			tpl.InitialSnapshotHash = manifest.AccountsDb.BankHashInfo.SnapshotHash
 		}
+		tpl.InitialSnapshotHash = snapshot.ManifestSnapshotHash(manifest)
 		if manifest.Bank != nil {
 			b := manifest.Bank
 			if b.TicksPerSlot > 0 {
@@ -162,8 +162,10 @@ func NewSnapshotSeedTemplate(manifest *snapshot.SnapshotManifest, st *state.Mith
 				copy(tpl.InitialBankhash[:], dec)
 			}
 		}
-		if tpl.InitialSnapshotHash == ([32]byte{}) {
-			tpl.InitialSnapshotHash = tpl.InitialBankhash
+		if tpl.InitialSnapshotHash == ([32]byte{}) && st.ManifestAcctsLtHash != "" {
+			if dec, err := base64.StdEncoding.DecodeString(st.ManifestAcctsLtHash); err == nil && len(dec) == 2048 {
+				tpl.InitialSnapshotHash = blake3.Sum256(dec)
+			}
 		}
 		if st.ManifestEpochSchedule != nil && st.ManifestEpochSchedule.SlotsPerEpoch > 0 {
 			tpl.EpochSchedule = sealevel.SysvarEpochSchedule{
@@ -349,12 +351,12 @@ func BuildManifestFromFold(
 			Stakes: snapshot.Stakes{
 				Epoch: epoch,
 			},
-			// Agave sets Bank::is_delta whenever processed_transactions_count > 0 (!bank.is_empty()),
+			// Bank::is_delta is true whenever processed_transactions_count > 0 (!bank.is_empty()),
 			// independent of whether the archive is full or incremental.
 			IsDelta: txCount > 0,
 		},
 		AccountsDb: &snapshot.AccountsDbFields{
-			// Leave Storages empty (Agave 4.4 layout supported by BuildAccountsDbPaths).
+			// Leave Storages empty (modern snapshot layout supported by BuildAccountsDbPaths).
 			Version: seed.AccountsDbVersion,
 			Slot:    ctx.Slot,
 			BankHashInfo: snapshot.BankHashInfo{
@@ -489,6 +491,7 @@ type SnapshotScheduleConfig struct {
 
 const (
 	defaultKeepFullSnapshots = 2
+	defaultKeepIncrPerBase   = 2
 	defaultMaxIncrBaseAge    = uint64(50_000)
 	maxRetainedServiceErrors = 64
 	maxServiceWorkersLimit   = 16
@@ -531,7 +534,7 @@ type SnapshotService struct {
 	incrCh chan queuedSnapshotJob
 	closed bool
 
-	// Lock order: SnapshotService.mu -> AccountsDb.foldMu (never acquire mu from AccountsDb).
+	// Lock order: SnapshotService.mu -> AccountsDb.snapshotPinMu (never acquire mu from AccountsDb).
 	mu                   sync.Mutex
 	foldsObserved        int
 	lastFoldSlot         uint64
@@ -542,6 +545,8 @@ type SnapshotService struct {
 	baseFullCap          uint64
 	lastFullTrigSlot     uint64
 	lastIncrTrigSlot     uint64
+	fullBuilt            int
+	incrBuilt            int
 	fullBusySkips        int
 	incrBusySkips        int
 	archives             []*snapshot.SnapshotWriteStats
@@ -599,9 +604,6 @@ func NewSnapshotService(parent context.Context, cfg SnapshotScheduleConfig) *Sna
 			baseSlot = cfg.Seed.InitialSlot
 			baseHash = cfg.Seed.InitialBankhash
 			baseSnapshotHash = cfg.Seed.InitialSnapshotHash
-			if baseSnapshotHash == ([32]byte{}) {
-				baseSnapshotHash = baseHash
-			}
 			baseCap = cfg.Seed.InitialCapitalization
 		}
 	}
@@ -630,8 +632,8 @@ func NewSnapshotService(parent context.Context, cfg SnapshotScheduleConfig) *Sna
 		s.hasPinnedIncrBase = true
 	}
 	s.wg.Add(2)
-	go s.runWorker(s.fullCh, &s.fullInFlight)
-	go s.runWorker(s.incrCh, &s.incrInFlight)
+	go s.runWorker(s.fullCh, &s.fullInFlight, 0)
+	go s.runWorker(s.incrCh, &s.incrInFlight, 1)
 	return s
 }
 
@@ -708,9 +710,6 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 
 	baseSlot := s.baseFullSlot
 	baseHash := s.baseFullSnapshotHash
-	if baseHash == ([32]byte{}) {
-		baseHash = s.baseFullHash
-	}
 	baseCap := s.baseFullCap
 	hasIncrSchedule := s.cfg.IncrEveryFolds > 0 || s.cfg.IncrIntervalSlots > 0
 
@@ -762,11 +761,11 @@ func (s *SnapshotService) OnFoldCommitted(ev FoldCommitEvent) {
 	s.mu.Unlock()
 }
 
-func (s *SnapshotService) runWorker(ch <-chan queuedSnapshotJob, inFlight *atomic.Bool) {
+func (s *SnapshotService) runWorker(ch <-chan queuedSnapshotJob, inFlight *atomic.Bool, workerIdx int) {
 	if s.cfg.TimingMode == SnapshotTimingUnthrottled {
 		snapshot.LowerBackgroundThreadPriority()
 	} else {
-		snapshot.LowerAndPinSingleBackgroundThread()
+		snapshot.LowerAndPinSingleBackgroundThread(workerIdx)
 	}
 	defer s.wg.Done()
 	for job := range ch {
@@ -790,17 +789,21 @@ func (s *SnapshotService) rollbackTriggerWatermark(job queuedSnapshotJob) {
 }
 
 func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			s.rollbackTriggerWatermark(job)
+		}
+	}()
 	if job.hasPendingIncrBase && s.cfg.AcctsDb != nil {
 		defer s.cfg.AcctsDb.ReleaseSnapshotIncrBase(job.pendingIncrBase)
 	}
 	if job.isIncr {
 		if s.ctx.Err() != nil {
-			s.rollbackTriggerWatermark(job)
 			return
 		}
 		boundary, err := s.cfg.AcctsDb.PinFoldSegmentsSince(job.baseSlot, job.event.ThroughSlot)
 		if err != nil {
-			s.rollbackTriggerWatermark(job)
 			s.recordError(fmt.Errorf("pin incremental (%d..%d]: %w", job.baseSlot, job.event.ThroughSlot, err))
 			return
 		}
@@ -814,7 +817,6 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 
 	if err := job.boundary.Resolve(s.ctx); err != nil {
 		if !isCanceledExpected(err) {
-			s.rollbackTriggerWatermark(job)
 			s.recordError(err)
 		}
 		return
@@ -822,20 +824,17 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	manifest, err := BuildManifestFromFold(s.cfg.Seed, job.event, job.isIncr, job.baseSlot, job.baseHash, job.baseCap)
 	if err != nil {
 		if !isCanceledExpected(err) {
-			s.rollbackTriggerWatermark(job)
 			s.recordError(err)
 		}
 		return
 	}
 	exporter, ok := job.event.StatusSnapshot.(AgaveTransactionStatusExporter)
 	if !ok {
-		s.rollbackTriggerWatermark(job)
 		s.recordError(fmt.Errorf("snapshot builder: fold at slot %d status snapshot does not support snapshot export", job.event.ThroughSlot))
 		return
 	}
 	statusDeltas := exporter.ToAgaveSlotDeltas()
 	if _, verr := ValidateAgaveStatusSnapshotDeltas(statusDeltas, job.event.ThroughSlot); verr != nil {
-		s.rollbackTriggerWatermark(job)
 		s.recordError(fmt.Errorf("snapshot builder: transaction status snapshot at slot %d is not replay-eligible: %w", job.event.ThroughSlot, verr))
 		return
 	}
@@ -848,15 +847,12 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	// Extract the small post-write scalars and drop references to large metadata
 	// graphs so GC does not rescan them throughout a multi-minute full export.
 	var builtBankHash [32]byte
-	var builtSnapshotHash [32]byte
 	var builtCap uint64
 	if manifest.Bank != nil {
 		builtBankHash = manifest.Bank.Hash
 		builtCap = manifest.Bank.Capitalization
 	}
-	if manifest.AccountsDb != nil {
-		builtSnapshotHash = manifest.AccountsDb.BankHashInfo.SnapshotHash
-	}
+	builtSnapshotHash := snapshot.ManifestSnapshotHash(manifest)
 	spec := snapshot.SnapshotBuildSpec{
 		Manifest:            manifest,
 		StatusCache:         statusDeltas,
@@ -875,14 +871,19 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 	stats, err := snapshot.WriteSnapshotArchive(s.ctx, spec)
 	if err != nil {
 		if !isCanceledExpected(err) {
-			s.rollbackTriggerWatermark(job)
 			s.recordError(err)
 		}
 		return
 	}
+	succeeded = true
 
 	var toRemove []*snapshot.SnapshotWriteStats
 	s.mu.Lock()
+	if job.isIncr {
+		s.incrBuilt++
+	} else {
+		s.fullBuilt++
+	}
 	s.archives = append(s.archives, stats)
 	hasIncr := s.cfg.IncrEveryFolds > 0 || s.cfg.IncrIntervalSlots > 0
 	if !job.isIncr && (!s.hasBaseFull || stats.Slot >= s.baseFullSlot) {
@@ -890,9 +891,6 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 		s.baseFullSlot = stats.Slot
 		s.baseFullHash = builtBankHash
 		s.baseFullSnapshotHash = builtSnapshotHash
-		if s.baseFullSnapshotHash == ([32]byte{}) {
-			s.baseFullSnapshotHash = s.baseFullHash
-		}
 		s.baseFullCap = builtCap
 		if s.lastIncrTrigSlot < stats.Slot {
 			s.lastIncrTrigSlot = stats.Slot
@@ -908,10 +906,9 @@ func (s *SnapshotService) executeJob(job queuedSnapshotJob) {
 			}
 		}
 	}
-	// A slow incremental can finish after its full has already rotated out.
-	if !job.isIncr || job.baseSlot != s.baseFullSlot {
-		toRemove = s.pruneRetainedArchivesLocked()
-	}
+	// Always run retention pruning on completion so superseded cumulative
+	// incrementals and rotated-out full chains do not accumulate on disk.
+	toRemove = s.pruneRetainedArchivesLocked()
 	s.mu.Unlock()
 
 	retained := true
@@ -953,25 +950,61 @@ func (s *SnapshotService) pruneRetainedArchivesLocked() []*snapshot.SnapshotWrit
 			}
 		}
 	}
-	if len(fullSlots) < keepFull {
-		return nil
+	pruneByFullBase := len(fullSlots) >= keepFull
+	retainFull := make(map[uint64]struct{}, keepFull+1)
+	if pruneByFullBase {
+		sort.Slice(fullSlots, func(i, j int) bool { return fullSlots[i] > fullSlots[j] })
+		for i := 0; i < keepFull && i < len(fullSlots); i++ {
+			retainFull[fullSlots[i]] = struct{}{}
+		}
+		if s.hasBaseFull {
+			retainFull[s.baseFullSlot] = struct{}{}
+		}
 	}
-	sort.Slice(fullSlots, func(i, j int) bool { return fullSlots[i] > fullSlots[j] })
-	retainFull := make(map[uint64]struct{}, keepFull)
-	for i := 0; i < keepFull && i < len(fullSlots); i++ {
-		retainFull[fullSlots[i]] = struct{}{}
+
+	// Keep at most defaultKeepIncrPerBase newest cumulative incrementals per
+	// retained base slot so long intervals or incremental-only runs stay bounded.
+	type indexedArchive struct {
+		idx int
+		a   *snapshot.SnapshotWriteStats
 	}
-	if s.hasBaseFull {
-		retainFull[s.baseFullSlot] = struct{}{}
+	incrByBase := make(map[uint64][]indexedArchive)
+	for i, a := range s.archives {
+		if !a.IsIncremental {
+			continue
+		}
+		if pruneByFullBase {
+			if _, ok := retainFull[a.BaseSlot]; !ok {
+				continue
+			}
+		}
+		incrByBase[a.BaseSlot] = append(incrByBase[a.BaseSlot], indexedArchive{idx: i, a: a})
 	}
+	keepIncrIdx := make(map[int]struct{})
+	for _, list := range incrByBase {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].a.Slot != list[j].a.Slot {
+				return list[i].a.Slot > list[j].a.Slot
+			}
+			return list[i].idx > list[j].idx
+		})
+		for i := 0; i < defaultKeepIncrPerBase && i < len(list); i++ {
+			keepIncrIdx[list[i].idx] = struct{}{}
+		}
+	}
+
 	var kept []*snapshot.SnapshotWriteStats
 	var removed []*snapshot.SnapshotWriteStats
-	for _, a := range s.archives {
+	for i, a := range s.archives {
 		keep := false
 		if !a.IsIncremental {
-			_, keep = retainFull[a.Slot]
+			if !pruneByFullBase {
+				keep = true
+			} else {
+				_, keep = retainFull[a.Slot]
+			}
 		} else {
-			_, keep = retainFull[a.BaseSlot]
+			_, keep = keepIncrIdx[i]
 		}
 		if keep {
 			kept = append(kept, a)
@@ -1082,17 +1115,12 @@ func (s *SnapshotService) drain(abort bool) SnapshotServiceReport {
 	}
 	rep := SnapshotServiceReport{
 		FoldsObserved: s.foldsObserved,
+		FullBuilt:     s.fullBuilt,
+		IncrBuilt:     s.incrBuilt,
 		FullBusySkips: s.fullBusySkips,
 		IncrBusySkips: s.incrBusySkips,
 		Errors:        append([]string(nil), s.errors...),
 		Archives:      append([]*snapshot.SnapshotWriteStats(nil), s.archives...),
-	}
-	for _, a := range s.archives {
-		if a.IsIncremental {
-			rep.IncrBuilt++
-		} else {
-			rep.FullBuilt++
-		}
 	}
 	s.mu.Unlock()
 	return rep
@@ -1150,14 +1178,30 @@ func (s *SnapshotService) RestartAfterRewind(newThrough uint64) {
 		}
 	}
 	s.archives = keptArchives
+	var maxKeptFullSlot, maxKeptIncrSlot uint64
+	for _, a := range keptArchives {
+		if !a.IsIncremental {
+			if a.Slot > maxKeptFullSlot {
+				maxKeptFullSlot = a.Slot
+			}
+		} else if a.Slot > maxKeptIncrSlot {
+			maxKeptIncrSlot = a.Slot
+		}
+	}
 	if s.lastFoldSlot > newThrough {
 		s.lastFoldSlot = newThrough
 	}
-	if s.lastFullTrigSlot > newThrough {
-		s.lastFullTrigSlot = newThrough
+	if !s.hasBaseFull {
+		s.lastFullTrigSlot = maxKeptFullSlot
+	} else if s.lastFullTrigSlot > newThrough {
+		s.lastFullTrigSlot = max(s.baseFullSlot, maxKeptFullSlot)
 	}
 	if s.lastIncrTrigSlot > newThrough {
-		s.lastIncrTrigSlot = newThrough
+		if s.hasBaseFull {
+			s.lastIncrTrigSlot = max(s.baseFullSlot, maxKeptIncrSlot)
+		} else {
+			s.lastIncrTrigSlot = maxKeptIncrSlot
+		}
 	}
 	ctx, cancel := context.WithCancel(s.parentCtx)
 	s.ctx = ctx
@@ -1169,8 +1213,8 @@ func (s *SnapshotService) RestartAfterRewind(newThrough uint64) {
 	s.fullInFlight.Store(false)
 	s.incrInFlight.Store(false)
 	s.wg.Add(2)
-	go s.runWorker(s.fullCh, &s.fullInFlight)
-	go s.runWorker(s.incrCh, &s.incrInFlight)
+	go s.runWorker(s.fullCh, &s.fullInFlight, 0)
+	go s.runWorker(s.incrCh, &s.incrInFlight, 1)
 	s.mu.Unlock()
 
 	for _, rm := range toDelete {

@@ -24,31 +24,42 @@ import (
 // worker goroutine start and do NOT unlock — Go discards the locked OS thread
 // cleanly on exit.
 func LowerBackgroundThreadPriority() {
-	lowerBackgroundThreadPriorityOpts(false)
+	lowerBackgroundThreadPriorityOpts(false, 0)
 }
 
 // LowerAndPinSingleBackgroundThread lowers CPU/I/O priority and pins the
 // calling worker thread to one isolated CPU from the process's allowed cpuset.
-func LowerAndPinSingleBackgroundThread() {
-	lowerBackgroundThreadPriorityOpts(true)
+// workerIdx selects distinct CPUs (0 = highest, 1 = second-highest when >= 8
+// CPUs are allowed) so concurrent full and incremental workers do not share a
+// single core.
+func LowerAndPinSingleBackgroundThread(workerIdx int) {
+	lowerBackgroundThreadPriorityOpts(true, workerIdx)
 }
 
-func lowerBackgroundThreadPriorityOpts(pinSingleCPU bool) {
+func lowerBackgroundThreadPriorityOpts(pinSingleCPU bool, workerIdx int) {
 	runtime.LockOSThread()
 	if pinSingleCPU {
 		var allowed unix.CPUSet
 		if err := unix.SchedGetaffinity(0, &allowed); err == nil && allowed.Count() >= 4 {
-			highest := -1
+			rank := 0
+			if workerIdx > 0 && allowed.Count() >= 8 {
+				rank = workerIdx % 2
+			}
+			target := -1
+			seen := 0
 			for cpu := 1023; cpu >= 0; cpu-- {
 				if allowed.IsSet(cpu) {
-					highest = cpu
-					break
+					target = cpu
+					if seen == rank {
+						break
+					}
+					seen++
 				}
 			}
-			if highest >= 0 {
+			if target >= 0 {
 				var mask unix.CPUSet
 				mask.Zero()
-				mask.Set(highest)
+				mask.Set(target)
 				_ = unix.SchedSetaffinity(0, &mask)
 			}
 		}
@@ -60,7 +71,7 @@ func lowerBackgroundThreadPriorityOpts(pinSingleCPU bool) {
 	_, _, _ = unix.Syscall(unix.SYS_IOPRIO_SET, ioprioWhoProcess, 0, uintptr(ioprioBE7))
 }
 
-func lowerBackgroundThreadPriority() { lowerBackgroundThreadPriorityOpts(false) }
+func lowerBackgroundThreadPriority() { lowerBackgroundThreadPriorityOpts(false, 0) }
 
 const (
 	writeSyncWindowBytes = 4 << 20
@@ -197,7 +208,7 @@ func (c *appendVecDirCache) OpenAndStat(fullPath string) (rawAppendVecStream, er
 	return rawAppendVecStream{fd: fd, size: st.Size}, nil
 }
 
-// pageCacheWindowWriter writes sequentially to *os.File and, every 16 MiB window,
+// pageCacheWindowWriter writes sequentially to *os.File and, every 4 MiB window,
 // starts asynchronous writeback for the newly dirty window, waits on the previous
 // window, and drops its clean pages from the Linux page cache.
 type pageCacheWindowWriter struct {
@@ -225,6 +236,18 @@ func newArchiveSinkWriter(f *os.File) archiveSinkWriter {
 func (w *pageCacheWindowWriter) FlushAndEvict() {
 	if w == nil || w.f == nil || w.written <= 0 {
 		return
+	}
+	pendingStart := w.lastSync &^ pageMask
+	if w.hasPrevWin && w.prevStart < pendingStart {
+		pendingStart = w.prevStart
+	}
+	if w.written > pendingStart {
+		_ = unix.SyncFileRange(
+			w.fd,
+			pendingStart,
+			w.written-pendingStart,
+			unix.SYNC_FILE_RANGE_WAIT_BEFORE|unix.SYNC_FILE_RANGE_WRITE|unix.SYNC_FILE_RANGE_WAIT_AFTER,
+		)
 	}
 	_ = unix.Fadvise(w.fd, 0, w.written, unix.FADV_DONTNEED)
 }
@@ -272,13 +295,15 @@ type pendingAppendVecEvict struct {
 
 // appendVecPageFlusher writes AppendVec files on snapshot extract, starts async
 // DMA writeback immediately, and drops clean pages in bounded background workers
-// so unpacking 500 GiB does not fill host RAM cache and trigger the 50 MB/s dirty cliff.
+// so unpacking 500 GiB does not fill host RAM cache and trigger dirty-page
+// writeback throttling.
 type appendVecPageFlusher struct {
 	ch        chan pendingAppendVecEvict
 	workerWG  sync.WaitGroup
 	fileWG    sync.WaitGroup
 	mu        sync.RWMutex
 	closed    bool
+	onErr     func(error)
 	errOnce   sync.Once
 	flushErr  error
 	closeOnce sync.Once
@@ -290,6 +315,9 @@ func (pf *appendVecPageFlusher) recordErr(err error) {
 	}
 	pf.errOnce.Do(func() {
 		pf.flushErr = err
+		if pf.onErr != nil {
+			pf.onErr(err)
+		}
 	})
 }
 
@@ -297,9 +325,10 @@ func isBenignSyncErr(err error) bool {
 	return err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ESPIPE) || errors.Is(err, unix.ENOTSUP)
 }
 
-func newAppendVecPageFlusher() *appendVecPageFlusher {
+func newAppendVecPageFlusher(onErr func(error)) *appendVecPageFlusher {
 	pf := &appendVecPageFlusher{
-		ch: make(chan pendingAppendVecEvict, 128),
+		ch:    make(chan pendingAppendVecEvict, 128),
+		onErr: onErr,
 	}
 	for i := 0; i < 8; i++ {
 		pf.workerWG.Add(1)

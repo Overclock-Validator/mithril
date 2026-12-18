@@ -6,11 +6,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -515,6 +517,7 @@ func BenchmarkMultiRangeVsSingleStreamHTTP(b *testing.B) {
 				if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err == nil && start >= 0 && end >= start && end < len(payload) {
 					time.Sleep(12 * time.Millisecond)
 					slice := payload[start : end+1]
+					w.Header().Set("ETag", `"bench-range"`)
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
 					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
 					w.WriteHeader(http.StatusPartialContent)
@@ -564,7 +567,7 @@ func BenchmarkMultiRangeVsSingleStreamHTTP(b *testing.B) {
 }
 
 func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
-	// H10: Rotating manifest bytes between open #1 (UnmarshalManifestFromSnapshot) and open #2 (BuildAccountsDbPaths) must fail.
+	// Rotating manifest bytes between open #1 (UnmarshalManifestFromSnapshot) and open #2 (BuildAccountsDbPaths) must fail.
 	ctx := context.Background()
 	makeArchiveBytes := func(slot uint64, hashByte byte) []byte {
 		srcDir := t.TempDir()
@@ -619,7 +622,7 @@ func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
 	_, _, err := BuildAccountsDbPaths(ctx, rotSrv.URL+"/snapshot-10-Rot.tar.zst", "", []string{t.TempDir()}, nil)
 	require.ErrorContains(t, err, "manifest")
 
-	// H10b: Conflicting strong ETag on HTTP 206 in multiRangeHTTPStream must fail.
+	// Conflicting strong ETag on HTTP 206 in multiRangeHTTPStream must fail.
 	totalBytes := multiRangeMinBytes + 4096
 	payload := make([]byte, totalBytes)
 	mismatchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -641,15 +644,15 @@ func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
 	require.NoError(t, err)
 	_, err = io.ReadAll(bmr)
 	_ = bmr.Close()
-	require.ErrorContains(t, err, "validator mismatch")
+	require.ErrorContains(t, err, "mismatched validator")
 
-	// H11: readTarDeferredCommit Abort() cleans .partial and leaves pre-existing cache/target untouched.
-	dir11 := t.TempDir()
-	savePath := filepath.Join(dir11, "snapshot-10-Ok.tar.zst")
+	// readTarDeferredCommit Abort() cleans .partial and leaves pre-existing cache/target untouched.
+	tmpDir := t.TempDir()
+	savePath := filepath.Join(tmpDir, "snapshot-10-Ok.tar.zst")
 	partialPath := savePath + PartialSuffix
 	require.NoError(t, os.WriteFile(savePath, []byte("good-existing-cache"), 0o644))
 	require.NoError(t, os.WriteFile(partialPath, []byte("incomplete-partial"), 0o644))
-	existingSC := filepath.Join(dir11, "status_cache")
+	existingSC := filepath.Join(tmpDir, "status_cache")
 	require.NoError(t, os.WriteFile(existingSC, []byte("good-status-cache"), 0o644))
 	def := &readTarDeferredCommit{
 		commit: func() error { return FinalizePartialDownload(savePath) },
@@ -662,7 +665,7 @@ func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
 	require.NoFileExists(t, partialPath)
 	require.FileExists(t, existingSC)
 
-	// M18: Delayed idleTimer firing after readGen advances must not close replacement HTTP body.
+	// Delayed idleTimer firing after readGen advances must not close replacement HTTP body.
 	body1 := nopTrackClose{Reader: bytes.NewReader([]byte("a"))}
 	body2 := nopTrackClose{Reader: bytes.NewReader([]byte("b"))}
 	rs := &resumableHTTPStream{body: body1, readGen: 1}
@@ -683,3 +686,250 @@ func TestHTTPManifestRotationPartialCommitAndStaleTimer(t *testing.T) {
 type nopTrackClose struct{ io.Reader }
 
 func (nopTrackClose) Close() error { return nil }
+
+type closeFlagReader struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *closeFlagReader) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestResumableAndMultiRangeStreamHardening(t *testing.T) {
+	// 1. NewBufMonReader must close the underlying ReadCloser.
+	cfr := &closeFlagReader{Reader: bytes.NewReader([]byte("abc"))}
+	plainBmr := NewBufMonReader("plain", cfr, 3)
+	require.NoError(t, plainBmr.Close())
+	require.True(t, cfr.closed.Load())
+
+	// 2. pickIfRangeValidator accepts only quoted strong ETags.
+	for _, tc := range []struct {
+		etag string
+		lm   string
+		want string
+	}{
+		{etag: `"strong-1"`, want: `"strong-1"`},
+		{etag: `W/"weak-1"`, want: ""},
+		{etag: `w/"weak-2"`, want: ""},
+		{etag: `unquoted`, want: ""},
+		{lm: "Wed, 21 Oct 2015 07:28:00 GMT", want: ""},
+	} {
+		h := http.Header{}
+		if tc.etag != "" {
+			h.Set("ETag", tc.etag)
+		}
+		if tc.lm != "" {
+			h.Set("Last-Modified", tc.lm)
+		}
+		require.Equal(t, tc.want, pickIfRangeValidator(h))
+	}
+
+	// 3. HEAD 403 Forbidden (presigned URLs) falls back to GET cleanly.
+	payload403 := []byte("presigned-get-fallback-payload")
+	srv403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload403)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload403)
+	}))
+	defer srv403.Close()
+	bmr403, err := NewBufMonReaderHTTP(context.Background(), srv403.URL+"/snapshot-10-p.tar.zst")
+	require.NoError(t, err)
+	got403, err := io.ReadAll(bmr403)
+	_ = bmr403.Close()
+	require.NoError(t, err)
+	require.Equal(t, payload403, got403)
+
+	// 4. resumableHTTPStream fails closed when 206 resume omits ETag or sends weak ETag.
+	payloadResume := bytes.Repeat([]byte("R"), 32*1024)
+	for _, resumeETag := range []string{"", `W/"v1"`, `w/"v1"`} {
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqNum.Add(1)
+			w.Header().Set("Accept-Ranges", "bytes")
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `"v1"`)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payloadResume)))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if n == 2 {
+				w.Header().Set("ETag", `"v1"`)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payloadResume)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payloadResume[:len(payloadResume)/2])
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				if hj, ok := w.(http.Hijacker); ok {
+					if c, _, herr := hj.Hijack(); herr == nil {
+						_ = c.Close()
+					}
+				}
+				return
+			}
+			if resumeETag != "" {
+				w.Header().Set("ETag", resumeETag)
+			}
+			start := len(payloadResume) / 2
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payloadResume)-1, len(payloadResume)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payloadResume)-start))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payloadResume[start:])
+		}))
+		bmr, berr := NewBufMonReaderHTTP(context.Background(), srv.URL+"/snapshot-10-weak.tar.zst")
+		require.NoError(t, berr)
+		_, rerr := io.ReadAll(bmr)
+		_ = bmr.Close()
+		srv.Close()
+		require.Error(t, rerr, "206 resume with ETag=%q must fail closed", resumeETag)
+	}
+
+	// 5. resumableHTTPStream idle timeout reconnects via reqCancel (no concurrent Close race),
+	//    and Abort() returns net.ErrClosed instead of silent io.EOF.
+	var stallHits atomic.Int32
+	stallPayload := []byte("first-half-second-half")
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"stall-v1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(stallPayload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if stallHits.Add(1) == 1 {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(stallPayload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(stallPayload[:10])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		var start int
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(stallPayload)-1, len(stallPayload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(stallPayload)-start))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(stallPayload[start:])
+	}))
+	defer stallSrv.Close()
+	bmrStall, err := NewBufMonReaderHTTP(context.Background(), stallSrv.URL+"/snapshot-10-stall.tar.zst")
+	require.NoError(t, err)
+	rsStall, ok := bmrStall.b.(*resumableHTTPStream)
+	require.True(t, ok)
+	rsStall.idleTimeout = 80 * time.Millisecond
+	gotStall, err := io.ReadAll(bmrStall)
+	_ = bmrStall.Close()
+	require.NoError(t, err)
+	require.Equal(t, stallPayload, gotStall)
+	require.GreaterOrEqual(t, int(stallHits.Load()), 2)
+
+	// Abort() / Close() on resumableHTTPStream must fail reads with a non-EOF error (never silent io.EOF).
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+	defer abortCancel()
+	rsAbort := &resumableHTTPStream{
+		ctx:          abortCtx,
+		streamCancel: abortCancel,
+		body:         io.NopCloser(bytes.NewReader([]byte("abcdef"))),
+		totalSize:    6,
+	}
+	rsAbort.Abort()
+	_, err = rsAbort.Read(make([]byte, 4))
+	require.ErrorIs(t, err, context.Canceled)
+
+	rsClosed := &resumableHTTPStream{
+		ctx:       context.Background(),
+		body:      io.NopCloser(bytes.NewReader([]byte("abcdef"))),
+		totalSize: 6,
+	}
+	require.NoError(t, rsClosed.Close())
+	_, err = rsClosed.Read(make([]byte, 4))
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	// totalSize clamp prevents reading past declared Content-Length.
+	clampCtx, clampCancel := context.WithCancel(context.Background())
+	defer clampCancel()
+	rsClamp := &resumableHTTPStream{
+		ctx:          clampCtx,
+		streamCancel: clampCancel,
+		body:         io.NopCloser(bytes.NewReader([]byte("0123456789"))),
+		totalSize:    4,
+	}
+	gotClamp, err := io.ReadAll(rsClamp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("0123"), gotClamp)
+
+	// 6. multiRangeHTTPStream fails closed when 206 omits ETag or sends oversized body,
+	//    and succeeds on chunked 206 responses (ContentLength == -1).
+	mrTotal := multiRangeMinBytes + 4096
+	mrPayload := bytes.Repeat([]byte("M"), mrTotal)
+
+	missingETagSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("ETag", `"mr-strict"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", mrTotal))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var start, end int
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		// Deliberately omit ETag on 206.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, mrTotal))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(mrPayload[start : end+1])
+	}))
+	bmrMissing, err := NewBufMonReaderHTTP(context.Background(), missingETagSrv.URL+"/snapshot-10-noetag.tar.zst")
+	require.NoError(t, err)
+	_, err = io.ReadAll(bmrMissing)
+	_ = bmrMissing.Close()
+	missingETagSrv.Close()
+	require.ErrorContains(t, err, "missing/weak/mismatched validator")
+
+	// Chunked 206 (no Content-Length) must succeed and reuse connections cleanly.
+	var mu sync.Mutex
+	var chunkedCalls int
+	chunkedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("ETag", `"mr-chunked"`)
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", mrTotal))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		chunkedCalls++
+		mu.Unlock()
+		var start, end int
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, mrTotal))
+		w.WriteHeader(http.StatusPartialContent)
+		fl, _ := w.(http.Flusher)
+		slice := mrPayload[start : end+1]
+		mid := len(slice) / 2
+		_, _ = w.Write(slice[:mid])
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = w.Write(slice[mid:])
+	}))
+	bmrChunked, err := NewBufMonReaderHTTP(context.Background(), chunkedSrv.URL+"/snapshot-10-chunked.tar.zst")
+	require.NoError(t, err)
+	gotChunked, err := io.ReadAll(bmrChunked)
+	_ = bmrChunked.Close()
+	chunkedSrv.Close()
+	require.NoError(t, err)
+	require.Equal(t, mrPayload, gotChunked)
+	require.GreaterOrEqual(t, chunkedCalls, 2)
+}

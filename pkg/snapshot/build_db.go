@@ -398,8 +398,6 @@ func BuildAccountsDbPaths(
 	defer appendVecDirs.close()
 	logSnapshotBootstrapTuning()
 
-	defer ants.Release()
-
 	wg := &sync.WaitGroup{}
 
 	logsDir, cleanupIndexWorkDir, err := prepareSnapshotIndexWorkDir(accountsDbDir)
@@ -408,7 +406,10 @@ func BuildAccountsDbPaths(
 	}
 	defer cleanupIndexWorkDir()
 	numShards := snapshotIndexShards()
-	sl := NewShardLogger(numShards, logsDir)
+	sl, err := NewShardLogger(numShards, logsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initializing shard logger: %w", err)
+	}
 	defer sl.Abort()
 
 	// Create stake pubkey collector for building stake index during appendvec processing
@@ -585,9 +586,10 @@ func BuildAccountsDbPaths(
 	}
 }
 
-// identify appendvec files, whose path is of the form "accounts/SLOT.ID"
+// identify appendvec files, whose canonical path is "accounts/SLOT.ID"
 func isAppendVec(filename string) bool {
-	return strings.Contains(filename, "accounts/") && strings.Contains(filename, ".")
+	clean := strings.TrimPrefix(path.Clean(filename), "./")
+	return strings.HasPrefix(clean, "accounts/") && strings.Count(clean, "/") == 1 && strings.Contains(path.Base(clean), ".")
 }
 
 type readTarOptions struct {
@@ -682,14 +684,8 @@ func validateIncrementalAgainstFull(fullMan, incrMan *SnapshotManifest, expected
 		if pers.FullCapitalization != fullMan.Bank.Capitalization {
 			return fmt.Errorf("incremental snapshot base capitalization %d does not match full snapshot capitalization %d", pers.FullCapitalization, fullMan.Bank.Capitalization)
 		}
-		if fullMan.AccountsDb != nil {
-			expectedHash := fullMan.AccountsDb.BankHashInfo.SnapshotHash
-			if expectedHash == ([32]byte{}) {
-				expectedHash = fullMan.AccountsDb.BankHashInfo.Hash
-			}
-			if expectedHash != ([32]byte{}) && [32]byte(pers.FullHash) != expectedHash {
-				return fmt.Errorf("incremental snapshot base hash %s does not match full snapshot hash %x", pers.FullHash, expectedHash)
-			}
+		if expectedHash := ManifestSnapshotHash(fullMan); expectedHash != ([32]byte{}) && [32]byte(pers.FullHash) != expectedHash {
+			return fmt.Errorf("incremental snapshot base hash %x does not match full snapshot hash %x", [32]byte(pers.FullHash), expectedHash)
 		}
 	}
 	return nil
@@ -823,7 +819,7 @@ func (opts readTarOptions) inheritedStorage(slot uint64) bool {
 }
 
 func validateAppendVecSizeAgainstManifest(header *tar.Header, opts readTarOptions, slot, origFileId uint64) error {
-	if opts.manifest != nil && opts.manifest.Bank != nil && opts.manifest.Bank.Slot > 0 && slot > opts.manifest.Bank.Slot {
+	if opts.manifest != nil && opts.manifest.Bank != nil && slot > opts.manifest.Bank.Slot {
 		return fmt.Errorf("appendvec %s slot %d exceeds manifest slot %d", header.Name, slot, opts.manifest.Bank.Slot)
 	}
 	if opts.inheritedStorage(slot) {
@@ -888,7 +884,7 @@ func readTar(
 		return err
 	}
 	if options.manifest != nil && options.manifest.SourceValidator != "" && bmr != nil &&
-		bmr.strongValidator != "" && bmr.strongValidator != options.manifest.SourceValidator {
+		bmr.strongValidator != options.manifest.SourceValidator {
 		_ = closer.Close()
 		if savePath != "" {
 			CleanupPartialDownload(savePath)
@@ -1334,14 +1330,19 @@ func initWorkerPools(
 		return nil, err
 	}
 
-	pageFlusher := newAppendVecPageFlusher()
+	pageFlusher := newAppendVecPageFlusher(func(err error) {
+		workerErrors.Record(fmt.Errorf("appendvec page flush: %w", err))
+	})
 	type slotFileKey struct {
 		slot   uint64
 		fileId uint64
 	}
 	var seenMu sync.Mutex
-	seenMembers := make(map[slotFileKey]struct{})
-	seenFileIDs := make(map[uint64]uint64)
+	seenFullMembers := make(map[slotFileKey]struct{})
+	seenIncrMembers := make(map[slotFileKey]struct{})
+	seenFullFileIDs := make(map[uint64]uint64)
+	seenIncrFileIDs := make(map[uint64]uint64)
+	assignedFileIDs := make(map[uint64]uint64)
 
 	appendVecCopyingPool, err := ants.NewPoolWithFunc(appendVecCopyingWorkers, func(i any) {
 		tasks := appendVecCopyingInProgress.Add(1)
@@ -1428,34 +1429,60 @@ func initWorkerPools(
 			workerErrors.Record(fmt.Errorf("appendvec slot=%d file_id=%d is %d bytes, shorter than its manifest size %d", slot, origFileId, len(appendVecBytes), fileSize))
 			return
 		}
-		if sourceManifest.Bank != nil && sourceManifest.Bank.Slot > 0 && slot > sourceManifest.Bank.Slot {
+		if sourceManifest.Bank != nil && slot > sourceManifest.Bank.Slot {
 			workerErrors.Record(fmt.Errorf("appendvec %s slot %d exceeds manifest slot %d", filename, slot, sourceManifest.Bank.Slot))
 			return
 		}
 
 		dirCount := uint64(len(appendVecDirs.dirs))
-		if dirCount > 0 && origFileId > math.MaxUint64/dirCount {
+		if dirCount > 1 && origFileId > (math.MaxUint64-(dirCount-1))/dirCount {
 			workerErrors.Record(fmt.Errorf("appendvec origFileId %d overflows multi-dir slot assignment (dirs=%d)", origFileId, dirCount))
 			return
 		}
 		dir, fileId := appendVecDirs.place(origFileId, int(fileSize))
-		outPath := filepath.Join(appendVecDirs.dirs[dir], accountsdb.SegmentDataName(slot, fileId))
 		seenMu.Lock()
-		if _, dup := seenMembers[slotFileKey{slot: slot, fileId: origFileId}]; dup {
+		phaseMembers := seenFullMembers
+		phaseFileIDs := seenFullFileIDs
+		if task.FromIncrementalSnapshot {
+			phaseMembers = seenIncrMembers
+			phaseFileIDs = seenIncrFileIDs
+		}
+		if _, dup := phaseMembers[slotFileKey{slot: slot, fileId: origFileId}]; dup {
 			seenMu.Unlock()
 			appendVecDirs.finish(dir, int(fileSize))
 			workerErrors.Record(fmt.Errorf("duplicate appendvec member slot=%d file_id=%d in archive", slot, origFileId))
 			return
 		}
-		if prevSlot, dupID := seenFileIDs[fileId]; dupID {
+		if prevSlot, dupID := phaseFileIDs[origFileId]; dupID {
 			seenMu.Unlock()
 			appendVecDirs.finish(dir, int(fileSize))
-			workerErrors.Record(fmt.Errorf("duplicate appendvec file_id=%d across slots %d and %d", fileId, prevSlot, slot))
+			workerErrors.Record(fmt.Errorf("duplicate appendvec file_id=%d across slots %d and %d", origFileId, prevSlot, slot))
 			return
 		}
-		seenMembers[slotFileKey{slot: slot, fileId: origFileId}] = struct{}{}
-		seenFileIDs[fileId] = slot
+		if _, collision := assignedFileIDs[fileId]; collision {
+			if !task.FromIncrementalSnapshot {
+				prevSlot := assignedFileIDs[fileId]
+				seenMu.Unlock()
+				appendVecDirs.finish(dir, int(fileSize))
+				workerErrors.Record(fmt.Errorf("duplicate appendvec file_id=%d across slots %d and %d", fileId, prevSlot, slot))
+				return
+			}
+			// AppendVec file IDs are validator-local; remap colliding IDs from a
+			// cross-validator incremental archive onto a fresh unique ID in dir.
+			remapped, rerr := appendVecDirs.allocateRemappedFileID(dir, assignedFileIDs)
+			if rerr != nil {
+				seenMu.Unlock()
+				appendVecDirs.finish(dir, int(fileSize))
+				workerErrors.Record(rerr)
+				return
+			}
+			fileId = remapped
+		}
+		phaseMembers[slotFileKey{slot: slot, fileId: origFileId}] = struct{}{}
+		phaseFileIDs[origFileId] = slot
+		assignedFileIDs[fileId] = slot
 		seenMu.Unlock()
+		outPath := filepath.Join(appendVecDirs.dirs[dir], accountsdb.SegmentDataName(slot, fileId))
 
 		err := pageFlusher.WriteFile(outPath, appendVecBytes[:fileSize])
 		appendVecDirs.finish(dir, int(fileSize))

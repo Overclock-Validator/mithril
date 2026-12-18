@@ -29,7 +29,7 @@ type rangeChunkRes struct {
 	err error
 }
 
-// multiRangeHTTPStream fetches large HTTP snapshot archives over 4 concurrent
+// multiRangeHTTPStream fetches large HTTP snapshot archives over 6 concurrent
 // ordered Range requests pinned to If-Range, keeping pipelined throughput high
 // even across high-BDP / high-RTT links and retrying dropped chunks seamlessly.
 type multiRangeHTTPStream struct {
@@ -198,11 +198,16 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 			resp.StatusCode == http.StatusGatewayTimeout
 		return nil, retryable, fmt.Errorf("expected HTTP 206 Partial Content for range %d-%d, got %s", start, end, resp.Status)
 	}
-	if respETag := pickIfRangeValidator(resp.Header); respETag != "" && s.ifRangeValidator != "" && respETag != s.ifRangeValidator {
-		return nil, false, fmt.Errorf("chunk %d-%d validator mismatch (got %q, want %q)", start, end, respETag, s.ifRangeValidator)
+	if s.ifRangeValidator != "" {
+		if respETag := pickIfRangeValidator(resp.Header); respETag != s.ifRangeValidator {
+			return nil, false, fmt.Errorf("chunk %d-%d missing/weak/mismatched validator (raw=%q, want %q)", start, end, resp.Header.Get("ETag"), s.ifRangeValidator)
+		}
 	}
 	if _, _, err := parseAndValidateContentRange(resp.Header.Get("Content-Range"), start, end, s.totalSize); err != nil {
 		return nil, false, fmt.Errorf("chunk %d-%d invalid Content-Range: %w", start, end, err)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != int64(expectedLen) {
+		return nil, false, fmt.Errorf("chunk %d-%d Content-Length %d != expected %d", start, end, resp.ContentLength, expectedLen)
 	}
 
 	bp := s.bufPool.Get().(*[]byte)
@@ -212,6 +217,7 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 	buf := (*bp)[:expectedLen]
 
 	nRead := 0
+	sawEOF := false
 	var timer *time.Timer
 	if s.idleTimeout > 0 {
 		timer = time.AfterFunc(s.idleTimeout, reqCancel)
@@ -225,10 +231,38 @@ func (s *multiRangeHTTPStream) fetchChunkOnce(start, end int64, expectedLen int)
 		nRead += n
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) && nRead == expectedLen {
+				sawEOF = true
 				break
 			}
 			s.recycleBuf(buf)
 			return nil, true, fmt.Errorf("short chunk read (%d/%d bytes): %w", nRead, expectedLen, rerr)
+		}
+	}
+	// On chunked HTTP/1.1 or HTTP/2 streams where the exact-length Read did not
+	// also observe EOF, issue a 1-byte probe expecting (0, io.EOF) so net/http
+	// reuses the keep-alive connection and oversized 206 bodies are rejected.
+	for zeroReads := 0; !sawEOF; {
+		if timer != nil {
+			timer.Reset(s.idleTimeout)
+		}
+		var extra [1]byte
+		n, rerr := resp.Body.Read(extra[:])
+		if n > 0 {
+			s.recycleBuf(buf)
+			return nil, false, fmt.Errorf("chunk %d-%d body exceeded expected %d bytes", start, end, expectedLen)
+		}
+		if errors.Is(rerr, io.EOF) {
+			sawEOF = true
+			break
+		}
+		if rerr != nil {
+			s.recycleBuf(buf)
+			return nil, true, fmt.Errorf("chunk %d-%d trailing read error: %w", start, end, rerr)
+		}
+		zeroReads++
+		if zeroReads >= 8 {
+			s.recycleBuf(buf)
+			return nil, true, fmt.Errorf("chunk %d-%d trailing read made no progress", start, end)
 		}
 	}
 	return buf, true, nil
