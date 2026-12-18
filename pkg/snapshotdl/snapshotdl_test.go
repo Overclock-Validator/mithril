@@ -283,12 +283,23 @@ func TestPreferredFullSourceRPCDoesNotBypassPrivateHostPolicy(t *testing.T) {
 }
 
 func TestBlacklistTrailingDotAndPortIsolation(t *testing.T) {
-	bl := newSnapshotNodeBlacklist([]string{"203.0.113.10:8899", "evil.example.com"})
+	bl := newSnapshotNodeBlacklist([]string{"203.0.113.10:8899", "evil.example.com", "2606:4700:4700::1111"})
 	if !bl.contains("https://evil.example.com./snapshot-1-A.tar.zst") {
 		t.Fatalf("trailing DNS root dot must not bypass blacklist")
 	}
 	if !bl.contains("http://203.0.113.10:8899/snapshot-1-A.tar.zst") {
 		t.Fatalf("exact host:port must match blacklist")
+	}
+	for _, bypass := range []string{
+		"http://[::ffff:203.0.113.10]:8899/snapshot-1-A.tar.zst",
+		"http://[::ffff:cb00:710a]:8899/snapshot-1-A.tar.zst",
+		"http://203.0.113.10:08899/snapshot-1-A.tar.zst",
+		"http://[2606:4700:4700:0:0:0:0:1111]:8899/snapshot-1-A.tar.zst",
+		"http://evil.example.com:080/snapshot-1-A.tar.zst",
+	} {
+		if !bl.contains(bypass) {
+			t.Fatalf("canonicalization bypass %q must match blacklist", bypass)
+		}
 	}
 	if bl.contains("http://203.0.113.10:9900/snapshot-1-A.tar.zst") {
 		t.Fatalf("different port on same host must not match port-specific blacklist entry")
@@ -297,6 +308,20 @@ func TestBlacklistTrailingDotAndPortIsolation(t *testing.T) {
 	got, added := addConfiguredSnapshotRPCNodes(nodes, "", []string{"http://203.0.113.10:9900"})
 	if added != 1 || len(got) != 2 {
 		t.Fatalf("distinct port configured RPC must not collide with cluster node on same IP: got=%d added=%d", len(got), added)
+	}
+
+	// Cross-host redirect inside resolveSnapshotHTTPURL must enforce public-only dialing
+	// even when called without an outer WithAllowedPrivateHosts policy.
+	privateTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer privateTarget.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, privateTarget.URL+"/snapshot-100-Hash.tar.zst", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if _, err := resolveSnapshotHTTPURL(context.Background(), redirSrv.URL, "/snapshot.tar.zst", false); err == nil {
+		t.Fatalf("cross-host redirect in resolveSnapshotHTTPURL to private host must be rejected")
 	}
 }
 

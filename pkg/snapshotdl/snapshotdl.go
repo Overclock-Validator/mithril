@@ -304,7 +304,7 @@ func parseSnapshotEndpointHostPort(raw string) (host, port string, ok bool) {
 		if h == "" {
 			return "", "", false
 		}
-		return h, strings.TrimSpace(p), true
+		return h, normalizeSnapshotPort(p), true
 	}
 	h := normalizeSnapshotHost(hostPort)
 	if h == "" {

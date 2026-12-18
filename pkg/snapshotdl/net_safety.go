@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -95,12 +96,23 @@ func WithRedirectValidator(ctx context.Context, fn func(origin, target *url.URL)
 	return context.WithValue(ctx, redirectValidatorCtxKey{}, fn)
 }
 
+func normalizeSnapshotPort(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if v, err := strconv.ParseUint(p, 10, 16); err == nil {
+		return strconv.FormatUint(v, 10)
+	}
+	return p
+}
+
 func effectiveURLPort(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
 	if p := u.Port(); p != "" {
-		return p
+		return normalizeSnapshotPort(p)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -129,7 +141,11 @@ func endpointAllowedByPolicy(pol allowedPrivatePolicy, u *url.URL) bool {
 }
 
 func normalizeSnapshotHost(host string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
+	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+		return ip.Unmap().String()
+	}
+	return h
 }
 
 // DisplaySource preserves local filenames but strips private remote URL components.

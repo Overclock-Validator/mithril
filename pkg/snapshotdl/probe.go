@@ -283,6 +283,9 @@ func resolveSnapshotHTTPURL(ctx context.Context, baseURLStr, relPath string, all
 				return resolvedEndpoint{}, fmt.Errorf("invalid redirect URL from %s", RedactURL(currURL))
 			}
 			nextParsed := currParsed.ResolveReference(locParsed)
+			if !sameOriginHostPort(currParsed, nextParsed) {
+				ctx = WithPublicDialOnly(ctx)
+			}
 			if verr := ValidateSnapshotURLTransition(ctx, currParsed, nextParsed); verr != nil {
 				return resolvedEndpoint{}, verr
 			}
