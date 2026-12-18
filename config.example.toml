@@ -881,12 +881,12 @@ name = "mithril"
     stage1_window_kib = 512
 
     # Number of measurement windows (total data = windows * window_kib)
-    stage1_windows = 4
+    stage1_windows = 2
 
     # Timeout for stage 1 testing per node (milliseconds)
-    stage1_timeout_ms = 3000
+    stage1_timeout_ms = 2000
 
-    # Number of concurrent downloads in stage 1 (0 = auto, uses CPU cores)
+    # Number of concurrent downloads in stage 1 (0 = auto, defaults to 32)
     stage1_concurrency = 0
 
     # -------------------------------------------------------------------------
@@ -894,16 +894,16 @@ name = "mithril"
     # Tests top candidates from stage 1 with longer downloads
     # -------------------------------------------------------------------------
 
-    # Number of top candidates from stage 1 to test in stage 2
+    # Number of top candidates from stage 1 to test in stage 2 (probed in waves of 6)
     stage2_top_k = 8
 
     # Warmup duration before measurement (seconds)
     # Recommended: 3 seconds for home internet (more variable), 1-2 for datacenter
-    stage2_warm_sec = 3
+    stage2_warm_sec = 1
 
     # Measurement duration (seconds)
     # Recommended: 3 seconds for home internet (more variable), 1-2 for datacenter
-    stage2_measure_sec = 3
+    stage2_measure_sec = 2
 
     # Minimum speed ratio (collapse if speed drops below this * peak)
     stage2_min_ratio = 0.6
@@ -919,12 +919,11 @@ name = "mithril"
     max_rtt_ms = 200
 
     # TCP connection timeout for pre-check (milliseconds)
-    tcp_timeout_ms = 800
+    tcp_timeout_ms = 400
 
-    # Minimum Solana version required (e.g., "0.3.0", empty = no filter).
-    # Defaults to "0.3.0": the Alpenglow test cluster advertises Agave/Votor
-    # node versions in the 0.x series.
-    # min_node_version = "0.3.0"
+    # Minimum Solana version required (empty = no filter).
+    # Defaults to "3.0.0" on mainnet/testnet (and "0.3.0" on custom/Alpenglow clusters).
+    # min_node_version = "3.0.0"
 
     # Allowed Solana versions (empty = all versions allowed)
     # Example: allowed_node_versions = ["2.2.0", "3.0.0"]
@@ -941,8 +940,9 @@ name = "mithril"
     # Restrict full and incremental snapshot sources to these validator identities.
     # Requires a nonempty list when enabled; no fallback to unlisted snapshot peers.
     # network.rpc is still used for reference slots and getClusterNodes discovery,
-    # so configure trusted discovery RPC endpoints. Redirects from eligible sources
-    # retain the snapshot downloader's normal behavior.
+    # so configure trusted discovery RPC endpoints. Same-origin redirects and
+    # redirects to other eligible known RPC peers are permitted; cross-host
+    # redirects to unknown hosts are rejected.
     known_validators = []
     only_known_rpc = false
 
@@ -951,7 +951,7 @@ name = "mithril"
     # -------------------------------------------------------------------------
 
     # Number of concurrent workers for node evaluation
-    worker_count = 256
+    worker_count = 512
 
     # -------------------------------------------------------------------------
     # Fallback Resilience

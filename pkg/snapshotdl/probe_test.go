@@ -273,7 +273,7 @@ func TestSampleSustainedSpeedHandlesFastLinksOver64MiB(t *testing.T) {
 }
 
 func TestResolveFormatAdmissionCrossPeerIncrAndStallBuckets(t *testing.T) {
-	// M12: .tar.bz2 final targets rejected; .tar.lz4 & /snapshot.tar.bz2 redirect -> .tar.zst accepted.
+	// Direct .tar.bz2 targets are rejected; .tar.lz4 and aliases redirecting to .tar.zst succeed.
 	fmtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/snapshot.tar.bz2":
@@ -289,7 +289,7 @@ func TestResolveFormatAdmissionCrossPeerIncrAndStallBuckets(t *testing.T) {
 	defer fmtSrv.Close()
 
 	if _, err := resolveSnapshotHTTPURL(context.Background(), fmtSrv.URL, "/snapshot.tar.bz2", false); err == nil {
-		t.Fatalf("expected direct .tar.bz2 target to be rejected (M12)")
+		t.Fatalf("expected direct .tar.bz2 target to be rejected")
 	}
 	epLz4, err := resolveSnapshotHTTPURL(context.Background(), fmtSrv.URL, "/snapshot.tar.lz4", false)
 	if err != nil || !strings.HasSuffix(epLz4.URL, ".tar.lz4") {
@@ -300,7 +300,7 @@ func TestResolveFormatAdmissionCrossPeerIncrAndStallBuckets(t *testing.T) {
 		t.Fatalf("expected alias redirecting to .tar.zst to succeed, got ep=%+v err=%v", epAlias, err)
 	}
 
-	// M13: Host A with full+stale-local-incr is NOT discarded when peer B has fresh incr for same base.
+	// Host A with full+stale-local-incr is retained when peer B has a fresh incr for the same base.
 	payload := bytes.Repeat([]byte("Z"), 512*1024)
 	fullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveRangePayload(w, r, payload, 0)
@@ -337,7 +337,7 @@ func TestResolveFormatAdmissionCrossPeerIncrAndStallBuckets(t *testing.T) {
 		t.Fatalf("expected hostA to survive via cross-peer fresh incremental, got %v", best)
 	}
 
-	// M16: Burst-then-stall stream must yield MinMBs == 0 (never keep initial burst as min!).
+	// Burst-then-stall stream must yield MinMBs == 0 instead of keeping initial burst as min.
 	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(10<<20))
 		w.WriteHeader(http.StatusOK)

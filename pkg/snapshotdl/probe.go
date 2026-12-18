@@ -833,10 +833,10 @@ func stage2ConfirmURLs(ctx context.Context, ranked []rpc.RankedNode, pickURL fun
 	warm := time.Duration(max(0, cfg.Stage2WarmSec)) * time.Second
 	measure := time.Duration(cfg.Stage2MeasureSec) * time.Second
 	if measure <= 0 {
-		measure = 3 * time.Second
+		measure = 2 * time.Second
 	}
 
-	// Collect Stage 2 sustained measurements in waves of conc=4 so discovery
+	// Collect Stage 2 sustained measurements in waves of conc=6 so discovery
 	// finishes quickly without starving peers. If wave 1 already yields >=2
 	// strong sustained peers (>=50 MB/s min), skip wave 2 to cut discovery time.
 	passed := make([]rpc.RankedNode, 0, topK)
@@ -920,7 +920,7 @@ func stage2ConfirmURLs(ctx context.Context, ranked []rpc.RankedNode, pickURL fun
 
 func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, warm, measure time.Duration) rpc.Stage2Sample {
 	ctx = ContextForSnapshotURL(ctx, urlStr)
-	readCtx, readCancel := context.WithTimeout(ctx, warm+measure+150*time.Millisecond)
+	readCtx, readCancel := context.WithCancel(ctx)
 	defer readCancel()
 
 	// Allow up to 8 GiB range window (clamped by Content-Length when smaller)
@@ -936,16 +936,22 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 	req.Header.Set("User-Agent", snapshotHTTPUserAgent)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", capBytes-1))
 
+	// Bound connect/TLS/header establishment separately from the warm+measure
+	// body budget so slower-handshake mirrors still receive the full read window.
+	connTimer := time.AfterFunc(max(warm+measure, 5*time.Second), readCancel)
 	connStart := time.Now()
 	resp, err := probeSampleClient.Do(req)
 	connSec := time.Since(connStart).Seconds()
+	connTimer.Stop()
 	if err != nil {
-		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Timeout: errors.Is(err, context.DeadlineExceeded), Err: SanitizeURLError(err)}
+		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Timeout: errors.Is(err, context.DeadlineExceeded) || readCtx.Err() != nil, Err: SanitizeURLError(err)}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		return rpc.Stage2Sample{ConnSec: connSec, ConnFail: true, Err: fmt.Sprintf("status=%s", resp.Status)}
 	}
+	readTimer := time.AfterFunc(warm+measure+150*time.Millisecond, readCancel)
+	defer readTimer.Stop()
 	if sizeHint <= 0 {
 		if resp.StatusCode == http.StatusPartialContent {
 			if total := parseTotalSizeFromContentRange(resp.Header.Get("Content-Range")); total > 0 {
@@ -1032,7 +1038,7 @@ func sampleSustainedSpeed(ctx context.Context, urlStr string, sizeHint int64, wa
 
 	if !cleanEOF {
 		// Account for every elapsed bucket up to min(now, mEnd), including idle
-		// zero-throughput buckets when a stream stalls mid-measurement (M16).
+		// zero-throughput buckets when a stream stalls mid-measurement.
 		endAt := time.Now()
 		if endAt.After(mEnd) {
 			endAt = mEnd
@@ -1177,9 +1183,9 @@ func rankFullNodesFast(ctx context.Context, results []rpc.NodeResult, cfg config
 	var afterInc []rpc.NodeResult
 	for _, r := range afterFull {
 		fullSlot, _ := fullSnapshotSlotForMatch(r)
-		// Evaluate incremental freshness using cluster-best matching incremental
-		// for this base slot (so a valid full-only host paired with a fresh
-		// incremental on peer B is not rejected by host A's stale local delta, M13).
+		// Evaluate incremental freshness using the cluster-best matching incremental
+		// for this base slot so a valid full-only host paired with a fresh
+		// incremental on another peer is not rejected by a stale local delta.
 		effectiveIncSlot := int64(0)
 		hasEffectiveInc := false
 		if r.HasInc && r.IncBase == fullSlot {

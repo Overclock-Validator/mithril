@@ -28,8 +28,8 @@ func handleRPCTestRequest(t *testing.T, r *http.Request) string {
 }
 
 func TestFetchClusterReferenceSlotAndUserAgent(t *testing.T) {
-	// Simulates api.mainnet-beta.solana.com Cloudflare WAF blocking Go-http-client,
-	// while allowing mithril/snapshot-dl User-Agent, plus multi-RPC highest-slot pick.
+	// Verifies RPC WAF rejection of default Go-http-client while allowing
+	// mithril/snapshot-dl User-Agent, plus multi-RPC highest-slot selection.
 	wafRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.Header.Get("User-Agent"), "Go-http-client") || r.Header.Get("User-Agent") != snapshotHTTPUserAgent {
 			http.Error(w, "error code: 1010", http.StatusForbidden)
@@ -158,6 +158,10 @@ func TestGetSnapshotCandidatesWithInfoMultiFallback(t *testing.T) {
 
 	pk := solana.NewWallet().PublicKey()
 	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
 		switch handleRPCTestRequest(t, r) {
 		case "getSlot":
 			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":1010,"id":1}`)
@@ -265,7 +269,7 @@ func TestStage2MeasurementDeadlineOnStalledPeer(t *testing.T) {
 }
 
 func TestEvaluateNodesFastFallsBackFrom405ZstToBz2(t *testing.T) {
-	// Models Agave JSON-RPC routers where /snapshot.tar.zst returns 405
+	// Models Solana validator JSON-RPC routers where /snapshot.tar.zst returns 405
 	// ("POST or OPTIONS is required") while /snapshot.tar.bz2 303-redirects to .tar.zst.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -436,8 +440,8 @@ func TestStaticUnversionedFullExemptFromSlotThreshold(t *testing.T) {
 	require.Equal(t, []string{normalizeHTTPBase(unversionedSrv.URL)}, best)
 }
 
-func TestSnapshotDLSecurityAndSlotRegressionGuards(t *testing.T) {
-	// H12: probeTCPConnect blocks unapproved private/RFC6598 targets when policy is attached,
+func TestSnapshotDLURLSafetyAndSlotValidation(t *testing.T) {
+	// probeTCPConnect blocks unapproved private/RFC6598 targets when policy is attached,
 	// while allowing explicitly approved private hosts.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -462,7 +466,7 @@ func TestSnapshotDLSecurityAndSlotRegressionGuards(t *testing.T) {
 	_, ok = probeTCPConnect(allowedCtx, "http://"+ln.Addr().String(), 500)
 	require.True(t, ok, "explicitly allowlisted private host must succeed TCP probe")
 
-	// H13: OnlyKnownRPC bypasses peerCache & WithSnapshotDownloadRedirectPolicy blocks unauthorized redirects.
+	// OnlyKnownRPC bypasses peerCache and redirect policy blocks unauthorized cross-host redirects.
 	clearPeerCacheForTest()
 	scRestricted := DefaultSnapshotConfig()
 	scRestricted.OnlyKnownRPC = true
@@ -475,12 +479,16 @@ func TestSnapshotDLSecurityAndSlotRegressionGuards(t *testing.T) {
 	scRedirect.RPCAddresses = []string{"https://trusted.example.com:8899"}
 	redCtx := WithSnapshotDownloadRedirectPolicy(context.Background(), scRedirect)
 	origin, _ := url.Parse("https://trusted.example.com:8899/snapshot.tar.zst")
+	sameOriginTarget, _ := url.Parse("https://trusted.example.com:8899/snapshot-10-X.tar.zst")
+	require.NoError(t, ValidateSnapshotURLTransition(redCtx, origin, sameOriginTarget))
 	blackTarget, _ := url.Parse("https://evil-cdn.example.com/snapshot-10-X.tar.zst")
 	require.ErrorContains(t, ValidateSnapshotURLTransition(redCtx, origin, blackTarget), "blacklisted")
+	blackDotTarget, _ := url.Parse("https://evil-cdn.example.com./snapshot-10-X.tar.zst")
+	require.ErrorContains(t, ValidateSnapshotURLTransition(redCtx, origin, blackDotTarget), "blacklisted")
 	unknownTarget, _ := url.Parse("https://random-cdn.example.com/snapshot-10-X.tar.zst")
 	require.ErrorContains(t, ValidateSnapshotURLTransition(redCtx, origin, unknownTarget), "only_known_rpc")
 
-	// H15: Secret credentials/query tokens never leak into RPC or failover errors.
+	// Secret credentials and query tokens never leak into RPC or failover errors.
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream SECRET_BODY_LEAK", http.StatusBadGateway)
 	}))
@@ -495,7 +503,7 @@ func TestSnapshotDLSecurityAndSlotRegressionGuards(t *testing.T) {
 	require.NotContains(t, slotErr.Error(), "SECRET_BODY_LEAK")
 	require.NotContains(t, slotErr.Error(), "pass")
 
-	// M17 / L2: JSON null getSlot rejected, numeric 0 accepted, same-slot tie prefers lowest RTT.
+	// JSON null getSlot is rejected, numeric 0 is accepted, and same-slot tie prefers lowest RTT.
 	nullRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","result":null,"id":1}`)
 	}))

@@ -258,14 +258,14 @@ max_full_snapshots = 1         # Snapshots kept on disk (0 = stream-only, don't 
 min_incremental_speed_mbs = 2.0
 max_rtt_ms = 200               # Skip snapshot sources slower than this RTT (0 = disabled)
 verbose = false                # Verbose source-probe reporting
-# min_node_version = "0.3.0"   # Filter snapshot sources by node version (empty = no filter)
+# min_node_version = "3.0.0"   # Filter snapshot sources by node version (empty = no filter)
 
 # [snapshot.export]            # Fold-tandem full/incremental snapshot builder (or pass --snapshot-export)
 # enabled = false
 # full_interval_slots = 25000
 # incr_interval_slots = 1000
 # timing = "tandem"            # tandem | staggered | unthrottled
-# throttle_mbps = 400          # Raw payload cap (0 = unthrottled)
+# throttle_mbps = 200          # Raw payload cap (0 = unthrottled)
 
 # ── Execution verification ───────────────────────────────────────────────
 [verifier]

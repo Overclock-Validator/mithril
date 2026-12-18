@@ -88,7 +88,7 @@ func WithAllowedPrivateHosts(ctx context.Context, endpoints ...string) context.C
 
 // WithRedirectValidator registers a per-hop validator checked by SafeRedirectPolicy
 // (used to enforce OnlyKnownRPC and NodeBlacklist across HTTP redirects).
-func WithRedirectValidator(ctx context.Context, fn func(target *url.URL) error) context.Context {
+func WithRedirectValidator(ctx context.Context, fn func(origin, target *url.URL) error) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -129,7 +129,7 @@ func endpointAllowedByPolicy(pol allowedPrivatePolicy, u *url.URL) bool {
 }
 
 func normalizeSnapshotHost(host string) string {
-	return strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]"))), ".")
 }
 
 // DisplaySource preserves local filenames but strips private remote URL components.
@@ -157,7 +157,7 @@ func SanitizeURLError(err error) string {
 		return ""
 	}
 	var ue *url.Error
-	if errors.As(err, &ue) && ue != nil {
+	if errors.As(err, &ue) && ue != nil && ue.URL != "" {
 		msg := strings.ReplaceAll(err.Error(), ue.URL, RedactURL(ue.URL))
 		return urlTokenRegexp.ReplaceAllStringFunc(msg, RedactURL)
 	}
@@ -205,11 +205,10 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("::/96"),
 		netip.MustParsePrefix("100::/64"),
-		netip.MustParsePrefix("2001:2::/48"),
-		netip.MustParsePrefix("2001:10::/28"),
-		netip.MustParsePrefix("2001:20::/28"),
+		netip.MustParsePrefix("2001::/23"), // RFC 6890 IETF protocol assignments (includes Teredo 2001::/32, benchmarking, ORCHID, Drone RID)
 		netip.MustParsePrefix("2001:db8::/32"),
 		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("3fff::/20"), // RFC 9637 IPv6 documentation prefix
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 		netip.MustParsePrefix("fec0::/10"),
@@ -217,7 +216,7 @@ var (
 )
 
 func isNonPublicAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -372,8 +371,8 @@ func ValidateSnapshotURLTransition(ctx context.Context, origin, target *url.URL)
 		return fmt.Errorf("redirect URL missing host")
 	}
 	if ctx != nil {
-		if fn, ok := ctx.Value(redirectValidatorCtxKey{}).(func(*url.URL) error); ok && fn != nil {
-			if err := fn(target); err != nil {
+		if fn, ok := ctx.Value(redirectValidatorCtxKey{}).(func(origin, target *url.URL) error); ok && fn != nil {
+			if err := fn(origin, target); err != nil {
 				return err
 			}
 		}

@@ -52,8 +52,8 @@ func logProbeReport(stats *rpc.ProbeStats, cfg rpc.FilterConfig) {
 	stdlog.SetFlags(0)
 	stdlog.SetPrefix("")
 	stats.PrintReport(cfg)
-	w.flush()
 	stdlog.SetOutput(io.Discard)
+	w.flush()
 }
 
 // mlogLineWriter forwards each complete non-empty line to mlog.
@@ -179,10 +179,10 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		Stage1WindowKiB:   512,  // 512 KiB measurement windows
 		Stage1Windows:     2,    // 2 windows = 1.5 MiB total per node
 		Stage1TimeoutMS:   2000, // 2 second timeout per node
-		Stage1Concurrency: 0,    // Auto (number of CPU cores)
+		Stage1Concurrency: 0,    // Auto (defaults to 32 concurrent workers)
 
 		// Stage 2: Sustained speed test for top candidates
-		Stage2TopK:       8,   // Test up to top 8 in waves of 4 (early-stops after wave 1 when >=2 fast peers pass)
+		Stage2TopK:       8,   // Test up to top 8 in waves of 6 (early-stops after wave 1 when >=2 fast peers pass)
 		Stage2WarmSec:    1,   // 1 second warmup (drains 50-150 MiB past TCP slow-start on fast peers)
 		Stage2MeasureSec: 2,   // 2 second measurement (4x 500ms stability buckets)
 		Stage2MinRatio:   0.6, // Collapse if speed drops below 60%
@@ -191,11 +191,11 @@ func DefaultSnapshotConfig() SnapshotConfig {
 		// Node filtering
 		MaxRTTMs:            200,     // 200ms max RTT
 		TCPTimeoutMs:        400,     // 400ms TCP precheck (fast dead-peer pruning)
-		MinNodeVersion:      "3.0.0", // Minimum Agave 3.0.0
+		MinNodeVersion:      "3.0.0", // Minimum Solana node version
 		AllowedNodeVersions: nil,     // Accept all versions >= minimum
 
 		// Snapshot age thresholds
-		FullThreshold:        100000, // Full snapshots up to 100k slots old (Agave 3.0+)
+		FullThreshold:        100000, // Full snapshots up to 100k slots old
 		IncrementalThreshold: 2000,   // Freshness band: incrementals (and full-source bases) within this many slots of tip
 
 		// Snapshot storage (0 = stream-only, 1+ = save and retain N)
@@ -279,29 +279,76 @@ func filterByMaxSlot(results []rpc.NodeResult, maxSlot int64) ([]rpc.NodeResult,
 }
 
 type snapshotNodeBlacklist struct {
-	keys map[string]struct{}
+	hostPorts map[string]struct{}
+	hosts     map[string]struct{}
+}
+
+func parseSnapshotEndpointHostPort(raw string) (host, port string, ok bool) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", "", false
+	}
+	if strings.Contains(cleaned, "://") {
+		u, err := url.Parse(cleaned)
+		if err != nil || u.Hostname() == "" {
+			return "", "", false
+		}
+		return normalizeSnapshotHost(u.Hostname()), effectiveURLPort(u), true
+	}
+	hostPort := strings.TrimRight(cleaned, "/")
+	if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
+		hostPort = hostPort[:slash]
+	}
+	if h, p, err := net.SplitHostPort(hostPort); err == nil {
+		h = normalizeSnapshotHost(h)
+		if h == "" {
+			return "", "", false
+		}
+		return h, strings.TrimSpace(p), true
+	}
+	h := normalizeSnapshotHost(hostPort)
+	if h == "" {
+		return "", "", false
+	}
+	return h, "", true
 }
 
 func newSnapshotNodeBlacklist(entries []string) snapshotNodeBlacklist {
-	keys := make(map[string]struct{})
+	bl := snapshotNodeBlacklist{
+		hostPorts: make(map[string]struct{}),
+		hosts:     make(map[string]struct{}),
+	}
 	for _, entry := range entries {
-		for _, key := range snapshotEndpointKeys(entry) {
-			keys[key] = struct{}{}
+		host, port, ok := parseSnapshotEndpointHostPort(entry)
+		if !ok {
+			continue
+		}
+		if port != "" {
+			bl.hostPorts[net.JoinHostPort(host, port)] = struct{}{}
+		} else {
+			bl.hosts[host] = struct{}{}
 		}
 	}
-	return snapshotNodeBlacklist{keys: keys}
+	return bl
 }
 
 func (b snapshotNodeBlacklist) empty() bool {
-	return len(b.keys) == 0
+	return len(b.hostPorts) == 0 && len(b.hosts) == 0
 }
 
 func (b snapshotNodeBlacklist) contains(endpoint string) bool {
 	if b.empty() {
 		return false
 	}
-	for _, key := range snapshotEndpointKeys(endpoint) {
-		if _, ok := b.keys[key]; ok {
+	host, port, ok := parseSnapshotEndpointHostPort(endpoint)
+	if !ok {
+		return false
+	}
+	if _, matched := b.hosts[host]; matched {
+		return true
+	}
+	if port != "" {
+		if _, matched := b.hostPorts[net.JoinHostPort(host, port)]; matched {
 			return true
 		}
 	}
@@ -309,66 +356,14 @@ func (b snapshotNodeBlacklist) contains(endpoint string) bool {
 }
 
 func snapshotEndpointKeys(raw string) []string {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "" {
+	host, port, ok := parseSnapshotEndpointHostPort(raw)
+	if !ok {
 		return nil
 	}
-
-	var keys []string
-	seen := make(map[string]struct{})
-	add := func(key string) {
-		key = strings.TrimRight(strings.TrimSpace(strings.ToLower(key)), "/")
-		if key == "" {
-			return
-		}
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
+	if port != "" {
+		return []string{net.JoinHostPort(host, port)}
 	}
-
-	normalized := strings.TrimRight(strings.ToLower(cleaned), "/")
-	add(normalized)
-
-	if u, err := url.Parse(normalized); err == nil && u.Host != "" {
-		hostPort := strings.ToLower(u.Host)
-		host := strings.ToLower(u.Hostname())
-		port := u.Port()
-		add(hostPort)
-		if u.Scheme != "" {
-			add(u.Scheme + "://" + hostPort)
-		}
-		add(host)
-		if host != "" && port != "" {
-			add(host + ":" + port)
-			add(net.JoinHostPort(host, port))
-		}
-		return keys
-	}
-
-	hostPort := normalized
-	if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
-		hostPort = hostPort[:slash]
-	}
-	add(hostPort)
-
-	if host, port, err := net.SplitHostPort(hostPort); err == nil {
-		host = strings.Trim(host, "[]")
-		add(host)
-		if host != "" && port != "" {
-			add(host + ":" + port)
-			add(net.JoinHostPort(host, port))
-		}
-		return keys
-	}
-
-	if strings.Count(hostPort, ":") == 1 {
-		parts := strings.SplitN(hostPort, ":", 2)
-		add(parts[0])
-	}
-
-	return keys
+	return []string{host}
 }
 
 func filterSnapshotRPCNodes(nodes []rpc.RPCNode, blacklist snapshotNodeBlacklist) ([]rpc.RPCNode, int) {
@@ -445,7 +440,20 @@ func sameSnapshotHost(rpcAddr, rawURL string) bool {
 	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
 		return false
 	}
-	return strings.EqualFold(u1.Hostname(), u2.Hostname())
+	return normalizeSnapshotHost(u1.Hostname()) == normalizeSnapshotHost(u2.Hostname())
+}
+
+func rpcNodeAddresses(nodes []rpc.RPCNode) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if strings.TrimSpace(n.Address) != "" {
+			out = append(out, n.Address)
+		}
+	}
+	return out
 }
 
 func filterSnapshotNodeResults(results []rpc.NodeResult, blacklist snapshotNodeBlacklist, onlyKnownRPC bool) ([]rpc.NodeResult, int) {
@@ -777,6 +785,7 @@ func selectFullSnapshotCandidates(
 	if len(nodes) == 0 {
 		return 0, nil, nil, nil, nil, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
 	}
+	ctx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, rpcNodeAddresses(nodes)...)
 
 	mlog.Log.Infof("Probing %d nodes for snapshot availability...", len(nodes))
 	results, stats, sizeHints, unversionedStaticFull := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
@@ -784,7 +793,8 @@ func selectFullSnapshotCandidates(
 	logSnapshotBlacklist("evaluated", skipped, len(results))
 	rememberSnapshotPeers(snapCfg, results, 0)
 
-	results, incBaseStats, bestIncEndByBase := filterByIncrementalBaseMatchWithStatic(results, referenceSlot, cfg.IncrementalThreshold, unversionedStaticFull)
+	evaluatedResults := results
+	results, incBaseStats, bestIncEndByBase := filterByIncrementalBaseMatchWithStatic(evaluatedResults, referenceSlot, cfg.IncrementalThreshold, unversionedStaticFull)
 
 	if incBaseStats.totalWithFull > 0 {
 		mlog.Log.Infof("Incremental base matching: %d/%d full snapshots have compatible incrementals (%d unique base slots)",
@@ -809,9 +819,10 @@ func selectFullSnapshotCandidates(
 				cfg.Stage1WarmKiB, cfg.Stage1Windows, cfg.Stage1WindowKiB,
 				relaxedCfg.Stage1WarmKiB, relaxedCfg.Stage1Windows, relaxedCfg.Stage1WindowKiB,
 				cfg.Stage2MinRatio, relaxedCfg.Stage2MinRatio)
-			bestNodes, rankedNodes = rankFullNodesFast(ctx, results, relaxedCfg, stats, referenceSlot, sizeHints, unversionedStaticFull, bestIncEndByBase)
+			relaxedResults, relaxedIncBaseStats, relaxedBestIncEndByBase := filterByIncrementalBaseMatchWithStatic(evaluatedResults, referenceSlot, relaxedCfg.IncrementalThreshold, unversionedStaticFull)
+			bestNodes, rankedNodes = rankFullNodesFast(ctx, relaxedResults, relaxedCfg, stats, referenceSlot, sizeHints, unversionedStaticFull, relaxedBestIncEndByBase)
 			if len(bestNodes) == 0 {
-				logSnapshotProbeFilterSummary("relaxed", stats, relaxedCfg, incBaseStats)
+				logSnapshotProbeFilterSummary("relaxed", stats, relaxedCfg, relaxedIncBaseStats)
 			} else {
 				mlog.Log.Infof("Relaxed snapshot probe selected %d candidate(s)", len(bestNodes))
 			}
@@ -846,7 +857,7 @@ func GetSnapshotURL(ctx context.Context, snapCfg SnapshotConfig) (string, int, i
 
 // GetSnapshotURLWithInfo discovers the best RPC node and returns detailed info about the source.
 func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*SnapshotInfo, error) {
-	candidates, err := getSnapshotCandidatesWithInfoLocked(ctx, snapCfg)
+	candidates, err := GetSnapshotCandidatesWithInfo(ctx, snapCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -919,7 +930,8 @@ func getSnapshotCandidatesWithInfoLocked(ctx context.Context, snapCfg SnapshotCo
 		}
 		if resolvedURL == "" {
 			var rerr error
-			resolvedURL, _, slot, _, rerr = resolveSnapshotKind(ctx, nodeRPC, "full")
+			candCtx := WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, nodeRPC)
+			resolvedURL, _, slot, _, rerr = resolveSnapshotKind(candCtx, nodeRPC, "full")
 			if rerr != nil {
 				if snapCfg.Verbose {
 					mlog.Log.Infof("Failed to get snapshot URL from %s: %v. Trying next...", nodeRPC, rerr)
@@ -973,16 +985,29 @@ func GetReferenceSlotWithContext(ctx context.Context, snapCfg SnapshotConfig) (i
 
 // WithSnapshotDownloadRedirectPolicy attaches blacklist and OnlyKnownRPC checks
 // to ctx so HTTP redirects during snapshot streaming cannot bypass peer filters.
-func WithSnapshotDownloadRedirectPolicy(ctx context.Context, snapCfg SnapshotConfig) context.Context {
+// Under OnlyKnownRPC, same-origin redirects on an already-authorized peer are
+// allowed while cross-host redirects must target one of extraAllowed (discovered
+// known-validator RPC endpoints).
+func WithSnapshotDownloadRedirectPolicy(ctx context.Context, snapCfg SnapshotConfig, extraAllowed ...string) context.Context {
 	bl := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-	var allowedHosts []string
-	if snapCfg.OnlyKnownRPC {
-		allowedHosts = append(allowedHosts, snapCfg.RPCAddresses...)
-		if snapCfg.PreferredFullSourceRPC != "" {
-			allowedHosts = append(allowedHosts, snapCfg.PreferredFullSourceRPC)
+	var allowedHostPorts map[string]struct{}
+	var allowedHosts map[string]struct{}
+	if snapCfg.OnlyKnownRPC && len(extraAllowed) > 0 {
+		allowedHostPorts = make(map[string]struct{}, len(extraAllowed))
+		allowedHosts = make(map[string]struct{})
+		for _, ep := range extraAllowed {
+			host, port, ok := parseSnapshotEndpointHostPort(ep)
+			if !ok {
+				continue
+			}
+			if port != "" {
+				allowedHostPorts[net.JoinHostPort(host, port)] = struct{}{}
+			} else {
+				allowedHosts[host] = struct{}{}
+			}
 		}
 	}
-	return WithRedirectValidator(ctx, func(target *url.URL) error {
+	return WithRedirectValidator(ctx, func(origin, target *url.URL) error {
 		if target == nil {
 			return fmt.Errorf("nil redirect URL")
 		}
@@ -990,22 +1015,30 @@ func WithSnapshotDownloadRedirectPolicy(ctx context.Context, snapCfg SnapshotCon
 			return fmt.Errorf("blocked redirect to blacklisted host %s", target.Hostname())
 		}
 		if snapCfg.OnlyKnownRPC {
-			matched := false
-			for _, ep := range allowedHosts {
-				if sameSnapshotHost(ep, target.String()) {
-					matched = true
-					break
+			if origin != nil && sameOriginHostPort(origin, target) {
+				return nil
+			}
+			host := normalizeSnapshotHost(target.Hostname())
+			if _, ok := allowedHosts[host]; ok {
+				return nil
+			}
+			if port := effectiveURLPort(target); port != "" {
+				if _, ok := allowedHostPorts[net.JoinHostPort(host, port)]; ok {
+					return nil
 				}
 			}
-			if !matched {
-				return fmt.Errorf("blocked redirect to unknown host %s under snapshot.only_known_rpc", target.Hostname())
-			}
+			return fmt.Errorf("blocked redirect to unknown host %s under snapshot.only_known_rpc", target.Hostname())
 		}
 		return nil
 	})
 }
 
-func downloadResolvedSnapshotFile(ctx context.Context, targetURL, destDir string) (string, error) {
+const (
+	maxSnapshotFilenameLen      = 200
+	snapshotDownloadIdleTimeout = 30 * time.Second
+)
+
+func downloadResolvedSnapshotFile(ctx context.Context, targetURL, destDir string, validateFilename func(string) error) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1019,7 +1052,8 @@ func downloadResolvedSnapshotFile(ctx context.Context, targetURL, destDir string
 	if perr != nil || targetParsed.Hostname() == "" {
 		return "", fmt.Errorf("invalid snapshot URL %s", RedactURL(targetURL))
 	}
-	reqCtx := ContextForSnapshotURL(ctx, targetURL)
+	reqCtx, reqCancel := context.WithCancel(ContextForSnapshotURL(ctx, targetURL))
+	defer reqCancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build snapshot download request %s: %s", RedactURL(targetURL), SanitizeURLError(err))
@@ -1040,8 +1074,13 @@ func downloadResolvedSnapshotFile(ctx context.Context, targetURL, destDir string
 		resolvedURL = resp.Request.URL.String()
 	}
 	filename := path.Base(filenameFromResponse(resolvedURL, resp))
-	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) {
+	if filename == "" || filename == "." || filename == ".." || len(filename) > maxSnapshotFilenameLen || strings.ContainsAny(filename, `/\`) {
 		return "", fmt.Errorf("invalid snapshot filename %q from %s", filename, RedactURL(resolvedURL))
+	}
+	if validateFilename != nil {
+		if verr := validateFilename(filename); verr != nil {
+			return "", verr
+		}
 	}
 
 	tmp, err := os.CreateTemp(destDir, "."+filename+".partial-*")
@@ -1057,10 +1096,36 @@ func downloadResolvedSnapshotFile(ctx context.Context, targetURL, destDir string
 	}()
 
 	buf := make([]byte, 256*1024)
-	n, err := io.CopyBuffer(tmp, resp.Body, buf)
-	if err != nil {
+	var n int64
+	idleTimer := time.AfterFunc(snapshotDownloadIdleTimeout, reqCancel)
+	defer idleTimer.Stop()
+	for {
+		idleTimer.Reset(snapshotDownloadIdleTimeout)
+		nr, rerr := resp.Body.Read(buf)
+		if nr > 0 {
+			nw, werr := tmp.Write(buf[:nr])
+			n += int64(nw)
+			if werr != nil {
+				_ = tmp.Close()
+				return "", fmt.Errorf("write %s: %w", RedactURL(resolvedURL), werr)
+			}
+			if nw != nr {
+				_ = tmp.Close()
+				return "", fmt.Errorf("short write for %s: %w", RedactURL(resolvedURL), io.ErrShortWrite)
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			_ = tmp.Close()
+			return "", fmt.Errorf("stream %s: %s", RedactURL(resolvedURL), SanitizeURLError(rerr))
+		}
+	}
+	idleTimer.Stop()
+	if n == 0 {
 		_ = tmp.Close()
-		return "", fmt.Errorf("stream %s: %s", RedactURL(resolvedURL), SanitizeURLError(err))
+		return "", fmt.Errorf("empty snapshot response from %s", RedactURL(resolvedURL))
 	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		_ = tmp.Close()
@@ -1117,13 +1182,15 @@ func DownloadSnapshotWithConfig(ctx context.Context, path string, snapCfg Snapsh
 		}
 		referenceSlot = cand.ReferenceSlot
 		targetURL := cand.URL
+		candCtx := WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, cand.SourceRPC, targetURL)
 		if targetURL == "" {
 			var rerr error
-			targetURL, _, _, _, rerr = resolveSnapshotKind(ctx, cand.SourceRPC, "full")
+			targetURL, _, _, _, rerr = resolveSnapshotKind(candCtx, cand.SourceRPC, "full")
 			if rerr != nil {
 				downloadErr = rerr
 				continue
 			}
+			candCtx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, cand.SourceRPC, targetURL)
 		}
 		if i > 0 {
 			mlog.Log.Infof("Trying fallback source #%d: %s", i+1, RedactURL(cand.SourceRPC))
@@ -1131,14 +1198,16 @@ func DownloadSnapshotWithConfig(ctx context.Context, path string, snapCfg Snapsh
 
 		mlog.Log.Infof("Downloading from: %s (rank #%d)", RedactURL(targetURL), i+1)
 		downloadStart := time.Now()
-		downloaded, derr := downloadResolvedSnapshotFile(ctx, targetURL, path)
-		if derr == nil && downloaded != "" {
-			parsedSlot, ok := parseFullSnapshotFilename(filepath.Base(downloaded))
+		var parsedSlot int64
+		downloaded, derr := downloadResolvedSnapshotFile(candCtx, targetURL, path, func(fn string) error {
+			slot, ok := parseFullSnapshotFilename(fn)
 			if !ok {
-				_ = os.Remove(downloaded)
-				downloadErr = fmt.Errorf("downloaded unexpected full filename %q", filepath.Base(downloaded))
-				continue
+				return fmt.Errorf("unexpected full snapshot filename %q", fn)
 			}
+			parsedSlot = slot
+			return nil
+		})
+		if derr == nil && downloaded != "" {
 			snapshotSlot = int(parsedSlot)
 			finalPath = downloaded
 			mlog.Log.Infof("Successfully downloaded snapshot from %s in %s", RedactURL(cand.SourceRPC), time.Since(downloadStart))
@@ -1209,7 +1278,8 @@ func selectIncrementalSnapshotCandidatesWithOptions(
 		if len(nodes) == 0 {
 			return nil, 0
 		}
-		results, stats, sizeHints, _ := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
+		probeCtx := WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, rpcNodeAddresses(nodes)...)
+		results, stats, sizeHints, _ := evaluateNodesFast(probeCtx, nodes, cfg, referenceSlot)
 		results, _ = filterSnapshotNodeResults(results, blacklist, snapCfg.OnlyKnownRPC)
 		if snapCfg.Verbose && stats != nil {
 			filterCfg := rpc.FilterConfig{
@@ -1230,7 +1300,7 @@ func selectIncrementalSnapshotCandidatesWithOptions(
 		if len(baseMatching) == 0 {
 			return nil, 0
 		}
-		ranked := rankIncrementalNodesFast(ctx, baseMatching, cfg, referenceSlot, snapCfg.MinIncrementalSpeedMBs, sizeHints)
+		ranked := rankIncrementalNodesFast(probeCtx, baseMatching, cfg, referenceSlot, snapCfg.MinIncrementalSpeedMBs, sizeHints)
 		return ranked, len(baseMatching)
 	}
 
@@ -1259,6 +1329,7 @@ func selectIncrementalSnapshotCandidatesWithOptions(
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("all discovered rpc nodes were excluded by snapshot.node_blacklist")
 	}
+	ctx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, rpcNodeAddresses(nodes)...)
 
 	results, stats, sizeHints, _ := evaluateNodesFast(ctx, nodes, cfg, referenceSlot)
 	results, skipped = filterSnapshotNodeResults(results, blacklist, snapCfg.OnlyKnownRPC)
@@ -1314,16 +1385,18 @@ func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullS
 		for i := 0; i < min(maxAttempts, len(rankedNodes)); i++ {
 			cand := rankedNodes[i].Result
 			resolvedURL := cand.IncURL
+			candCtx := WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, cand.RPC, resolvedURL)
 			base := int(cand.IncBase)
 			end := int(cand.IncSlot)
 			if resolvedURL == "" || base != fullSnapshotSlot || end <= base {
 				var rerr error
-				resolvedURL, base, end, _, rerr = resolveSnapshotKind(ctx, cand.RPC, "incremental")
+				resolvedURL, base, end, _, rerr = resolveSnapshotKind(candCtx, cand.RPC, "incremental")
 				if rerr != nil {
 					invalidateCachedSnapshotPeer(snapCfg, cand.RPC)
 					lastErr = rerr
 					continue
 				}
+				candCtx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, cand.RPC, resolvedURL)
 			}
 			if base != fullSnapshotSlot || end <= base {
 				invalidateCachedSnapshotPeer(snapCfg, cand.RPC)
@@ -1332,17 +1405,18 @@ func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullS
 			}
 			mlog.Log.Infof("Downloading matching incremental on %s: base=%d, end=%d", RedactURL(cand.RPC), base, end)
 			downloadStart := time.Now()
-			finalPath, derr := downloadResolvedSnapshotFile(ctx, resolvedURL, path)
+			var parsedBase, parsedEnd int64
+			finalPath, derr := downloadResolvedSnapshotFile(candCtx, resolvedURL, path, func(fn string) error {
+				b, e, ok := parseIncrementalSnapshotFilename(fn)
+				if !ok || int(b) != fullSnapshotSlot || int(e) <= fullSnapshotSlot {
+					return fmt.Errorf("incremental snapshot %q failed base/end validation (want base=%d)", fn, fullSnapshotSlot)
+				}
+				parsedBase, parsedEnd = b, e
+				return nil
+			})
 			if derr != nil || finalPath == "" {
 				invalidateCachedSnapshotPeer(snapCfg, cand.RPC)
 				lastErr = derr
-				continue
-			}
-			parsedBase, parsedEnd, ok := parseIncrementalSnapshotFilename(filepath.Base(finalPath))
-			if !ok || int(parsedBase) != fullSnapshotSlot || int(parsedEnd) <= fullSnapshotSlot {
-				_ = os.Remove(finalPath)
-				invalidateCachedSnapshotPeer(snapCfg, cand.RPC)
-				lastErr = fmt.Errorf("downloaded incremental %q failed base/end validation (want base=%d)", filepath.Base(finalPath), fullSnapshotSlot)
 				continue
 			}
 			mlog.Log.Infof("Downloaded incremental snapshot from %s in %s", RedactURL(cand.RPC), time.Since(downloadStart))
@@ -1359,7 +1433,7 @@ func DownloadIncrementalSnapshotWithConfig(path string, referenceSlot int, fullS
 	if p, b, e, lerr := tryRanked(rankedNodes); p != "" {
 		return p, b, e, nil
 	} else {
-		// One fresh discovery pass bypassing cached peers when cached candidates failed (M14).
+		// One fresh discovery pass bypassing cached peers when cached candidates failed.
 		if freshRanked, ferr := selectIncrementalSnapshotCandidatesWithOptions(ctx, snapCfg, cfg, blacklist, referenceSlot, fullSnapshotSlot, true); ferr == nil {
 			if p2, b2, e2, lerr2 := tryRanked(freshRanked); p2 != "" {
 				return p2, b2, e2, nil
@@ -1495,7 +1569,7 @@ func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC
 	defer suppressStdlogOutput()()
 	cfg := snapCfg.toInternalConfig("")
 	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
-	ctx = WithAllowedPrivateHosts(ctx, append(append([]string(nil), snapCfg.RPCAddresses...), snapCfg.PreferredFullSourceRPC)...)
+	ctx = WithAllowedPrivateHosts(ctx, snapCfg.RPCAddresses...)
 	ctx = WithSnapshotDownloadRedirectPolicy(ctx, snapCfg)
 
 	sourceNodeRPC := strings.TrimSpace(preferredSourceRPC)
@@ -1517,7 +1591,7 @@ func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC
 		mlog.Log.FileOnlyf("Checking same source for incremental (base slot %d): %s", fullSnapshotSlot, RedactURL(sourceNodeRPC))
 		resolvedURL, baseSlot, endSlot, _, err := resolveSnapshotKind(ctx, sourceNodeRPC, "incremental")
 
-		if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot && !blacklist.contains(resolvedURL) {
+		if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot && endSlot > baseSlot && !blacklist.contains(resolvedURL) {
 			age := int64(referenceSlot) - int64(endSlot)
 			limit := incrementalSameSourceFreshSlots
 			if snapCfg.IncrementalThreshold > 0 {
@@ -1536,7 +1610,7 @@ func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC
 		}
 	}
 
-	// Step 2: Search remembered healthy peers first, falling back once to fresh cluster scan if cached peers fail resolution (M14).
+	// Step 2: Search remembered healthy peers first, falling back once to a fresh cluster scan if cached peers fail resolution.
 	mlog.Log.Infof("Searching cluster for incremental snapshot matching full slot %d...", fullSnapshotSlot)
 
 	pickCandidateURL := func(matchingNodes []rpc.RankedNode) (string, int, int, string, error) {
@@ -1570,12 +1644,13 @@ func GetIncrementalSnapshotURLFromSource(ctx context.Context, preferredSourceRPC
 					RedactURL(node.Result.RPC), node.Result.IncBase, node.Result.IncSlot)
 			}
 
-			if node.Result.IncURL != "" && int(node.Result.IncBase) == fullSnapshotSlot && node.Result.IncSlot > 0 {
+			if node.Result.IncURL != "" && int(node.Result.IncBase) == fullSnapshotSlot && node.Result.IncSlot > node.Result.IncBase {
 				return node.Result.IncURL, int(node.Result.IncBase), int(node.Result.IncSlot), node.Result.RPC, nil
 			}
 
-			resolvedURL, baseSlot, endSlot, _, err := resolveSnapshotKind(ctx, node.Result.RPC, "incremental")
-			if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot {
+			candCtx := WithSnapshotDownloadRedirectPolicy(ctx, snapCfg, node.Result.RPC)
+			resolvedURL, baseSlot, endSlot, _, err := resolveSnapshotKind(candCtx, node.Result.RPC, "incremental")
+			if err == nil && resolvedURL != "" && baseSlot == fullSnapshotSlot && endSlot > baseSlot {
 				return resolvedURL, baseSlot, endSlot, node.Result.RPC, nil
 			}
 			invalidateCachedSnapshotPeer(snapCfg, node.Result.RPC)

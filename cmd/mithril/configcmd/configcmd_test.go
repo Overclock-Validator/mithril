@@ -83,7 +83,7 @@ func TestConfigTOMLSafetyAndHeaderParsing(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "snapshot.export", hdr)
 
-	// Array-of-tables headers must terminate the preceding section (M20).
+	// Array-of-tables headers must terminate the preceding section.
 	hdr, ok = parseTOMLSectionHeader("[[peer]]")
 	require.True(t, ok)
 	require.Equal(t, "", hdr)

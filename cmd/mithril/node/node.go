@@ -2011,6 +2011,9 @@ func runLive(c *cobra.Command, args []string) error {
 		// Clean existing snapshots (respecting retention setting)
 		if snapshotDownloadPath != "" {
 			maxSnapshots := config.GetInt("snapshot.max_full_snapshots")
+			if !config.IsSet("snapshot.max_full_snapshots") {
+				maxSnapshots = 1
+			}
 			if maxSnapshots < 0 {
 				maxSnapshots = 0
 			}
@@ -2074,7 +2077,7 @@ func runLive(c *cobra.Command, args []string) error {
 		if fullThreshold == 0 {
 			fullThreshold = 100000 // default
 		}
-		// Preflight local snapshot availability BEFORE cleaning previous AccountsDB (H4).
+		// Preflight local snapshot availability before cleaning previous AccountsDB.
 		existingSnap := detectFreshSnapshot(snapshotDownloadPath, fullThreshold, rpcEndpoints, ctx)
 		if accountsPath != "" {
 			// Record rebuild in history before cleanup (history file is preserved)
@@ -3315,7 +3318,7 @@ func resolveSnapshotExportSettings(defaultOutDir string) (snapshotExportSettings
 		return cfg, false
 	}
 
-	// Default to standard Agave slot cadence (1k incremental / 25k full) when enabled without explicit schedule.
+	// Default to standard Solana snapshot cadence (1k incremental / 25k full) when enabled without explicit schedule.
 	if cfg.fullEveryFolds <= 0 && cfg.incrEveryFolds <= 0 && cfg.fullIntervalSlots == 0 && cfg.incrIntervalSlots == 0 {
 		cfg.fullIntervalSlots = 25000
 		cfg.incrIntervalSlots = 1000
