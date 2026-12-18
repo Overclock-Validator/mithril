@@ -148,6 +148,49 @@ func (d *appendVecDirs) place(origFileId uint64, size int) (dir int, fileId uint
 	return dir, fileId
 }
 
+// allocateRemappedFileID assigns a fresh monotonic file ID >= largest+1 that
+// routes to dir (cand % n == dir) and is absent from assigned, allowing
+// cross-validator incremental snapshots whose local AppendVec IDs overlap the
+// base full snapshot to restore cleanly without colliding on disk.
+func (d *appendVecDirs) allocateRemappedFileID(dir int, assigned map[uint64]uint64) (uint64, error) {
+	n := d.n()
+	start := d.largest.Load()
+	if start == math.MaxUint64 {
+		return 0, fmt.Errorf("appendvec file ID space exhausted")
+	}
+	cand := start + 1
+	if n > 1 {
+		rem := cand % n
+		want := uint64(dir)
+		var delta uint64
+		if want >= rem {
+			delta = want - rem
+		} else {
+			delta = n - (rem - want)
+		}
+		if cand > math.MaxUint64-delta {
+			return 0, fmt.Errorf("appendvec file ID space exhausted")
+		}
+		cand += delta
+	}
+	for {
+		if _, used := assigned[cand]; !used {
+			break
+		}
+		if cand > math.MaxUint64-n {
+			return 0, fmt.Errorf("appendvec file ID space exhausted")
+		}
+		cand += n
+	}
+	for {
+		prev := d.largest.Load()
+		if cand <= prev || d.largest.CompareAndSwap(prev, cand) {
+			break
+		}
+	}
+	return cand, nil
+}
+
 func (d *appendVecDirs) finish(dir int, size int) {
 	d.inflight[dir].Add(-int64(size))
 }
@@ -196,7 +239,7 @@ func (d *appendVecDirs) startSync() (wait func() error) {
 // syncBuildMetadata fsyncs the small files a completed build writes next to the
 // index, and their directory, before the build is reported complete.
 func syncBuildMetadata(accountsDbDir string) error {
-	for _, name := range []string{accountsdb.AccountsDirCountFile, "largest_file_id", "bootstrap_high_file_id", "bank_hash", "stake_pubkeys.idx"} {
+	for _, name := range []string{"manifest", accountsdb.AccountsDirCountFile, "largest_file_id", "bootstrap_high_file_id", "bank_hash", "stake_pubkeys.idx"} {
 		f, err := os.Open(filepath.Join(accountsDbDir, name))
 		if os.IsNotExist(err) {
 			continue // accounts_dir_count is absent for single-directory builds

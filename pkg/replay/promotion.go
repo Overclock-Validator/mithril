@@ -14,6 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/metrics"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -51,6 +52,7 @@ type TransactionStatusCheckpointHooks struct {
 // defaultFoldBatchSlots is the fold chunk size K when none is configured:
 // rooted slots fold to disk K at a time (union-deduped), and a trailing
 // partial chunk stays in RAM (bounded by K) until it fills or flush() runs.
+// Opt-in storage.fold_batch_slots=125 aligns 8 folds directly with 1,000-slot incremental snapshots.
 const defaultFoldBatchSlots = 128
 
 // FoldBatchSlots is the configured fold chunk size (storage.fold_batch_slots),
@@ -192,6 +194,8 @@ type unrootedTail struct {
 	stakeTotals *stakeTotalsTracker
 
 	transactionStatusCheckpointHooks TransactionStatusCheckpointHooks
+	retainSnapshotStatus             bool
+	lastSnapshotStatus               TransactionStatusSnapshot
 }
 
 func newUnrootedTail(durable blockAccountSource, committer batchCommitter, haltCap int, batchSlots int, stakeIdxDir string) *unrootedTail {
@@ -550,6 +554,7 @@ type foldJob struct {
 	ctxJSON                                []byte
 	stakeIdxDir                            string
 	transactionStatusSnapshot              TransactionStatusSnapshot
+	retainedSnapshotStatus                 TransactionStatusSnapshot
 	checkpointCaptureTime                  time.Duration
 	checkpointEncodeTime                   time.Duration
 	checkpointBytes                        int
@@ -629,6 +634,10 @@ func (t *unrootedTail) buildFoldJob(through uint64, force bool, hookOverrides ..
 			bankhashes[sd.Slot] = bh
 		}
 	}
+	var retainedStatus TransactionStatusSnapshot
+	if t.retainSnapshotStatus {
+		retainedStatus = snapshot
+	}
 	return &foldJob{
 		chunk:                                  append([]accounts.SlotDelta(nil), chunk...),
 		slotCount:                              len(chunk),
@@ -639,6 +648,7 @@ func (t *unrootedTail) buildFoldJob(through uint64, force bool, hookOverrides ..
 		stakeTotals:                            stakeTotals,
 		stakeIdxDir:                            t.stakeIdxDir,
 		transactionStatusSnapshot:              snapshot,
+		retainedSnapshotStatus:                 retainedStatus,
 		checkpointCaptureTime:                  captureTime,
 		installTransactionStatusCheckpoint:     hooks.Install,
 		afterTransactionStatusCheckpointCommit: hooks.AfterCommit,
@@ -762,6 +772,8 @@ func runFoldJob(committer batchCommitter, job *foldJob) (err error) {
 // context (the job snapshot — identical to what the manifest carries).
 func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 	t.retainRootAnchor(job.through, job.ctx)
+	t.lastSnapshotStatus = job.retainedSnapshotStatus
+	job.retainedSnapshotStatus = nil
 	t.stakeTotals.commitThrough(job.through, job.stakeTotals)
 	t.overlay.PromotePrefix(job.through)
 	for s := range t.bankhashes {
@@ -780,6 +792,17 @@ func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 		}
 	}
 	return job.ctx
+}
+
+// takeSnapshotFoldMeta retrieves and clears any retained snapshot status/epoch views
+// captured at the latest committed fold boundary.
+func (t *unrootedTail) takeSnapshotFoldMeta() ([]epochstakes.Snapshot, TransactionStatusSnapshot) {
+	if t == nil {
+		return nil, nil
+	}
+	status := t.lastSnapshotStatus
+	t.lastSnapshotStatus = nil
+	return t.rootEpochCaches.EpochStakesSnapshots(), status
 }
 
 // asyncPromoter runs fold jobs on a worker goroutine, one in flight at a time.
