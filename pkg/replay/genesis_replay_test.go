@@ -58,7 +58,7 @@ func replayGenesisConfig() genesis.Config {
 	key := func(seed byte) string {
 		return solana.PrivateKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32))).PublicKey().String()
 	}
-	return genesis.Config{CreationTime: "2026-01-01T00:00:00Z",
+	return genesis.Config{Profile: genesis.Profile, CreationTime: "2026-01-01T00:00:00Z",
 		Accounts: []genesis.FundedAccount{{Address: key(7), Lamports: 1_000_000_000}, {Address: key(8), Lamports: 1_000_000}},
 		Validators: []genesis.Validator{{Identity: key(1), VoteAccount: key(2), StakeAccount: key(3),
 			BLSPublicKey:     "a55384b86c60c0e2a13ffdf9087c94495455083acf06ff23d8e7416ee1df1cafccfaad802b527ade7dfe1b02a6bfd79a",

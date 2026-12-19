@@ -28,11 +28,15 @@ func NewCommand() *cobra.Command {
 		if closeErr != nil {
 			return closeErr
 		}
-		_, err = genesis.CreateFiles(cmd.Context(), c, output)
+		g, err := genesis.CreateFiles(cmd.Context(), c, output)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Created %s using %s (%s)\n", output, genesis.Profile, genesis.AgaveRevision)
+		resolved, err := genesis.ValidateProfile(cmd.Context(), g)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Created %s using %s\n", output, resolved.Profile)
 		return err
 	}}
 	create.Flags().StringVar(&config, "config", "", "Genesis TOML specification (explicit creation time and public keys)")

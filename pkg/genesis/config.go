@@ -117,17 +117,18 @@ func entry(key solana.PublicKey, owner solana.PublicKey, lamports uint64, data [
 	return AccountEntry{Pubkey: key, Account: accounts.Account{Key: key, Owner: owner, Lamports: lamports, Data: data}}
 }
 
-// Build resolves the sole v1 profile and mints the explicit allocations. It has
+// Build resolves the named profile and mints the explicit allocations. It has
 // no wall-clock, network, storage or private-key generation dependencies.
 func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 	c := in
 	c.Accounts = append([]FundedAccount(nil), in.Accounts...)
 	c.Validators = append([]Validator(nil), in.Validators...)
 	if c.Profile == "" {
-		c.Profile = Profile
+		c.Profile = MainnetProfile
 	}
-	if c.Profile != Profile {
-		return nil, c, fmt.Errorf("unsupported genesis profile %q", c.Profile)
+	profile, err := profileByName(c.Profile)
+	if err != nil {
+		return nil, c, err
 	}
 	when, err := time.Parse(time.RFC3339, c.CreationTime)
 	if err != nil || when.Nanosecond() != 0 || when.Unix() < 0 {
@@ -137,7 +138,7 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 	if len(c.Validators) == 0 || len(c.Validators) > 2000 {
 		return nil, c, fmt.Errorf("genesis requires 1..2000 bootstrap validators")
 	}
-	g, err := fixedProfile()
+	g, err := profile.base()
 	if err != nil {
 		return nil, c, err
 	}
@@ -146,8 +147,7 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 		if c.TestSlotsPerEpoch < sealevel.MinimumSlotsPerEpoch || c.TestSlotsPerEpoch > g.EpochSchedule.SlotPerEpoch {
 			return nil, c, fmt.Errorf("test_slots_per_epoch must be between %d and %d", sealevel.MinimumSlotsPerEpoch, g.EpochSchedule.SlotPerEpoch)
 		}
-		g.EpochSchedule.SlotPerEpoch = c.TestSlotsPerEpoch
-		g.EpochSchedule.LeaderScheduleSlotOffset = c.TestSlotsPerEpoch
+		setSlotsPerEpoch(g, c.TestSlotsPerEpoch)
 	}
 	seen := make(map[solana.PublicKey]bool)
 	for _, a := range g.Accounts {
@@ -246,7 +246,7 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 		}
 	}
 	if leaders != 1 {
-		return nil, c, fmt.Errorf("v1 requires a unique highest-staked bootstrap validator (Agave does not define a tie-break)")
+		return nil, c, fmt.Errorf("genesis requires a unique highest-staked bootstrap validator (Agave does not define a tie-break)")
 	}
 	var total uint64
 	for _, a := range g.Accounts {

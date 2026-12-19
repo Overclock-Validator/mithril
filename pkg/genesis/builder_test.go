@@ -17,7 +17,7 @@ func testKey(n byte) string {
 	return k.String()
 }
 func testConfig() Config {
-	return Config{CreationTime: "2026-01-01T00:00:00Z", Accounts: []FundedAccount{{Address: testKey(4), Lamports: 1_000_000_000}}, Validators: []Validator{{Identity: testKey(1), VoteAccount: testKey(2), StakeAccount: testKey(3), BLSPublicKey: "a55384b86c60c0e2a13ffdf9087c94495455083acf06ff23d8e7416ee1df1cafccfaad802b527ade7dfe1b02a6bfd79a", IdentityLamports: 500_000_000_000, VoteLamports: 2_000_000_000, StakeLamports: 10_000_000_000}}}
+	return Config{Profile: Profile, CreationTime: "2026-01-01T00:00:00Z", Accounts: []FundedAccount{{Address: testKey(4), Lamports: 1_000_000_000}}, Validators: []Validator{{Identity: testKey(1), VoteAccount: testKey(2), StakeAccount: testKey(3), BLSPublicKey: "a55384b86c60c0e2a13ffdf9087c94495455083acf06ff23d8e7416ee1df1cafccfaad802b527ade7dfe1b02a6bfd79a", IdentityLamports: 500_000_000_000, VoteLamports: 2_000_000_000, StakeLamports: 10_000_000_000}}}
 }
 func TestNativeBank(t *testing.T) {
 	g, _, err := Build(context.Background(), testConfig())

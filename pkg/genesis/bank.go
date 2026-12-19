@@ -37,7 +37,7 @@ func bankReservedAccounts() map[solana.PublicKey]bool {
 	for key := range builtinAccounts {
 		out[key] = true
 	}
-	for _, key := range []solana.PublicKey{addresses.NativeLoaderAddr, addresses.StakeProgramAddr, addresses.ConfigProgramAddr, sealevel.SysvarClockAddr, sealevel.SysvarRentAddr, sealevel.SysvarEpochScheduleAddr, sealevel.SysvarLastRestartSlotAddr, sealevel.SysvarStakeHistoryAddr, sealevel.SysvarRecentBlockHashesAddr, sealevel.SysvarSlotHistoryAddr, sealevel.SysvarSlotHashesAddr, sealevel.SysvarFeesAddr, sealevel.SysvarInstructionsAddr, addresses.SysvarOwnerAddr, solana.SysVarRewardsPubkey, addresses.IncineratorAddr} {
+	for _, key := range []solana.PublicKey{addresses.NativeLoaderAddr, addresses.StakeProgramAddr, addresses.ConfigProgramAddr, sealevel.SysvarClockAddr, sealevel.SysvarRentAddr, sealevel.SysvarEpochScheduleAddr, sealevel.SysvarLastRestartSlotAddr, sealevel.SysvarStakeHistoryAddr, sealevel.SysvarRecentBlockHashesAddr, sealevel.SysvarSlotHistoryAddr, sealevel.SysvarSlotHashesAddr, sealevel.SysvarFeesAddr, sealevel.SysvarInstructionsAddr, addresses.SysvarOwnerAddr, solana.SysVarRewardsPubkey, addresses.IncineratorAddr, genesisCertificateAddr, voteRewardAddr, nanosecondClockAddr, rewardStakesAddr} {
 		out[key] = true
 	}
 	return out
@@ -151,6 +151,10 @@ func ConstructInitialBank(ctx context.Context, g *Genesis) (*InitialBank, error)
 	if err != nil {
 		return nil, err
 	}
+	profile, err := profileByName(c.Profile)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := Encode(g)
 	if err != nil {
 		return nil, err
@@ -166,7 +170,7 @@ func ConstructInitialBank(ctx context.Context, g *Genesis) (*InitialBank, error)
 	// SIMD-0194 doubles the rate while lowering the threshold, preserving balances.
 	rent.LamportsPerByteYear *= 2
 	rent.ExemptionThreshold = 1
-	m := BankMetadata{Version: 1, Profile: Profile, AgaveRevision: AgaveRevision, GenesisHash: solana.Hash(hash).String(), BankHash: solana.Hash{}.String(), ParentBankHash: solana.Hash{}.String(), NextReplaySlot: 1, MaxTickHeight: g.TicksPerSlot, LastBlockhash: solana.Hash(hash).String(), BlockhashQueueMaxAge: 300, CreationTime: g.CreationTime.Unix(), TicksPerSlot: g.TicksPerSlot, NanosecondsPerSlot: uint64(g.PohParams.TickDuration) * g.TicksPerSlot, SlotsPerYear: 365.242199 * 24 * 60 * 60 / g.PohParams.TickDuration.Seconds() / float64(g.TicksPerSlot), Poh: g.PohParams, Rent: rent, Fees: g.Fees, Inflation: g.Inflation, EpochSchedule: g.EpochSchedule, Features: ProfileFeatures(), RecentBlockhashes: []Blockhash{{Hash: solana.Hash(hash).String()}}}
+	m := BankMetadata{Version: 1, Profile: profile.name, AgaveRevision: profile.source, GenesisHash: solana.Hash(hash).String(), BankHash: solana.Hash{}.String(), ParentBankHash: solana.Hash{}.String(), NextReplaySlot: 1, MaxTickHeight: g.TicksPerSlot, LastBlockhash: solana.Hash(hash).String(), BlockhashQueueMaxAge: 300, CreationTime: g.CreationTime.Unix(), TicksPerSlot: g.TicksPerSlot, NanosecondsPerSlot: uint64(g.PohParams.TickDuration) * g.TicksPerSlot, SlotsPerYear: 365.242199 * 24 * 60 * 60 / g.PohParams.TickDuration.Seconds() / float64(g.TicksPerSlot), Poh: g.PohParams, Rent: rent, Fees: g.Fees, Inflation: g.Inflation, EpochSchedule: g.EpochSchedule, Features: profile.features(), RecentBlockhashes: []Blockhash{{Hash: solana.Hash(hash).String()}}}
 	var votes []EpochVote
 	var total, maxStake uint64
 	for _, v := range c.Validators {

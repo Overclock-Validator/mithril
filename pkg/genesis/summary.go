@@ -9,5 +9,5 @@ func marshalSummary(g *Genesis, c Config, m BankMetadata) ([]byte, error) {
 		GenesisHash   string       `json:"genesis_hash"`
 		Config        Config       `json:"resolved_config"`
 		InitialBank   BankMetadata `json:"completed_initial_bank"`
-	}{Profile, AgaveRevision, m.GenesisHash, c, m}, "", "  ")
+	}{m.Profile, m.AgaveRevision, m.GenesisHash, c, m}, "", "  ")
 }

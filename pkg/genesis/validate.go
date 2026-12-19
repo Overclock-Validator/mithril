@@ -19,9 +19,13 @@ func ValidateProfile(ctx context.Context, g *Genesis) (Config, error) {
 	if g == nil {
 		return c, fmt.Errorf("nil genesis")
 	}
-	c.Profile = Profile
+	profile, err := profileOf(g)
+	if err != nil {
+		return c, err
+	}
+	c.Profile = profile.name
 	c.CreationTime = g.CreationTime.UTC().Format(time.RFC3339)
-	fixed, err := fixedProfile()
+	fixed, err := profile.base()
 	if err != nil {
 		return c, err
 	}
@@ -109,7 +113,7 @@ func ValidateProfile(ctx context.Context, g *Genesis) (Config, error) {
 		return c, err
 	}
 	if !bytes.Equal(actual, want) {
-		return c, fmt.Errorf("genesis does not match the exact %s profile or canonical initial account states", Profile)
+		return c, fmt.Errorf("genesis does not match the exact %s profile or canonical initial account states", profile.name)
 	}
 	return resolved, nil
 }
