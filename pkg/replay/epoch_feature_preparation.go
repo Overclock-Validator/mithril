@@ -13,7 +13,7 @@ import (
 // migrations may already have run provisionally; on a fork the legacy Rent
 // cache may still describe the abandoned sibling. Both must start from the
 // selected parent, and the child receives each migration's lamport delta once.
-func prepareEpochBoundaryFeatureScan(ctx *ReplayCtx, parentCapitalization, parentSlot uint64, parentSysvars *sealevel.BankSysvars, source sealevel.AccountReader) error {
+func prepareEpochBoundaryFeatureScan(ctx *ReplayCtx, parentCapitalization, parentSlot uint64, parentSysvars *sealevel.BankSysvars, bank *epochBoundaryBank) error {
 	if ctx == nil {
 		return fmt.Errorf("epoch feature preparation requires a replay context")
 	}
@@ -28,11 +28,11 @@ func prepareEpochBoundaryFeatureScan(ctx *ReplayCtx, parentCapitalization, paren
 			return fmt.Errorf("epoch feature parent %d has no Rent sysvar", parentSlot)
 		}
 	} else {
-		if source == nil {
+		if bank.db == nil {
 			return fmt.Errorf("epoch feature parent %d has no sysvar source", parentSlot)
 		}
 		var err error
-		rentAccount, err = source.GetAccount(parentSlot, sealevel.SysvarRentAddr)
+		rentAccount, err = bank.GetAccount(parentSlot, sealevel.SysvarRentAddr)
 		if err != nil || rentAccount == nil {
 			return fmt.Errorf("load epoch feature parent %d Rent: %v", parentSlot, err)
 		}
@@ -43,7 +43,6 @@ func prepareEpochBoundaryFeatureScan(ctx *ReplayCtx, parentCapitalization, paren
 		return fmt.Errorf("decode epoch feature parent %d Rent: %w", parentSlot, err)
 	}
 	ctx.Capitalization = parentCapitalization
-	sealevel.SysvarCache.Rent.Sysvar = &rent
-	sealevel.SysvarCache.Rent.Acct = rentAccount
+	bank.setRent(&rent, rentAccount)
 	return nil
 }

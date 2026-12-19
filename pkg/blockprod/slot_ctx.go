@@ -31,7 +31,8 @@ type ParentContext struct {
 	LatestEvictedBlockhash     [32]byte
 	EpochRewardsActive         bool
 	EpochRewardPlan            *rewards.PartitionedRewardPlan
-	PrevNumSigs                uint64 // signatures processed in the parent bank; fee-governor input only
+	Runtime                    *replay.ReplayCtx // immutable; needed to open the next epoch
+	PrevNumSigs                uint64            // signatures processed in the parent bank; fee-governor input only
 	PrevFeeGovernor            *sealevel.FeeRateGovernor
 	AcctsLtHash                *lthash.LtHash
 	Features                   *features.Features

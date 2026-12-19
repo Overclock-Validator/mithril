@@ -135,7 +135,7 @@ func TestEpochCapturedStakeScanAndRewardsMatchRepeatedAccountScans(t *testing.T)
 	f := &features.Features{}
 	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 54_000}
 	legacy := legacyBoundaryScan(t, db, 100, history)
-	captured, spool := captureStakesForEpochBoundary(db, 100, 33, 34, history, schedule, f)
+	captured, spool := captureStakesForEpochBoundary(replayEpochBoundary(db), 100, 33, 34, history, schedule, f)
 	defer spool.Close()
 	require.Equal(t, legacy, captured)
 	for _, fullAlpenglow := range []bool{false, true} {
@@ -182,7 +182,7 @@ func BenchmarkEpochStakeScanReuse(b *testing.B) {
 				var source []rewards.StakeAccountStream
 				var closeSpool func() error
 				if capture {
-					_, spool := captureStakesForEpochBoundary(db, 100, 33, 34, history, schedule, f)
+					_, spool := captureStakesForEpochBoundary(replayEpochBoundary(db), 100, 33, 34, history, schedule, f)
 					source = []rewards.StakeAccountStream{spool.Stream}
 					closeSpool = spool.Close
 				} else {

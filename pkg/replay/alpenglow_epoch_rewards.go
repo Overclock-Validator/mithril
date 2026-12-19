@@ -13,7 +13,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
-	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/wincode"
 	"github.com/gagliardetto/solana-go"
 )
@@ -63,7 +62,7 @@ func missingParentAccount(key solana.PublicKey) *accounts.Account {
 // RewardEpochDelegatedStakes::set. The account is part of consensus state, not
 // merely a replay cache: omitting it changes both capitalization and bank hash.
 func stageRewardEpochDelegatedStakes(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	readSlot, rewardedEpoch uint64,
 	admitted map[solana.PublicKey]uint64,
 	rewardEpochEffectiveStakes map[solana.PublicKey]uint64,
@@ -74,13 +73,13 @@ func stageRewardEpochDelegatedStakes(
 	if err != nil {
 		return nil, nil, err
 	}
-	rnt := sealevel.SysvarCache.Rent.Sysvar
+	rnt := bank.rent()
 	if rnt == nil {
 		return nil, nil, fmt.Errorf("rent sysvar unavailable while storing reward epoch delegated stakes")
 	}
 
 	key := RewardEpochDelegatedStakesAccountAddr(bankFeatures...)
-	parent, err := acctsDb.GetAccount(readSlot, key)
+	parent, err := bank.GetAccount(readSlot, key)
 	if err != nil {
 		if !errors.Is(err, accountsdb.ErrNoAccount) {
 			return nil, nil, fmt.Errorf("load reward epoch delegated stakes account: %w", err)
@@ -111,7 +110,7 @@ func stageRewardEpochDelegatedStakes(
 // later in the same bank, matching Agave's ordering (VAT before commission
 // payout, incinerator burn before bank freeze).
 func applyAlpenglowBoundaryVAT(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	readSlot, burnPerValidator uint64,
 	admitted map[solana.PublicKey]uint64,
 ) ([]*accounts.Account, []*accounts.Account, error) {
@@ -124,7 +123,7 @@ func applyAlpenglowBoundaryVAT(
 	parents := make([]*accounts.Account, 0, len(keys)+1)
 	var totalVAT uint64
 	for _, key := range keys {
-		parent, err := acctsDb.GetAccount(readSlot, key)
+		parent, err := bank.GetAccount(readSlot, key)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load VAT vote account %s: %w", key, err)
 		}
@@ -144,7 +143,7 @@ func applyAlpenglowBoundaryVAT(
 		}
 	}
 
-	incineratorParent, err := acctsDb.GetAccount(readSlot, a.IncineratorAddr)
+	incineratorParent, err := bank.GetAccount(readSlot, a.IncineratorAddr)
 	if err != nil {
 		if !errors.Is(err, accountsdb.ErrNoAccount) {
 			return nil, nil, fmt.Errorf("load incinerator for epoch VAT: %w", err)

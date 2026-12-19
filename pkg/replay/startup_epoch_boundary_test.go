@@ -138,7 +138,7 @@ func testStartupAcrossEpochBoundary(t *testing.T, mode string, offset uint64) {
 		Inflation: rewards.Inflation{Initial: 0.08, Terminal: 0.015, Taper: 0.15}}
 	dbg, err := NewDebugOptions(nil, nil, false)
 	require.NoError(t, err)
-	require.NotNil(t, handleEpochTransition(db, true, parent, replayCtx, schedule, f, blk, parentBankEpoch, nil, dbg))
+	require.NotNil(t, handleEpochTransition(replayEpochBoundary(db), true, parent, replayCtx, schedule, f, blk, parentBankEpoch, nil, dbg))
 	require.Equal(t, enteringStake, blk.TotalEpochStake)
 	require.Equal(t, enteringStake, blk.EpochStakesPerVoteAcct[voteKey])
 	require.Equal(t, parentStake, global.EpochTotalStake(enteringEpoch), "consensus must retain its own generation")

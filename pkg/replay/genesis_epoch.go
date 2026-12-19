@@ -196,7 +196,7 @@ func (s *GenesisReplay) prepareEpoch(ctx context.Context, block *b.Block, schedu
 		global.SetManageLeaderSchedule(false)
 		defer global.SetManageLeaderSchedule(managed)
 		s.leaders = nil
-		s.partitionedRewards = handleEpochTransition(s.db, true, s.tip, s.runtime, schedule, s.runtime.CurrentFeatures, block, previousEpoch, nil, nil)
+		s.partitionedRewards = handleEpochTransition(replayEpochBoundary(s.db), true, s.tip, s.runtime, schedule, s.runtime.CurrentFeatures, block, previousEpoch, nil, nil)
 		for _, e := range global.GetAllCachedEpochs() {
 			if e < firstRetainedGenesisStakes(block.Epoch) {
 				delete(s.epochs.Stakes, e)

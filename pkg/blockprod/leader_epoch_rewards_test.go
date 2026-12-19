@@ -31,24 +31,8 @@ func TestLeaderStartsDuringRewardDistributionWithExactPlan(t *testing.T) {
 	var err error
 	parent.EpochRewardPlan, err = rewards.NewPartitionedRewardPlan(t.TempDir(), 8, sysvar, nil)
 	require.NoError(t, err)
-	clock := sealevel.SysvarClock{Slot: parentSlot}
-	rent := sealevel.NewDefaultRentSysvar()
 	schedule := sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100, LeaderScheduleSlotOffset: 100}
-	hashes := sealevel.SysvarSlotHashes{{Slot: 7}}
-	recent := sealevel.SysvarRecentBlockhashes{{Blockhash: [32]byte{4}}}
-	history := sealevel.SysvarSlotHistory{Bits: sealevel.SlotHistoryBitvec{Bits: sealevel.SlotHistoryInner{BlocksLen: 1, Blocks: []uint64{1}}, Len: 64}, NextSlot: 9}
-	parent.BankSysvars, err = sealevel.NewBankSysvars(parentSlot,
-		&accounts.Account{Key: sealevel.SysvarClockAddr, Lamports: 1, Data: clock.MustMarshal()},
-		&accounts.Account{Key: sealevel.SysvarRentAddr, Lamports: 1, Data: rent.MustMarshal()},
-		leaderTestEpochScheduleAccount(t, schedule),
-		&accounts.Account{Key: sealevel.SysvarSlotHashesAddr, Lamports: 1, Data: hashes.MustMarshal()},
-		&accounts.Account{Key: sealevel.SysvarRecentBlockHashesAddr, Lamports: 1, Data: recent.MustMarshal()},
-		&accounts.Account{Key: sealevel.SysvarSlotHistoryAddr, Lamports: 1, Data: history.MustMarshal()},
-		&accounts.Account{Key: sealevel.SysvarStakeHistoryAddr, Lamports: 1, Data: make([]byte, 8)},
-		&accounts.Account{Key: sealevel.SysvarLastRestartSlotAddr, Lamports: 1, Data: make([]byte, 8)},
-		&accounts.Account{Key: sealevel.SysvarEpochRewardsAddr, Lamports: 1, Data: encoded.Bytes()},
-	)
-	require.NoError(t, err)
+	parent.BankSysvars = completeTestBankSysvars(t, parentSlot, schedule, encoded.Bytes())
 	broadcaster := &captureBroadcaster{}
 	loop := NewLeaderLoop(LeaderLoopConfig{
 		Identity: identityHolder(txfixture.PayerPrivateKey()), AccountsDb: &accountsdb.AccountsDb{},
@@ -66,4 +50,27 @@ func TestLeaderStartsDuringRewardDistributionWithExactPlan(t *testing.T) {
 	require.True(t, present)
 	require.True(t, unchanged.Active, "parent bank must remain immutable")
 	require.Positive(t, broadcaster.count())
+}
+
+// completeTestBankSysvars has every sysvar a leader's parent bank must have.
+func completeTestBankSysvars(t *testing.T, slot uint64, schedule sealevel.SysvarEpochSchedule, epochRewards []byte) *sealevel.BankSysvars {
+	t.Helper()
+	clock := sealevel.SysvarClock{Slot: slot}
+	rent := sealevel.NewDefaultRentSysvar()
+	hashes := sealevel.SysvarSlotHashes{{Slot: slot - 1}}
+	recent := sealevel.SysvarRecentBlockhashes{{Blockhash: [32]byte{4}}}
+	history := sealevel.SysvarSlotHistory{Bits: sealevel.SlotHistoryBitvec{Bits: sealevel.SlotHistoryInner{BlocksLen: 1, Blocks: []uint64{1}}, Len: 64}, NextSlot: slot + 1}
+	sysvars, err := sealevel.NewBankSysvars(slot,
+		&accounts.Account{Key: sealevel.SysvarClockAddr, Lamports: 1, Data: clock.MustMarshal()},
+		&accounts.Account{Key: sealevel.SysvarRentAddr, Lamports: 1, Data: rent.MustMarshal()},
+		leaderTestEpochScheduleAccount(t, schedule),
+		&accounts.Account{Key: sealevel.SysvarSlotHashesAddr, Lamports: 1, Data: hashes.MustMarshal()},
+		&accounts.Account{Key: sealevel.SysvarRecentBlockHashesAddr, Lamports: 1, Data: recent.MustMarshal()},
+		&accounts.Account{Key: sealevel.SysvarSlotHistoryAddr, Lamports: 1, Data: history.MustMarshal()},
+		&accounts.Account{Key: sealevel.SysvarStakeHistoryAddr, Lamports: 1, Data: make([]byte, 8)},
+		&accounts.Account{Key: sealevel.SysvarLastRestartSlotAddr, Lamports: 1, Data: make([]byte, 8)},
+		&accounts.Account{Key: sealevel.SysvarEpochRewardsAddr, Lamports: 1, Data: epochRewards},
+	)
+	require.NoError(t, err)
+	return sysvars
 }

@@ -177,7 +177,7 @@ func cloneRewardAccount(acct *accounts.Account) *accounts.Account {
 func (r *LeaderEpochRewards) validate(block *b.Block) error {
 	if r == nil {
 		if len(block.EpochUpdatedAccts) != 0 {
-			return fmt.Errorf("producer has no receipt for replay epoch account updates")
+			return fmt.Errorf("%w: producer has no receipt for replay epoch account updates", ErrLocalLeaderCommitMismatch)
 		}
 		return nil
 	}
@@ -185,11 +185,18 @@ func (r *LeaderEpochRewards) validate(block *b.Block) error {
 	wantUpdated, wantParents := coalesceEpochAccountUpdates(r.updated, r.parents)
 	gotUpdated, gotParents := coalesceEpochAccountUpdates(block.EpochUpdatedAccts, block.ParentEpochUpdatedAccts)
 	if len(wantUpdated) != len(gotUpdated) || len(wantParents) != len(gotParents) {
-		return fmt.Errorf("producer/replay epoch reward account counts differ")
+		return fmt.Errorf("%w: %d epoch accounts in the producer's bank, %d in replay's", ErrLocalLeaderCommitMismatch, len(wantUpdated), len(gotUpdated))
 	}
-	for i := range wantUpdated {
-		if !equalRewardAccount(wantUpdated[i], gotUpdated[i]) || !equalRewardAccount(wantParents[i], gotParents[i]) {
-			return fmt.Errorf("producer/replay epoch reward account %d differs", i)
+	// Commissions are paid in map order, so the two lists can be ordered
+	// differently. Each key appears once after coalescing.
+	index := make(map[solana.PublicKey]int, len(gotUpdated))
+	for i, acct := range gotUpdated {
+		index[acct.Key] = i
+	}
+	for i, want := range wantUpdated {
+		j, ok := index[want.Key]
+		if !ok || !equalRewardAccount(want, gotUpdated[j]) || !equalRewardAccount(wantParents[i], gotParents[j]) {
+			return fmt.Errorf("%w: epoch account %s differs", ErrLocalLeaderCommitMismatch, want.Key)
 		}
 	}
 	return nil

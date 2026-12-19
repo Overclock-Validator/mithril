@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
@@ -44,11 +45,16 @@ type GlobalCtx struct {
 	leaderSchedules            map[uint64]*leaderschedule.LeaderSchedule
 	calcUnixTimeForClockSysvar bool
 	manageLeaderSchedule       bool
-	pendingStakeMutex          sync.Mutex // Protects pendingNewStakePubkeys
-	voteCacheMutex             sync.RWMutex
-	slotsConfirmedMutex        sync.Mutex
-	leaderScheduleMutex        sync.RWMutex
-	mu                         sync.Mutex
+	// stakeIndexFileMutex is held while the stake index file is written, and
+	// shared while it is read into the cache. A leader scans stakes for its
+	// epoch boundary while replay's folds append to the file. Lock it before
+	// pendingStakeMutex.
+	stakeIndexFileMutex sync.RWMutex
+	pendingStakeMutex   sync.Mutex // Protects pendingNewStakePubkeys
+	voteCacheMutex      sync.RWMutex
+	slotsConfirmedMutex sync.Mutex
+	leaderScheduleMutex sync.RWMutex
+	mu                  sync.Mutex
 }
 
 var instance = GlobalCtx{epochStakes: epochstakes.NewEpochStakesCache()}
@@ -497,6 +503,10 @@ func FlushPendingStakePubkeys(accountsDbDir string) (int, error) {
 // Each pubkey is appended once per flush, retaining its latest available
 // location hint from an eligible slot. Returns the number of entries flushed.
 func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, committed ...solana.PublicKey) (int, error) {
+	// Entries leave RAM before they reach the file. A scan that read the file
+	// in between would miss them, and cache what it read.
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
 	instance.pendingStakeMutex.Lock()
 	var pending []accountsdb.StakeIndexEntry
 	seen := make(map[solana.PublicKey]int, len(committed))
@@ -537,7 +547,7 @@ func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, commi
 	instance.cachedStakeEntries = nil // file is changing, invalidate cache
 	instance.pendingStakeMutex.Unlock()
 
-	// Append to index file (don't hold lock during I/O)
+	// Append to index file (don't hold pendingStakeMutex during I/O)
 	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
 	f, err := os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
@@ -617,6 +627,8 @@ const compactThreshold = 1000
 // Only triggers when at least compactThreshold entries have been appended since last compaction.
 // Should be called at epoch boundary when the cache is already populated.
 func CompactStakePubkeyIndex(accountsDbDir string) error {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
 	instance.pendingStakeMutex.Lock()
 	flushed := instance.entriesFlushedSinceCompact
 	cached := instance.cachedStakeEntries
@@ -657,6 +669,10 @@ func LoadStakePubkeyIndex(accountsDbDir string) ([]accountsdb.StakeIndexEntry, e
 		return cached, nil
 	}
 	instance.pendingStakeMutex.Unlock()
+
+	// Held until the result is cached, so the cache never predates an append.
+	instance.stakeIndexFileMutex.RLock()
+	defer instance.stakeIndexFileMutex.RUnlock()
 
 	indexPath := filepath.Join(accountsDbDir, StakePubkeyIndexFileName)
 	data, err := os.ReadFile(indexPath)
@@ -750,6 +766,11 @@ func loadStakePubkeyIndexCurrent(data []byte) ([]accountsdb.StakeIndexEntry, err
 	return entries, nil
 }
 
+// StakeAccountReader resolves an account as of one bank.
+type StakeAccountReader interface {
+	GetAccount(slot uint64, pubkey solana.PublicKey) (*accounts.Account, error)
+}
+
 // StreamStakeAccounts iterates all stake accounts from the pubkey index,
 // calling fn for each valid delegation. Returns count of processed accounts.
 // This streams directly from AccountsDB without building a full stake cache.
@@ -759,8 +780,21 @@ func StreamStakeAccounts(
 	slot uint64,
 	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved uint64),
 ) (int, error) {
+	return StreamStakeAccountsFrom(filepath.Join(acctsDb.AcctsDir, ".."), acctsDb, slot, fn)
+}
+
+// StreamStakeAccountsFrom is StreamStakeAccounts with the accounts read through
+// reader, which may hold newer versions than AccountsDB does.
+func StreamStakeAccountsFrom(
+	acctsDbDir string,
+	reader StakeAccountReader,
+	slot uint64,
+	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved uint64),
+) (int, error) {
+	// Taken before the file is read: a fold moves entries from here to the file,
+	// and one that does so in between is then seen twice rather than never.
+	pending := PendingStakeEntriesSnapshot()
 	// Load stake entries from index file (already sorted by FileId, Offset)
-	acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 	stakeEntries, err := LoadStakePubkeyIndex(acctsDbDir)
 	if err != nil {
 		return 0, fmt.Errorf("loading stake pubkey index: %w", err)
@@ -770,7 +804,7 @@ func StreamStakeAccounts(
 	// scan must union them in for completeness at epoch boundaries. File
 	// entries win on duplicates — they carry location hints; the entry is just
 	// a pointer, the delegation itself is read from the account.
-	if pending := PendingStakeEntriesSnapshot(); len(pending) > 0 {
+	if len(pending) > 0 {
 		inFile := make(map[solana.PublicKey]struct{}, len(stakeEntries))
 		for _, e := range stakeEntries {
 			inFile[e.Pubkey] = struct{}{}
@@ -811,7 +845,7 @@ func StreamStakeAccounts(
 
 		for _, entry := range batch {
 			// Read stake account from AccountsDB
-			stakeAcct, err := acctsDb.GetAccount(slot, entry.Pubkey)
+			stakeAcct, err := reader.GetAccount(slot, entry.Pubkey)
 			if err != nil {
 				getAccountErrors.Add(1)
 				continue // Account not found or closed

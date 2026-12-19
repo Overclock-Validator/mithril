@@ -36,7 +36,7 @@ const (
 
 var errParentNotReady = errors.New("parent not ready")
 var errProductionStartCutoffElapsed = errors.New("production start cutoff elapsed")
-var errEpochTransitionProductionUnsupported = errors.New("leader production across an epoch transition is not supported")
+var errEpochTransitionProductionUnsupported = errors.New("cannot produce the first block of this epoch")
 var errEpochRewardsProductionUnsupported = errors.New("leader production during partitioned epoch rewards is not supported")
 
 const (
@@ -141,6 +141,9 @@ type LeaderLoop struct {
 	missedScanNext          uint64
 	missedScanStarted       bool
 	productionWindow        leaderProductionWindow
+	epochBoundary           *epochBoundaryJob // the newest computation, finished or not
+	epochBoundaryJobs       sync.WaitGroup
+	epochBoundaryDone       chan struct{}
 }
 
 type leaderProductionWindow struct {
@@ -235,6 +238,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		gateTPU:               cfg.GateTPU && cfg.Hooks != nil,
 		finishedLeaderSlots:   make(map[uint64]struct{}),
 		pendingFailures:       make(map[uint64]leaderSlotFailure),
+		epochBoundaryDone:     make(chan struct{}, 1),
 	}
 }
 
@@ -276,10 +280,13 @@ func (l *LeaderLoop) Run(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			l.finishActiveSlot()
+			l.stopEpochBoundary()
 			return
 		case scheduledAt := <-ticker.C:
 			l.tickScheduled(scheduledAt)
 		case <-released:
+			l.tick()
+		case <-l.epochBoundaryDone:
 			l.tick()
 		case <-deadlineC:
 			l.tick()
@@ -781,6 +788,7 @@ func (l *LeaderLoop) failProductionWindowLocked(slot uint64, reason, detail stri
 }
 
 func (l *LeaderLoop) failProductionWindowWithTerminalLocked(slot uint64, terminal, cause, detail string) {
+	l.cancelEpochBoundaryLocked()
 	if !l.productionWindow.active {
 		l.recordLeaderSlotOutcomeWithTerminalLocked(slot, leaderOutcomeMissed, cause, terminal, cause, detail)
 		return
@@ -1418,9 +1426,6 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 	if slot > 0 && parentCtx.ParentBankhash == (solana.Hash{}) {
 		return fmt.Errorf("%w: parent bankhash missing for slot %d", errParentNotReady, parentSlot)
 	}
-	if slot > 0 && epochSchedule != nil && epochSchedule.GetEpoch(parentSlot) != epochSchedule.GetEpoch(slot) {
-		return fmt.Errorf("%w: parent block is slot %d", errEpochTransitionProductionUnsupported, parentSlot)
-	}
 	if parentCtx.EpochRewardsActive && parentCtx.EpochRewardPlan == nil {
 		return errEpochRewardsProductionUnsupported
 	}
@@ -1466,6 +1471,13 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 
 	parentChainedRoot := parentCtx.ParentChainedMerkleRoot
 
+	var boundary *replay.LeaderEpochBoundary
+	if slot > 0 && epochSchedule != nil && epochSchedule.GetEpoch(parentSlot) != epochSchedule.GetEpoch(slot) {
+		if boundary, err = l.epochBoundaryLocked(slot, parentCtx); err != nil {
+			return err
+		}
+	}
+
 	// The whole slot is produced and signed under the identity it opened with.
 	leaderKey := l.identity.Current()
 	session := turbine.NewBroadcastSession(turbine.BroadcastSessionConfig{
@@ -1484,6 +1496,11 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		return fmt.Errorf("new leader slot ctx: %w", err)
 	}
 	var epochRewards *replay.LeaderEpochRewards
+	if boundary != nil {
+		if epochRewards, err = boundary.Apply(slotCtx); err != nil {
+			return fmt.Errorf("%w: %v", errEpochTransitionProductionUnsupported, err)
+		}
+	}
 	if l.accountsDb != nil && epochSchedule != nil {
 		prepBlock := &b.Block{
 			Slot:                   slot,
@@ -1496,9 +1513,12 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 			EpochStakesPerVoteAcct: slotCtx.VoteAccts,
 			TotalEpochStake:        slotCtx.TotalEpochStake,
 		}
-		epochRewards, err = replay.PrepareLeaderEpochRewards(slotCtx, prepBlock, parentCtx.EpochRewardPlan)
-		if err != nil {
-			return fmt.Errorf("%w: %v", errEpochRewardsProductionUnsupported, err)
+		// An epoch's first block starts the distribution and pays nothing yet.
+		if boundary == nil {
+			epochRewards, err = replay.PrepareLeaderEpochRewards(slotCtx, prepBlock, parentCtx.EpochRewardPlan)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errEpochRewardsProductionUnsupported, err)
+			}
 		}
 		if err := replay.PrepareLeaderSlotSysvars(slotCtx, prepBlock, l.alpenglowClock); err != nil {
 			return fmt.Errorf("prepare leader sysvars: %w", err)
@@ -1564,6 +1584,7 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 	l.activeSlot = slot
 	l.activeBank = bank
 	l.activeEpochRewards = epochRewards
+	l.epochBoundary = nil
 	l.activeSess = session
 	l.activeSink = sink
 	l.activeParentID = parentID

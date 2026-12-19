@@ -198,7 +198,7 @@ func TestStageEpochInflationAccountRollsStateAndCapitalization(t *testing.T) {
 	startingCapitalization := replayCtx.Capitalization
 
 	updated, capturedParent, err := stageEpochInflationAccount(
-		db, 10, 11, replayCtx, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 54000}, f,
+		replayEpochBoundary(db), 10, 11, replayCtx, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 54000}, f,
 		115, startingCapitalization, 5_000_000,
 	)
 	require.NoError(t, err)

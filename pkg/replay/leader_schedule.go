@@ -163,7 +163,7 @@ func RebuildVoteCacheFromAccountsDB(
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
 ) error {
-	return rebuildVoteCacheFromAccountsDB(acctsDb, slot, voteAcctStakes, maxConcurrency, nil)
+	return rebuildVoteCacheFromAccountsDB(replayEpochBoundary(acctsDb), slot, voteAcctStakes, maxConcurrency, nil)
 }
 
 type rebuiltVoteAccountMeta struct {
@@ -174,14 +174,14 @@ type rebuiltVoteAccountMeta struct {
 }
 
 func rebuildVoteCacheFromAccountsDBWithMetadata(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	slot uint64,
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
 ) (map[solana.PublicKey]rebuiltVoteAccountMeta, error) {
 	metadata := make(map[solana.PublicKey]rebuiltVoteAccountMeta, len(voteAcctStakes))
 	var metadataMu sync.Mutex
-	err := rebuildVoteCacheFromAccountsDB(acctsDb, slot, voteAcctStakes, maxConcurrency, func(pk solana.PublicKey, acct *accounts.Account) {
+	err := rebuildVoteCacheFromAccountsDB(bank, slot, voteAcctStakes, maxConcurrency, func(pk solana.PublicKey, acct *accounts.Account) {
 		metadataMu.Lock()
 		metadata[pk] = rebuiltVoteAccountMeta{
 			Lamports:   acct.Lamports,
@@ -195,7 +195,7 @@ func rebuildVoteCacheFromAccountsDBWithMetadata(
 }
 
 func rebuildVoteCacheFromAccountsDB(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	slot uint64,
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
@@ -249,9 +249,9 @@ func rebuildVoteCacheFromAccountsDB(
 		})
 
 		// Read vote account from AccountsDB
-		voteAcct, err := acctsDb.GetAccount(slot, item.pk)
+		voteAcct, err := bank.GetAccount(slot, item.pk)
 		if err != nil {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			missingCount.Add(1)
 			missingStake.Add(item.stake)
 			errorsMu.Lock()
@@ -274,7 +274,7 @@ func rebuildVoteCacheFromAccountsDB(
 		// can then be recreated under another owner with arbitrary data.
 		// Agave never treats such an account as a vote account; never decode it.
 		if !isLiveVoteAccount(voteAcct) {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			missingCount.Add(1)
 			missingStake.Add(item.stake)
 			errorsMu.Lock()
@@ -293,7 +293,7 @@ func rebuildVoteCacheFromAccountsDB(
 		// Unmarshal vote state
 		versionedVoteState, err := sealevel.UnmarshalVersionedVoteState(voteAcct.Data)
 		if err != nil {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			unmarshalErrCount.Add(1)
 			unmarshalErrStake.Add(item.stake)
 			errorsMu.Lock()
@@ -316,7 +316,7 @@ func rebuildVoteCacheFromAccountsDB(
 		nodePk := versionedVoteState.NodePubkey()
 		var zeroPk solana.PublicKey
 		if nodePk == zeroPk {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			zeroNodePkCount.Add(1)
 			zeroNodePkStake.Add(item.stake)
 			errorsMu.Lock()
@@ -335,7 +335,7 @@ func rebuildVoteCacheFromAccountsDB(
 		}
 
 		// Update VoteCache
-		global.PutVoteCacheItem(item.pk, versionedVoteState)
+		bank.putVote(item.pk, versionedVoteState)
 		if onLoaded != nil {
 			onLoaded(item.pk, voteAcct)
 		}

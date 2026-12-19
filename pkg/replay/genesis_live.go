@@ -101,5 +101,5 @@ func openStartParentBank(acctsDb *accountsdb.AccountsDb, resume *ResumeState, pe
 			return nil, err
 		}
 	}
-	return restoredParentSlotCtx(rs, tail.rootBankSysvars, tail, acctsDb, persisted, fork.epoch, ctx)
+	return restoredParentSlotCtx(rs, tail.rootBankSysvars, tail, acctsDb, persisted, fork.epoch, &tail.rootForkState.ctx)
 }

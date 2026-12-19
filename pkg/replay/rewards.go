@@ -16,7 +16,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/fees"
-	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
@@ -477,7 +476,7 @@ func newEpochRewardsForDistribution(block *block.Block, totalRewards uint64, res
 	}, nil
 }
 
-func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, slotCtx *sealevel.SlotCtx, stakeHistory *sealevel.SysvarStakeHistory, epochCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, block *block.Block, f *features.Features, epoch uint64, slot uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, mode rewards.RewardCalculationMode, stagedEpochAccts []*accounts.Account, stakeSources ...rewards.StakeAccountStream) (*rewards.PartitionedRewardDistributionInfo, []*accounts.Account, []*accounts.Account, uint64) {
+func beginPartitionedEpochRewardsDistribution(bank *epochBoundaryBank, slotCtx *sealevel.SlotCtx, stakeHistory *sealevel.SysvarStakeHistory, epochCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, block *block.Block, f *features.Features, epoch uint64, slot uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, mode rewards.RewardCalculationMode, stagedEpochAccts []*accounts.Account, stakeSources ...rewards.StakeAccountStream) (*rewards.PartitionedRewardDistributionInfo, []*accounts.Account, []*accounts.Account, uint64) {
 	partitionedRewardsInfo := rewards.DeterminePartitionedStakingRewardsInfo(epochSchedule, &epochCtx.Inflation, epochCtx.Capitalization, epoch, epoch-1, slot, epochCtx.SlotsPerYear, f)
 	totalRewards, err := partitionedRewardsBudget(
 		slotCtx, epochSchedule, f, epoch-1, partitionedRewardsInfo.TotalStakingRewards,
@@ -491,9 +490,10 @@ func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, sl
 	partitionedRewardsInfo.TotalStakingRewards = totalRewards
 
 	newWarmupCooldownRateEpoch := newWarmupCooldownRateEpoch(epochSchedule, f)
-	voteCacheSnapshot := global.VoteCacheSnapshot()
+	acctsDb := bank.db
+	voteCacheSnapshot := bank.votes()
 	if f.IsActive(features.ValidatorAdmissionTicket) {
-		admitted := global.EpochStakes(epochSchedule.LeaderScheduleEpoch(block.Slot))
+		admitted := bank.stakes(epochSchedule.LeaderScheduleEpoch(block.Slot))
 		for votePubkey := range voteCacheSnapshot {
 			if _, ok := admitted[votePubkey]; !ok {
 				delete(voteCacheSnapshot, votePubkey)
@@ -501,6 +501,7 @@ func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, sl
 		}
 	}
 
+	mode.EpochStakes = bank.epochStakesSnapshot
 	pointValue := rewards.PointValue{Rewards: totalRewards, Points: wide.Uint128{}}
 	streamResult, streamErr := rewards.CalculateRewardsStreaming(
 		acctsDb, slot, stakeHistory, newWarmupCooldownRateEpoch,
@@ -560,8 +561,7 @@ func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, sl
 	newEpochRewards.MustMarshalWithEncoder(encoder)
 	copy(epochRewardsAcct.Data, writer.Bytes())
 
-	sealevel.SysvarCache.EpochRewards.Acct = epochRewardsAcct
-	sealevel.SysvarCache.EpochRewards.Sysvar = &newEpochRewards
+	bank.setEpochRewards(&newEpochRewards, epochRewardsAcct)
 
 	updatedAccts = append(updatedAccts, epochRewardsAcct.Clone())
 	epochCtx.Capitalization += voteRewardsDistributed

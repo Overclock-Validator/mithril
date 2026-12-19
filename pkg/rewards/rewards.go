@@ -562,7 +562,11 @@ func minimumStakeDelegation(slotCtx *sealevel.SlotCtx) uint64 {
 func buildDelayedCommissionVoteStateCache(
 	distributionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions,
 	rewardedEpoch uint64,
+	epochStakes func(epoch uint64) (epochstakes.Snapshot, bool),
 ) (map[solana.PublicKey]*sealevel.VoteStateVersions, error) {
+	if epochStakes == nil {
+		epochStakes = global.EpochStakesSnapshot
+	}
 	if len(distributionVoteStates) == 0 {
 		return nil, nil
 	}
@@ -571,8 +575,8 @@ func buildDelayedCommissionVoteStateCache(
 	// partitioned_epoch_rewards/calculation.rs:737-754 use epoch-stakes keys
 	// E then E+1 when rewarding E. These capture commissions at the starts of
 	// E-1 and E respectively. The persisted snapshots also survive restarts.
-	older, _ := global.EpochStakesSnapshot(rewardedEpoch)
-	newer, _ := global.EpochStakesSnapshot(rewardedEpoch + 1)
+	older, _ := epochStakes(rewardedEpoch)
+	newer, _ := epochStakes(rewardedEpoch + 1)
 	commissionVoteStates := make(map[solana.PublicKey]*sealevel.VoteStateVersions, len(distributionVoteStates))
 	for votePubkey, current := range distributionVoteStates {
 		commissionVoteStates[votePubkey] = current
@@ -630,6 +634,8 @@ type CalculatedStakeRewards struct {
 type RewardCalculationMode struct {
 	FullAlpenglow              bool
 	RewardEpochDelegatedStakes map[solana.PublicKey]uint64
+	// EpochStakes looks up the bank's epoch stakes; nil uses the process-wide ones.
+	EpochStakes func(epoch uint64) (epochstakes.Snapshot, bool)
 }
 
 func CalculateStakeRewardsForAcct(pubkey solana.PublicKey, stakePointsResult *CalculatedStakePoints, delegation *sealevel.Delegation, voteState *sealevel.VoteStateVersions, rewardedEpoch uint64, pointValue PointValue, newRateActivationEpoch *uint64) *CalculatedStakeRewards {
@@ -1130,7 +1136,7 @@ func CalculateRewardsStreaming(
 	pv := PointValue{Rewards: pointValue.Rewards, Points: totalPoints}
 	var commissionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions
 	if f.IsActive(features.DelayCommissionUpdates) {
-		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch)
+		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch, mode.EpochStakes)
 		if err != nil {
 			CleanupPointsSpoolFile(pointsPath)
 			return nil, err

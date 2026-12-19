@@ -171,7 +171,7 @@ func newEpochInflationState(
 // changes capitalization, and both its old and new versions participate in the
 // boundary bank hash/LtHash calculation.
 func stageEpochInflationAccount(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	readSlot, storeSlot uint64,
 	replayCtx *ReplayCtx,
 	epochSchedule *sealevel.SysvarEpochSchedule,
@@ -179,7 +179,7 @@ func stageEpochInflationAccount(
 	newEpoch, epochStartCapitalization, additionalValidatorRewards uint64,
 ) (*accounts.Account, *accounts.Account, error) {
 	key := VoteRewardAccountAddr(f)
-	parent, err := acctsDb.GetAccount(readSlot, key)
+	parent, err := bank.GetAccount(readSlot, key)
 	if err != nil {
 		if !errors.Is(err, accountsdb.ErrNoAccount) {
 			return nil, nil, fmt.Errorf("load vote reward account at slot %d: %w", readSlot, err)
@@ -208,7 +208,7 @@ func stageEpochInflationAccount(
 		Prev:    prev,
 	})
 
-	rnt := sealevel.SysvarCache.Rent.Sysvar
+	rnt := bank.rent()
 	if rnt == nil {
 		return nil, nil, fmt.Errorf("rent sysvar unavailable while storing vote reward account")
 	}

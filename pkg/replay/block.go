@@ -2190,12 +2190,12 @@ func ReplayBlocks(
 	}
 	isFirstSlotInEpoch := epochSchedule.FirstSlotInEpoch(startEpoch) == startSlot
 	if isFirstSlotInEpoch {
-		if err := prepareEpochBoundaryFeatureScan(replayCtx, initialParentCapitalization, expectedStatusRoot, nil, acctsDb); err != nil {
+		if err := prepareEpochBoundaryFeatureScan(replayCtx, initialParentCapitalization, expectedStatusRoot, nil, replayEpochBoundary(acctsDb)); err != nil {
 			result.Error = err
 			return result
 		}
 	}
-	replayCtx.CurrentFeatures, featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = scanAndEnableFeatures(acctsDb, replayCtx, startSlot, isFirstSlotInEpoch)
+	replayCtx.CurrentFeatures, featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = scanAndEnableFeatures(replayEpochBoundary(acctsDb), replayCtx, startSlot, isFirstSlotInEpoch)
 	if err := validateAlpenglowRuntimeFeatureSet(replayCtx.CurrentFeatures, startSlot); err != nil {
 		result.Error = err
 		return result
@@ -2426,7 +2426,7 @@ func ReplayBlocks(
 		}
 		promoter.stop()
 	}()
-	if mithrilState.IsGenesisLive() && epochSchedule.GetEpoch(startSlot) == currentEpoch {
+	if mithrilState.IsGenesisLive() {
 		identity := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // genesis: both zero
 		if resumeState != nil {
 			identity.AlpenglowBlockID, identity.HasAlpenglowBlockID = resumeState.ParentAlpenglowBlockID, resumeState.HasParentAlpenglowBlockID
@@ -2439,7 +2439,13 @@ func ReplayBlocks(
 			return result
 		}
 		if lastSlotCtx != nil {
-			UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), identity, ChainTipBankMetadata{}, unrootedTailState)
+			// When the first block opens an epoch, startup has already applied
+			// that epoch's features to replayCtx. The boundary applies them to
+			// the parent's values, which the root anchor holds.
+			unrootedTailState.rootForkState.restore(replayCtx)
+			featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = nil, nil
+			tipRuntime := *replayCtx
+			UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), identity, ChainTipBankMetadata{BlockHeight: unrootedTailState.rootContext.BlockHeight, Runtime: &tipRuntime}, unrootedTailState)
 			mlog.Log.Infof("replay starts with bank %s at slot %d", base58.Encode(lastSlotCtx.FinalBankhash), lastSlotCtx.Slot)
 		}
 	}
@@ -2567,6 +2573,35 @@ func ReplayBlocks(
 			return
 		}
 		applyPromotionBookkeeping(res.job.through, rootedCtx)
+	}
+
+	// unrootedBoundary is an epoch boundary computed on a parent that is not
+	// durable yet. commitEpochStakes runs for it once the parent is final, and
+	// before the fold that makes it durable: a crash between the two must not
+	// leave a store that starts in the new epoch without its stakes.
+	var unrootedBoundary *computedEpochBoundary
+	commitEpochStakes := func(boundary *computedEpochBoundary) (err error) {
+		// Persist the computed epoch stakes here: the state file is otherwise
+		// written only on graceful shutdown, so a hard crash any time after
+		// the boundary would resume in the new epoch with no stakes for it,
+		// forcing a snapshot re-bootstrap. Once per epoch; atomic tmp+rename.
+		if all := serializeAllEpochStakes(); len(all) > 0 {
+			if mithrilState.ComputedEpochStakes == nil {
+				mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
+			}
+			for e, b := range all {
+				mithrilState.ComputedEpochStakes[e] = string(b)
+			}
+			if err = mithrilState.Save(acctsDbPath); err != nil {
+				mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", boundary.epoch, err)
+			}
+		}
+		// Alpenglow: install both the newly entered epoch and the future
+		// leader-schedule epoch prepared at this boundary.
+		if consensusEngine != nil {
+			installEpochTransitionAlpenglowValidatorSets(consensusEngine, boundary.epoch, boundary.scheduleEpoch)
+		}
+		return err
 	}
 
 	// foldRootedPrefix folds the rooted RAM prefix onto disk up to the SAFE
@@ -2712,6 +2747,12 @@ func ReplayBlocks(
 				promotionHolds++
 			}
 			return false
+		}
+		if unrootedBoundary != nil && promoteThrough >= unrootedBoundary.parentSlot {
+			if commitEpochStakes(unrootedBoundary) != nil {
+				return false // keep the fold back until the stakes are saved
+			}
+			unrootedBoundary = nil
 		}
 
 		if force {
@@ -3141,6 +3182,9 @@ func ReplayBlocks(
 			}
 		}
 
+		if unrootedBoundary != nil && sw.Slot <= unrootedBoundary.slot {
+			unrootedBoundary = nil
+		}
 		for slot := range alpenglowExecutedBlockIDs {
 			if slot >= sw.Slot {
 				delete(alpenglowExecutedBlockIDs, slot)
@@ -3753,12 +3797,29 @@ func ReplayBlocks(
 			if halted {
 				break
 			}
-			if err := requireDurableEpochBoundaryParent(block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot); err != nil {
-				result.Error = err
-				mlog.Log.Errorf("%v", err)
-				break
+			// The previous boundary's stakes become current now, whether or not
+			// finality has caught up with it.
+			if unrootedBoundary != nil {
+				commitEpochStakes(unrootedBoundary)
+				unrootedBoundary = nil
 			}
-			mlog.Log.FileOnlyf("epoch boundary: settled rooted parent %d into AccountsDB before epoch-wide scans", boundaryParentSlot)
+			boundaryBank := replayEpochBoundary(acctsDb)
+			parentDurable := true
+			if err := requireDurableEpochBoundaryParent(block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot); err != nil {
+				if lastSlotCtx == nil {
+					result.Error = err
+					mlog.Log.Errorf("%v", err)
+					break
+				}
+				// The parent's finality can depend on votes for this block, or
+				// arrive in a later block's footer, so waiting for it could
+				// wait forever. Read the parent through the unrooted tail.
+				parentDurable = false
+				boundaryBank.reader = unrootedTailState
+				mlog.Log.Infof("epoch boundary at slot %d: parent %d is not final yet (durable through %d); reading it from memory", block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot)
+			} else {
+				mlog.Log.FileOnlyf("epoch boundary: settled rooted parent %d into AccountsDB before epoch-wide scans", boundaryParentSlot)
+			}
 
 			mlog.Log.Infof("")
 			mlog.Log.Infof("=== Epoch Boundary ===")
@@ -3777,11 +3838,11 @@ func ReplayBlocks(
 					boundaryParentSysvars = unrootedTailState.rootBankSysvars
 				}
 			}
-			if err := prepareEpochBoundaryFeatureScan(replayCtx, parentCapitalization, boundaryParentSlot, boundaryParentSysvars, acctsDb); err != nil {
+			if err := prepareEpochBoundaryFeatureScan(replayCtx, parentCapitalization, boundaryParentSlot, boundaryParentSysvars, boundaryBank); err != nil {
 				result.Error = err
 				break
 			}
-			replayCtx.CurrentFeatures, newlyActivatedFeatures, parentNewlyActivatedFeatures = scanAndEnableFeatures(acctsDb, replayCtx, currentSlot, true)
+			replayCtx.CurrentFeatures, newlyActivatedFeatures, parentNewlyActivatedFeatures = scanAndEnableFeatures(boundaryBank, replayCtx, currentSlot, true)
 			applyAlpenglowRuntimeFeatureOverrides(replayCtx.CurrentFeatures, currentSlot)
 			partitionedEpochRewardsEnabled = replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochReward) || replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochRewardsSuperfeature)
 			boundaryParentCtx := lastSlotCtx
@@ -3789,7 +3850,7 @@ func ReplayBlocks(
 				boundaryParentCtx = epochBoundaryParentCtx(acctsDb, block, currentEpoch, replayCtx.CurrentFeatures)
 			}
 			global.WithVoteCacheJournalSlot(block.Slot, func() {
-				partitionedRewardsInfo = handleEpochTransition(acctsDb, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts)
+				partitionedRewardsInfo = handleEpochTransition(boundaryBank, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts)
 			})
 			rewardsCompletion = partitionedRewardsCompletion{}
 			currentEpoch = block.Epoch
@@ -3815,33 +3876,15 @@ func ReplayBlocks(
 					block.Slot, partitionedRewardsInfo.NumRewardPartitionsRemaining)
 			}
 
-			// Persist the freshly computed epoch stakes NOW: the state file is
-			// otherwise written only on graceful shutdown, so a hard crash any
-			// time after the boundary would resume at R+1 in the new epoch with
-			// no stakes for it — forcing a snapshot re-bootstrap and defeating
-			// the manifest-recovery design. Once per epoch; atomic tmp+rename.
-			if mithrilState != nil {
-				if all := serializeAllEpochStakes(); len(all) > 0 {
-					if mithrilState.ComputedEpochStakes == nil {
-						mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
-					}
-					for e, b := range all {
-						mithrilState.ComputedEpochStakes[e] = string(b)
-					}
-					if serr := mithrilState.Save(acctsDbPath); serr != nil {
-						mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", currentEpoch, serr)
-					}
-				}
-			}
-
-			// Alpenglow: install both the newly entered epoch and the future
-			// leader-schedule epoch prepared at this boundary.
-			if consensusEngine != nil {
-				installEpochTransitionAlpenglowValidatorSets(
-					consensusEngine,
-					currentEpoch,
-					epochSchedule.LeaderScheduleEpoch(block.Slot),
-				)
+			// A fork switch can still replace a parent that is not final, and
+			// with it these stakes. The state file and the validator sets
+			// cannot take them back, so they wait until it is durable. Until
+			// then a restart resumes before this block and computes it again.
+			computed := &computedEpochBoundary{slot: block.Slot, parentSlot: boundaryParentSlot, epoch: currentEpoch, scheduleEpoch: epochSchedule.LeaderScheduleEpoch(block.Slot)}
+			if parentDurable || computed.scheduleEpoch == computed.epoch {
+				commitEpochStakes(computed)
+			} else {
+				unrootedBoundary = computed
 			}
 
 			if len(newlyActivatedFeatures) != 0 {
@@ -3989,7 +4032,9 @@ func ReplayBlocks(
 			AlpenglowChainedMerkleRoot:    solana.Hash(block.AlpenglowLastChainedRoot),
 			HasAlpenglowChainedMerkleRoot: block.HasAlpenglowLastChainedRoot,
 		}
-		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, block.Features, statuses, identity, ChainTipBankMetadata{BlockHeight: block.BlockHeight, EpochRewardPlan: RewardPlanForDistribution(partitionedRewardsInfo)}, unrootedTailState)
+		tipRuntime := *replayCtx
+		tipRuntime.Capitalization -= lastSlotCtx.LamportsBurnt // replayCtx follows below
+		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, block.Features, statuses, identity, ChainTipBankMetadata{BlockHeight: block.BlockHeight, EpochRewardPlan: RewardPlanForDistribution(partitionedRewardsInfo), Runtime: &tipRuntime}, unrootedTailState)
 		if block.HasAlpenglowBlockID {
 			global.SetAlpenglowBlockID(block.Slot, solana.Hash(block.AlpenglowBlockID))
 		}
@@ -4103,11 +4148,12 @@ func ReplayBlocks(
 			metrics.GlobalBlockReplay.ResumeContext.AddTimingSince(resumeContextStart)
 		}
 
-		// Clear ManifestEpochStakes after first replayed slot past snapshot
-		// This frees memory and ensures we don't use stale manifest data on restart
-		if block.Slot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
+		// Drop ManifestEpochStakes once the store has moved past the snapshot.
+		// Until then a restart begins at the snapshot slot and needs them, and
+		// the state file can be saved before that.
+		if mithrilState.LastRootedSlot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
 			mithrilState.ClearManifestEpochStakes()
-			mlog.Log.Debugf("cleared manifest_epoch_stakes after replaying past snapshot slot")
+			mlog.Log.Debugf("cleared manifest_epoch_stakes after the store moved past the snapshot slot")
 		}
 
 		// Check for cancellation immediately after block completes.
@@ -4150,6 +4196,7 @@ func ReplayBlocks(
 
 			// Serialize all epoch stakes for persistence
 			result.ComputedEpochStakes = serializeAllEpochStakes()
+			unrootedBoundary.dropStakes(result.ComputedEpochStakes)
 
 			// Write state immediately via callback (eliminates timing window for hard kills)
 			if onCancelWriteState != nil {
@@ -4572,6 +4619,7 @@ func ReplayBlocks(
 
 	// Serialize all epoch stakes for persistence
 	result.ComputedEpochStakes = serializeAllEpochStakes()
+	unrootedBoundary.dropStakes(result.ComputedEpochStakes)
 
 	return result
 }

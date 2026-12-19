@@ -45,7 +45,7 @@ func TestSIMD0317RootedActivation(t *testing.T) {
 	// the same inactive parent. Only the durable child enables wire checks.
 	var writes []*accounts.Account
 	for range 2 {
-		active, modified, parents := scanAndEnableFeatures(db, &ReplayCtx{}, proofActivation, true)
+		active, modified, parents := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, proofActivation, true)
 		require.True(t, active.IsActive(features.EnforceCorrectProofSize))
 		require.Len(t, modified, 1)
 		require.Len(t, parents, 1)

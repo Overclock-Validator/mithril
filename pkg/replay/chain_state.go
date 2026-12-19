@@ -31,6 +31,7 @@ type ChainTipSnapshot struct {
 	LatestEvictedBlockhash        [32]byte
 	EpochRewardPlan               *rewards.PartitionedRewardPlan
 	EpochRewardsActive            bool
+	Runtime                       *ReplayCtx // immutable; an epoch's first block starts from it
 	BankSysvars                   *sealevel.BankSysvars
 	EpochStakes                   map[solana.PublicKey]uint64 // immutable for the published epoch
 	TotalEpochStake               uint64
@@ -47,6 +48,8 @@ type ChainTipSnapshot struct {
 type ChainTipBankMetadata struct {
 	EpochRewardPlan *rewards.PartitionedRewardPlan
 	BlockHeight     uint64
+	// Runtime is the bank's own copy of the epoch-level replay values.
+	Runtime *ReplayCtx
 }
 
 // ChainTipIdentity is the Alpenglow identity committed by the same replay
@@ -80,6 +83,7 @@ var (
 	chainTipLatestEvictedBlockhash        [32]byte
 	chainTipEpochRewardPlan               *rewards.PartitionedRewardPlan
 	chainTipEpochRewardsActive            bool
+	chainTipRuntime                       *ReplayCtx
 	chainTipBankSysvars                   *sealevel.BankSysvars
 	chainTipEpochStakes                   map[solana.PublicKey]uint64
 	chainTipTotalEpochStake               uint64
@@ -131,6 +135,7 @@ func clearChainTipParentLocked() {
 	chainTipLatestEvictedBlockhash = [32]byte{}
 	chainTipEpochRewardsActive = false
 	chainTipEpochRewardPlan = nil
+	chainTipRuntime = nil
 	chainTipBankSysvars = nil
 	chainTipEpochStakes = nil
 	chainTipTotalEpochStake = 0
@@ -205,6 +210,7 @@ func UpdateChainTipFromSlotCtxWithBankMetadata(slotCtx *sealevel.SlotCtx, f *fea
 	chainTipLastBlockhash = solana.Hash{}
 	chainTipBlockHeight = metadata.BlockHeight
 	chainTipEpochRewardPlan = metadata.EpochRewardPlan
+	chainTipRuntime = metadata.Runtime
 	chainTipLatestEvictedBlockhash = slotCtx.LatestEvictedBlockhash
 	chainTipBankSysvars = slotCtx.BankSysvars()
 	// VoteAccts is bank-owned epoch stake state. Replay replaces the map when
@@ -279,6 +285,7 @@ func ChainTipParentContext() ChainTipSnapshot {
 		LatestEvictedBlockhash:        chainTipLatestEvictedBlockhash,
 		EpochRewardsActive:            chainTipEpochRewardsActive,
 		EpochRewardPlan:               chainTipEpochRewardPlan,
+		Runtime:                       chainTipRuntime,
 		BankSysvars:                   chainTipBankSysvars,
 		EpochStakes:                   chainTipEpochStakes,
 		TotalEpochStake:               chainTipTotalEpochStake,

@@ -47,7 +47,7 @@ func TestEpochBoundaryStakesCompletesHistoryBeforeWarmupAndCooldown(t *testing.T
 			history := sealevel.SysvarStakeHistory{{Epoch: oldEpoch - 1, Entry: sealevel.StakeHistoryEntry{Effective: 2_000}}}
 			parentHistory := append(sealevel.SysvarStakeHistory(nil), history...)
 
-			got := scanStakesForEpochBoundary(db, parentSlot, oldEpoch, newEpoch, &history, schedule, f)
+			got := scanStakesForEpochBoundary(replayEpochBoundary(db), parentSlot, oldEpoch, newEpoch, &history, schedule, f)
 
 			// The completed epoch had 2,000 effective lamports, 1,000 warming
 			// and 1,000 cooling. Each transition gets its share of the epoch's
@@ -82,7 +82,7 @@ func TestEpochBoundaryStakesUsesEnteredEpochAcrossScheduleOffsets(t *testing.T) 
 			schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: slotsPerEpoch, LeaderScheduleSlotOffset: offset}
 			newEpoch := schedule.GetEpoch(boundarySlot)
 			history := sealevel.SysvarStakeHistory{{Epoch: newEpoch - 2, Entry: sealevel.StakeHistoryEntry{Effective: 2_000}}}
-			got := scanStakesForEpochBoundary(db, boundarySlot-1, newEpoch-1, newEpoch, &history, schedule, features.NewFeaturesDefault())
+			got := scanStakesForEpochBoundary(replayEpochBoundary(db), boundarySlot-1, newEpoch-1, newEpoch, &history, schedule, features.NewFeaturesDefault())
 
 			// This is the epoch-34 stake distribution even when saved for a
 			// leader schedule in epoch 35 or 36. Stake activated in epoch 34
@@ -95,7 +95,7 @@ func TestEpochBoundaryStakesUsesEnteredEpochAcrossScheduleOffsets(t *testing.T) 
 			global.ClearEpochStakes(leaderScheduleEpoch)
 			t.Cleanup(func() { global.ClearEpochStakes(leaderScheduleEpoch) })
 			b := &block.Block{Slot: boundarySlot}
-			updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch, b, db, boundarySlot-1, got, features.NewFeaturesDefault(), schedule)
+			updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch, b, replayEpochBoundary(db), boundarySlot-1, got, features.NewFeaturesDefault(), schedule)
 			require.Equal(t, got.EffectiveStakes, global.EpochStakes(leaderScheduleEpoch), "future schedules must use the newly entered epoch's distribution")
 			require.Equal(t, got.EffectiveStakes, b.EpochStakesPerVoteAcct)
 			require.Equal(t, got.TotalEffectiveStake, global.EpochTotalStake(leaderScheduleEpoch))
@@ -175,14 +175,14 @@ func TestEpochBoundaryRestoresCommissionInPreviouslyAttemptedGeneration(t *testi
 	old, _ := global.EpochStakesSnapshot(cacheEpoch)
 	scan := &BoundaryStakeScanResult{VoteAcctStakes: map[solana.PublicKey]uint64{key: 1000}, EffectiveStakes: map[solana.PublicKey]uint64{key: 1000}, TotalEffectiveStake: 1000}
 	b := &block.Block{Slot: slot}
-	updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, db, slot-1, scan, features.NewFeaturesDefault(), schedule)
+	updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, replayEpochBoundary(db), slot-1, scan, features.NewFeaturesDefault(), schedule)
 	got, _ := global.EpochStakesSnapshot(cacheEpoch)
 	require.Greater(t, got.Generation, old.Generation)
 	require.Equal(t, uint16(1234), *got.VoteAccounts[key].InflationRewardsCommissionBps)
 	require.Equal(t, old.Stakes, got.Stakes)
 	require.Equal(t, got.Stakes, b.EpochStakesPerVoteAcct)
 	// Once complete, this generation must stay immutable on another attempt.
-	updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, db, slot-1, scan, features.NewFeaturesDefault(), schedule)
+	updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, replayEpochBoundary(db), slot-1, scan, features.NewFeaturesDefault(), schedule)
 	again, _ := global.EpochStakesSnapshot(cacheEpoch)
 	require.Equal(t, got.Generation, again.Generation)
 }
@@ -215,7 +215,7 @@ func TestEpochBoundaryRebuildsCompleteButStaleCandidateStakes(t *testing.T) {
 	for _, persisted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("persisted_%v", persisted), func(t *testing.T) {
 			incompleteScan := &BoundaryStakeScanResult{VoteAcctStakes: map[solana.PublicKey]uint64{voter: baseStake}, EffectiveStakes: map[solana.PublicKey]uint64{voter: baseStake}, TotalEffectiveStake: baseStake}
-			updateEpochStakesAndRefreshVoteCache(cacheEpoch, &block.Block{Slot: slot}, db, slot-1, incompleteScan, f, schedule)
+			updateEpochStakesAndRefreshVoteCache(cacheEpoch, &block.Block{Slot: slot}, replayEpochBoundary(db), slot-1, incompleteScan, f, schedule)
 			stale, _ := global.EpochStakesSnapshot(cacheEpoch)
 			require.NotNil(t, stale.VoteAccounts[voter].InflationRewardsCommissionBps, "the stale candidate already has complete metadata")
 			if persisted {
@@ -227,10 +227,10 @@ func TestEpochBoundaryRebuildsCompleteButStaleCandidateStakes(t *testing.T) {
 			}
 
 			history := sealevel.SysvarStakeHistory{}
-			scan := scanStakesForEpochBoundary(db, slot-1, newEpoch-1, newEpoch, &history, schedule, f)
+			scan := scanStakesForEpochBoundary(replayEpochBoundary(db), slot-1, newEpoch-1, newEpoch, &history, schedule, f)
 			require.Equal(t, correctedStake, scan.TotalEffectiveStake)
 			b := &block.Block{Slot: slot, Epoch: newEpoch}
-			updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, db, slot-1, scan, f, schedule)
+			updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, replayEpochBoundary(db), slot-1, scan, f, schedule)
 			fresh, _ := global.EpochStakesSnapshot(cacheEpoch)
 			require.Equal(t, correctedStake, fresh.TotalStake)
 			require.Equal(t, correctedStake, fresh.Stakes[voter])
@@ -244,7 +244,7 @@ func TestEpochBoundaryRebuildsCompleteButStaleCandidateStakes(t *testing.T) {
 			require.NoError(t, seedEpochStakesForExecution(child, newEpoch))
 			require.Equal(t, correctedStake, child.TotalEpochStake)
 			require.Equal(t, correctedStake, child.EpochStakesPerVoteAcct[voter])
-			updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, db, slot-1, scan, f, schedule)
+			updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, replayEpochBoundary(db), slot-1, scan, f, schedule)
 			again, _ := global.EpochStakesSnapshot(cacheEpoch)
 			require.Equal(t, fresh.Generation, again.Generation, "an independently verified identical retry keeps its generation")
 		})

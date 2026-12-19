@@ -3038,6 +3038,7 @@ postBootstrap:
 					LatestEvictedBlockhash:     tip.LatestEvictedBlockhash,
 					EpochRewardsActive:         tip.EpochRewardsActive,
 					EpochRewardPlan:            tip.EpochRewardPlan,
+					Runtime:                    tip.Runtime,
 					PrevNumSigs:                tip.PrevNumSigs,
 					PrevFeeGovernor:            tip.PrevFeeGovernor,
 					AcctsLtHash:                tip.AcctsLtHash,

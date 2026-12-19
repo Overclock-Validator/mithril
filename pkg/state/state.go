@@ -687,7 +687,8 @@ func (s *MithrilState) HasResumeData() bool {
 }
 
 // ClearManifestEpochStakes removes the manifest epoch stakes after they're no longer needed.
-// This should be called after the first slot is replayed past the snapshot slot.
+// Call it only once the durable state is past the snapshot slot: a restart at the
+// snapshot slot reads them.
 func (s *MithrilState) ClearManifestEpochStakes() {
 	s.ManifestEpochStakes = nil
 }
