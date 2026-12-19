@@ -46,6 +46,16 @@ func initialReplayEpoch(
 	return epochSchedule.GetEpoch(startSlot)
 }
 
+// StartupStakesEpoch is the startEpoch LoadInitialEpochStakesCache needs. A
+// resume needs its parent's epoch: when the store ends on an epoch's last slot,
+// the next epoch may never have been computed, and replay computes it again.
+func StartupStakesEpoch(epochSchedule *sealevel.SysvarEpochSchedule, startSlot uint64, rs *ResumeState) uint64 {
+	if rs != nil {
+		return epochSchedule.GetEpoch(rs.ParentSlot)
+	}
+	return epochSchedule.GetEpoch(startSlot)
+}
+
 func DecodeRecentBlockhashes(entries []state.BlockhashEntry) sealevel.SysvarRecentBlockhashes {
 	result := make(sealevel.SysvarRecentBlockhashes, 0, len(entries))
 	dropped := 0

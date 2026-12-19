@@ -2759,7 +2759,7 @@ postBootstrap:
 	// receiver or broadcaster can make an admission decision. This is crucial
 	// on AccountsDB resume, where global epoch stakes are otherwise populated
 	// only inside ReplayBlocks after the network services have started.
-	replayStartEpoch := alpenglowEpochSchedule.GetEpoch(uint64(startSlot))
+	replayStartEpoch := replay.StartupStakesEpoch(alpenglowEpochSchedule, uint64(startSlot), resumeState)
 	snapshotEpoch := alpenglowEpochSchedule.GetEpoch(mithrilState.ManifestParentSlot)
 	if err := replay.LoadInitialEpochStakesCache(mithrilState, resumeState, replayStartEpoch, snapshotEpoch); err != nil {
 		klog.Fatalf("load Alpenglow epoch stakes before Votor startup: %v", err)

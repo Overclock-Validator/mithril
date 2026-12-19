@@ -2237,7 +2237,7 @@ func ReplayBlocks(
 	// Node startup invokes the same helper before opening Votor so this second
 	// call is an idempotent replay-side safety check, not a separate policy.
 	snapshotEpoch := epochSchedule.GetEpoch(mithrilState.ManifestParentSlot)
-	if err := LoadInitialEpochStakesCache(mithrilState, resumeState, startEpoch, snapshotEpoch); err != nil {
+	if err := LoadInitialEpochStakesCache(mithrilState, resumeState, StartupStakesEpoch(epochSchedule, startSlot, resumeState), snapshotEpoch); err != nil {
 		result.Error = err
 		return result
 	}
