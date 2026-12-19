@@ -13,12 +13,21 @@ import (
 // repairCatchupHeadInFlight checks ownership in pipeline order so an intake
 // transferring a block to the reorder buffer cannot make it appear lost. A
 // moved frontier also invalidates the monitor's earlier snapshot of the head.
-func (bs *BlockSource) repairCatchupHeadInFlight(waiting uint64) (bool, uint64) {
+func (bs *BlockSource) repairCatchupHeadInFlight(waiting uint64) bool {
 	pending := bs.liveDeliveryInFlight(waiting)
 	bs.reorderMu.Lock()
 	defer bs.reorderMu.Unlock()
 	return pending || bs.nextSlotToSend != waiting || bs.reorderBuffer[waiting] != nil ||
-		(bs.replayEmissionBlock != nil && bs.replayEmissionBlock.Slot == waiting), bs.lastEmittedBlockSlot
+		(bs.replayEmissionBlock != nil && bs.replayEmissionBlock.Slot == waiting)
+}
+
+// armHandoffForStagedHead covers a head that was staged before catchup became
+// active. Otherwise only another arriving block would arm its handoff, and a
+// network waiting for this node sends none.
+func (bs *BlockSource) armHandoffForStagedHead(waiting uint64) {
+	if bs.stagedLiveBlock(waiting) != nil {
+		bs.maybePrepareLiveHandoff()
+	}
 }
 
 // repairCatchupActive reports whether the repair-first catchup window is
@@ -578,7 +587,7 @@ func (bs *BlockSource) driveRepairCatchup(ctx context.Context, receiver *turbine
 			} else if time.Since(headCompletedAt) >= time.Second {
 				staged := bs.stagedLiveBlock(waiting)
 				pendingDelivery := receiver.BlockPendingDelivery(waiting)
-				emitterOwnsHead, emittedAnchor := bs.repairCatchupHeadInFlight(waiting)
+				emitterOwnsHead := bs.repairCatchupHeadInFlight(waiting)
 				switch {
 				case pendingDelivery || emitterOwnsHead:
 					// The receiver/ordered-emitter pipeline owns it. Under a
@@ -588,14 +597,7 @@ func (bs *BlockSource) driveRepairCatchup(ctx context.Context, receiver *turbine
 				case staged != nil:
 					if time.Since(lastStagedWarn) >= 30*time.Second {
 						lastStagedWarn = time.Now()
-						anchor := emittedAnchor
-						if anchor == 0 {
-							if lastExecuted := bs.lastExecutedSlot.Load(); lastExecuted != 0 {
-								anchor = lastExecuted
-							} else if bs.startSlot > 0 {
-								anchor = bs.startSlot - 1
-							}
-						}
+						_, anchor := bs.handoffFrontier()
 						mlog.Log.Warnf("repair catchup: head slot %d is ASSEMBLED and staged but not emitting — staged parent %d, runway anchor %d, handoff_slot %d, alpenglow_block_id %v; waiting on handoff arming",
 							waiting, staged.SourceParentSlot, anchor, bs.liveHandoffSlot.Load(), staged.HasAlpenglowBlockID)
 					}
@@ -663,6 +665,8 @@ func (bs *BlockSource) driveRepairCatchup(ctx context.Context, receiver *turbine
 		// emitter now.
 		if bs.liveHandoffSlot.Load() != 0 {
 			bs.drainStagedCatchupBlocks(waiting, waiting+repairCatchupLiveDeliverWindow)
+		} else {
+			bs.armHandoffForStagedHead(waiting)
 		}
 
 		// Repair-health heartbeat to the FILE log only: whether requests go

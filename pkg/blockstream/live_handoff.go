@@ -489,6 +489,37 @@ func (bs *BlockSource) enqueueLiveBlocks(blocks []*b.Block) {
 	}
 }
 
+// handoffFrontier returns the next slot to emit and the block its runway must
+// link to.
+func (bs *BlockSource) handoffFrontier() (waitingSlot, anchorSlot uint64) {
+	bs.reorderMu.Lock()
+	waitingSlot, anchorSlot = bs.nextSlotToSend, bs.lastEmittedBlockSlot
+	exact := bs.hasLastEmittedAlpenglowBlockID
+	bs.reorderMu.Unlock()
+	// With a known block ID, slot 0 is genesis and not "nothing emitted". The
+	// executed frontier below would move past it over skipped slots.
+	if anchorSlot != 0 || exact {
+		return waitingSlot, anchorSlot
+	}
+	// Resume-time anchor: nothing has emitted this process yet, but the
+	// runway's first block must parent-link to the resume block. This also
+	// chain-checks the repaired gap against our durable state.
+	if lastExecuted := bs.lastExecutedSlot.Load(); lastExecuted != 0 {
+		return waitingSlot, lastExecuted
+	}
+	// Fresh boot: replay has not executed ANYTHING this process yet, so both
+	// anchors above are zero — but startSlot IS the resume frontier, so the
+	// anchor is the slot before it. Without this, the runway can never
+	// connect (no block has SourceParentSlot == 0), the handoff can never
+	// arm, and on a shreds-only node — where the FIRST emission can only
+	// come from this very handoff — catchup deadlocks at boot with the head
+	// fully assembled and staged. Observed live on four consecutive runs.
+	if bs.startSlot > 0 {
+		anchorSlot = bs.startSlot - 1
+	}
+	return waitingSlot, anchorSlot
+}
+
 func (bs *BlockSource) maybePrepareLiveHandoff() {
 	if !bs.usesLiveShredStream() || (!bs.isNearTip.Load() && !bs.repairCatchupActive()) {
 		return
@@ -500,29 +531,7 @@ func (bs *BlockSource) maybePrepareLiveHandoff() {
 		return
 	}
 
-	bs.reorderMu.Lock()
-	waitingSlot := bs.nextSlotToSend
-	anchorSlot := bs.lastEmittedBlockSlot
-	bs.reorderMu.Unlock()
-
-	// Resume-time anchor: nothing has emitted this process yet, but the
-	// runway's first block must parent-link to the resume block. This also
-	// chain-checks the repaired gap against our durable state.
-	if anchorSlot == 0 {
-		if lastExecuted := bs.lastExecutedSlot.Load(); lastExecuted != 0 {
-			anchorSlot = lastExecuted
-		}
-	}
-	// Fresh boot: replay has not executed ANYTHING this process yet, so both
-	// anchors above are zero — but startSlot IS the resume frontier, so the
-	// anchor is the slot before it. Without this, the runway can never
-	// connect (no block has SourceParentSlot == 0), the handoff can never
-	// arm, and on a shreds-only node — where the FIRST emission can only
-	// come from this very handoff — catchup deadlocks at boot with the head
-	// fully assembled and staged. Observed live on four consecutive runs.
-	if anchorSlot == 0 && bs.startSlot > 0 {
-		anchorSlot = bs.startSlot - 1
-	}
+	waitingSlot, anchorSlot := bs.handoffFrontier()
 
 	// A large replay gap is the POINT of repair catchup; the gap check guards
 	// the ordinary near-tip handoff only.
