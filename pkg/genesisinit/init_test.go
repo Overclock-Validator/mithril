@@ -15,7 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func genesisFixture(t *testing.T) *genesis.Genesis {
+func genesisFixture(t *testing.T) *genesis.Genesis { return genesisFixtureFor(t, genesis.Profile) }
+
+func genesisFixtureFor(t *testing.T, profile string) *genesis.Genesis {
 	t.Helper()
 	key := func(n byte) string {
 		var k solana.PublicKey
@@ -24,7 +26,7 @@ func genesisFixture(t *testing.T) *genesis.Genesis {
 		}
 		return k.String()
 	}
-	g, _, err := genesis.Build(context.Background(), genesis.Config{Profile: genesis.Profile, CreationTime: "2026-01-01T00:00:00Z", Validators: []genesis.Validator{{Identity: key(1), VoteAccount: key(2), StakeAccount: key(3), BLSPublicKey: "a55384b86c60c0e2a13ffdf9087c94495455083acf06ff23d8e7416ee1df1cafccfaad802b527ade7dfe1b02a6bfd79a", IdentityLamports: 500_000_000_000, VoteLamports: 2_000_000_000, StakeLamports: 10_000_000_000}}})
+	g, _, err := genesis.Build(context.Background(), genesis.Config{Profile: profile, CreationTime: "2026-01-01T00:00:00Z", Validators: []genesis.Validator{{Identity: key(1), VoteAccount: key(2), StakeAccount: key(3), BLSPublicKey: "a55384b86c60c0e2a13ffdf9087c94495455083acf06ff23d8e7416ee1df1cafccfaad802b527ade7dfe1b02a6bfd79a", IdentityLamports: 500_000_000_000, VoteLamports: 2_000_000_000, StakeLamports: 10_000_000_000}}})
 	require.NoError(t, err)
 	return g
 }
