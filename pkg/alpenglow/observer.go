@@ -32,8 +32,11 @@ type ReplayBlockObservation struct {
 	Block      BlockID     `json:"block"`
 	ParentSlot uint64      `json:"parent_slot,omitempty"`
 	ParentHash solana.Hash `json:"parent_hash,omitempty"`
-	Source     string      `json:"source,omitempty"`
-	At         time.Time   `json:"at,omitempty"`
+	// GenesisParent says the block names genesis, (0, zero hash), as its
+	// parent. Otherwise a zero ParentSlot means the parent is unknown.
+	GenesisParent bool      `json:"genesis_parent,omitempty"`
+	Source        string    `json:"source,omitempty"`
+	At            time.Time `json:"at,omitempty"`
 }
 
 type ReplayResultObservation struct {

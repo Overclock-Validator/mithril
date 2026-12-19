@@ -534,9 +534,10 @@ func (e *AlpenglowObserverEngine) ObserveBlock(_ context.Context, obs BlockObser
 			ParentSlot: alpenglowParentSlot(obs.Block),
 			// ParentHash must stay in the alpenglow block-id domain (the tracker keys
 			// blocks by cert block-id); PoH hashes never match, so zero = unknown.
-			ParentHash: parentBlockIDOrZero(obs.Block),
-			Source:     obs.Source,
-			At:         obs.At,
+			ParentHash:    parentBlockIDOrZero(obs.Block),
+			GenesisParent: obs.Block.HasAlpenglowParentBlockID && alpenglowParentSlot(obs.Block) == 0,
+			Source:        obs.Source,
+			At:            obs.At,
 		}
 		if blockID.HasHash() {
 			e.observeChainReplayBlock(replayObs)

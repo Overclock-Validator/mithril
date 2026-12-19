@@ -1022,10 +1022,11 @@ func (bs *BlockSource) observeAlpenglowCandidateBlock(blk *b.Block) bool {
 			Slot: blk.Slot,
 			Hash: solana.Hash(blk.AlpenglowBlockID),
 		},
-		ParentSlot: parentSlot,
-		ParentHash: parentHash,
-		Source:     bs.liveShredStreamName(),
-		At:         time.Now(),
+		ParentSlot:    parentSlot,
+		ParentHash:    parentHash,
+		GenesisParent: blk.HasAlpenglowParentBlockID && parentSlot == 0,
+		Source:        bs.liveShredStreamName(),
+		At:            time.Now(),
 	})
 	return true
 }
