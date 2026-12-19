@@ -115,10 +115,13 @@ func (sh *SysvarStakeHistory) MustUnmarshalWithDecoder(decoder *bin.Decoder) {
 	}
 }
 
+// Get returns the epoch's entry, or nil. The entry belongs to the history; do
+// not change it. Epoch boundaries call this for every stake account, so it must
+// not copy the entries it passes over: each copy is a heap allocation.
 func (sh *SysvarStakeHistory) Get(epoch uint64) *StakeHistoryEntry {
-	for _, pair := range *sh {
-		if pair.Epoch == epoch {
-			return &pair.Entry
+	for i := range *sh {
+		if (*sh)[i].Epoch == epoch {
+			return &(*sh)[i].Entry
 		}
 	}
 	return nil
