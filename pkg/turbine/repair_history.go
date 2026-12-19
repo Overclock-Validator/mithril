@@ -164,6 +164,7 @@ func (h *RepairHistory) writeProduced(packets [][]byte) {
 	s := h.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var written uint64 // a batch holds one slot
 	for _, packet := range packets {
 		id, err := ShredIDFromPacket(packet)
 		if err != nil {
@@ -175,7 +176,13 @@ func (h *RepairHistory) writeProduced(packets [][]byte) {
 		}
 		if offset, ok := s.appendLocked(id.Slot, packet); ok {
 			s.indexAppendLocked(id.Slot, index, offset)
+			written = id.Slot
 		}
+	}
+	// The producer may be the only holder of its newest blocks, so a killed
+	// process must not take buffered shreds with it.
+	if sf := s.open[written]; sf != nil {
+		_ = sf.w.Flush()
 	}
 	h.pruneLocked()
 }

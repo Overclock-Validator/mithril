@@ -54,7 +54,12 @@ type VotingConfig struct {
 	Peers                     VotingPeerSource
 	SlotDuration              time.Duration
 	WaitToVoteSlot            uint64 // Inclusive minimum for new votes; authenticated history restoration is separate
-	ReadyToVote               func(slot uint64) bool
+	// ReplayVotesFromRoot restores every recorded vote after the durable root,
+	// instead of starting at the newest recorded ParentReady. A running network
+	// supplies the certificates in between; after a full stop only the
+	// validators' own votes can rebuild them.
+	ReplayVotesFromRoot bool
+	ReadyToVote         func(slot uint64) bool
 }
 
 // VotingStats exposes positive network evidence separately from local casting.
@@ -568,13 +573,13 @@ func (v *alpenglowVoter) handleConsensus(event alpenglow.ConsensusEvent) error {
 		_, err := v.tryFinal(event.Block)
 		return err
 	case alpenglow.ConsensusEventParentReady:
-		first := v.history.AddParentReady(event.Slot, event.Block)
+		v.history.AddParentReady(event.Slot, event.Block)
 		if err := v.checkPending(); err != nil {
 			return err
 		}
-		if first {
-			v.setTimeouts(event.Slot)
-		}
+		// Sets each window's timers once per process. The history may hold this
+		// boundary from an earlier run, whose timers are gone.
+		v.setTimeouts(event.Slot)
 	case alpenglow.ConsensusEventSafeToNotar:
 		if err := v.trySkipWindow(event.Slot); err != nil {
 			return err

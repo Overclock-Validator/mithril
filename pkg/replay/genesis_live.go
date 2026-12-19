@@ -58,29 +58,48 @@ func (g *GenesisReplayBootstrap) voteTimestamps() map[solana.PublicKey]sealevel.
 	return out
 }
 
-// openGenesisParentBank builds the executed-parent context for slot 0 before
-// the first block arrives. A snapshot start can wait for that block, because
-// another validator produces it. At genesis this node may be its leader, and
-// the leader needs a published parent first.
-func openGenesisParentBank(g *GenesisReplayBootstrap, acctsDb *accountsdb.AccountsDb, persisted *state.MithrilState, schedule *sealevel.SysvarEpochSchedule, tail *unrootedTail, rewardsEnabled bool, ctx *ReplayCtx) (*sealevel.SlotCtx, error) {
-	if g == nil || tail == nil {
-		return nil, fmt.Errorf("genesis start has no verified slot-0 bank")
-	}
-	if persisted.ManifestParentBankhash != g.metadata.BankHash {
-		return nil, fmt.Errorf("genesis start: state names bank %s, the genesis file builds %s", persisted.ManifestParentBankhash, g.metadata.BankHash)
-	}
-	first := &b.Block{Slot: 1, Epoch: schedule.GetEpoch(1)}
-	if err := configureInitialBlock(acctsDb, first, persisted, schedule); err != nil {
-		return nil, err
+// openStartParentBank builds the executed-parent context for the slot replay
+// starts after, before the first block arrives. A snapshot start can wait for
+// that block, because another validator produces it. In a network that starts at
+// genesis, or starts again after every node stopped, this node may be the next
+// leader, and a leader needs a published parent.
+//
+// It returns nil while epoch rewards are being paid out: the first block's own
+// setup decides whether such a start is possible.
+func openStartParentBank(acctsDb *accountsdb.AccountsDb, resume *ResumeState, persisted *state.MithrilState, schedule *sealevel.SysvarEpochSchedule, tail *unrootedTail, fork *replayForkState, ctx *ReplayCtx) (*sealevel.SlotCtx, error) {
+	genesis := startingGenesisParent(resume, persisted)
+	first := &b.Block{}
+	if resume != nil {
+		first.Slot = resume.ParentSlot + 1
+		first.Epoch = schedule.GetEpoch(first.Slot)
+		if err := configureInitialBlockFromResume(acctsDb, first, resume, persisted, schedule); err != nil {
+			return nil, err
+		}
+	} else {
+		if genesis == nil {
+			return nil, fmt.Errorf("rooted slot %d has neither a resume context nor a verified slot-0 bank", persisted.LastRootedSlot)
+		}
+		if persisted.ManifestParentBankhash != genesis.metadata.BankHash {
+			return nil, fmt.Errorf("state names genesis bank %s, the genesis file builds %s", persisted.ManifestParentBankhash, genesis.metadata.BankHash)
+		}
+		first.Slot, first.Epoch = 1, schedule.GetEpoch(1)
+		if err := configureInitialBlock(acctsDb, first, persisted, schedule); err != nil {
+			return nil, err
+		}
 	}
 	tail.initStakeTotals(acctsDb, configuredStakeTotals)
-	fork := captureReplayForkState(0, ctx, rewardsEnabled, nil, partitionedRewardsCompletion{}, 0, tail.rewardWindowSlots)
-	if err := seedInitialRootAnchor(tail, acctsDb, first, nil, persisted, fork); err != nil {
+	if err := seedInitialRootAnchor(tail, acctsDb, first, resume, persisted, fork); err != nil {
 		return nil, err
 	}
-	rs, err := ResumeStateFromRootedContext(tail.rootContext, nil)
-	if err != nil {
-		return nil, err
+	if rewards, ok := tail.rootBankSysvars.EpochRewards(); ok && rewards.Active {
+		return nil, nil
 	}
-	return restoredParentSlotCtx(rs, g.sysvars, tail, acctsDb, persisted, 0, ctx)
+	rs := resume
+	if rs == nil {
+		var err error
+		if rs, err = ResumeStateFromRootedContext(tail.rootContext, nil); err != nil {
+			return nil, err
+		}
+	}
+	return restoredParentSlotCtx(rs, tail.rootBankSysvars, tail, acctsDb, persisted, fork.epoch, ctx)
 }

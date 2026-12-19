@@ -2840,9 +2840,16 @@ postBootstrap:
 
 		epochSchedule := alpenglowEpochSchedule
 		global.SetWallClockSlotDuration(blockprod.AlpenglowSlotDuration)
-		wallClockSeed, err := uint64(0), error(nil)
+		// Without an RPC node, a genesis network's only clock at startup is how
+		// far this validator got. Later shreds and votes move it on.
+		var standalone *votingResume
+		var wallClockSeed uint64
 		if genesisStart != nil && len(rpcEndpoints) == 0 {
-			wallClockSeed = uint64(startSlot - 1)
+			standalone, err = genesisStart.votingResume(blockstorePath, validatorIdentity.PublicKey(), uint64(startSlot-1))
+			if err != nil {
+				klog.Fatalf("validator voting: %v", err)
+			}
+			wallClockSeed = standalone.lastSlot
 		} else {
 			wallClockSeed, err = queryWallClockSeedSlot(ctx, rpcEndpoints)
 		}
@@ -2852,10 +2859,15 @@ postBootstrap:
 		global.SeedWallClockSlot(wallClockSeed)
 		startupWallSlot := global.WallClockSlot()
 		waitToVoteSlot := effectiveWaitToVoteSlot(startupWallSlot, validatorWaitToVoteSlot)
-		if genesisStart != nil && startSlot == 1 {
-			// A network that has not started has no earlier vote of ours to
-			// contradict, and it cannot start unless its validators vote.
-			waitToVoteSlot = validatorWaitToVoteSlot
+		canSignLeaderSlot := consensusEngine.AlpenglowCanSignLeaderSlot
+		if standalone != nil {
+			if standalone.exactHistory {
+				waitToVoteSlot = validatorWaitToVoteSlot
+			}
+			canSignLeaderSlot = func(slot uint64) bool {
+				return slot >= standalone.leaderFrom && consensusEngine.AlpenglowCanSignLeaderSlot(slot)
+			}
+			go genesisStart.replayStoredBlocks(ctx, catchupShredSpoolDir(), turbineBindAddr, uint64(startSlot-1))
 		}
 		mlog.Log.Infof("ALPENGLOW voting startup watermark: wall_clock=%d configured_wait_to_vote=%d wait_to_vote=%d", startupWallSlot, validatorWaitToVoteSlot, waitToVoteSlot)
 
@@ -2945,6 +2957,7 @@ postBootstrap:
 			EpochForSlot:              epochSchedule.GetEpoch,
 			SlotDuration:              blockprod.AlpenglowSlotDuration,
 			WaitToVoteSlot:            waitToVoteSlot,
+			ReplayVotesFromRoot:       standalone != nil && standalone.exactHistory,
 			ReadyToVote: func(slot uint64) bool {
 				wallSlot := global.WallClockSlot()
 				if liveSlot, ok := consensusEngine.AlpenglowLiveSlot(); ok {
@@ -3041,12 +3054,18 @@ postBootstrap:
 				}
 			},
 			ProductionParent: consensusEngine.AlpenglowBlockProductionParent,
-			CanSignSlot:      consensusEngine.AlpenglowCanSignLeaderSlot,
+			CanSignSlot:      canSignLeaderSlot,
 			CurrentSlot: func() uint64 {
-				if slot, ok := consensusEngine.AlpenglowLiveSlot(); ok {
-					return slot
+				slot, ok := consensusEngine.AlpenglowLiveSlot()
+				if !ok {
+					slot = global.WallClockSlot()
 				}
-				return global.WallClockSlot()
+				if standalone != nil {
+					// The live slot follows other nodes' traffic, and there may
+					// be none. Our own blocks and votes move the network too.
+					slot = standalone.advance(max(slot, global.ReplayFrontier()+1), consensusEngine.AlpenglowBlockProductionParent)
+				}
+				return slot
 			},
 			LeaderForSlot: global.LeaderForSlot,
 			RewardCerts:   rewardPipeline,

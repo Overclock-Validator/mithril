@@ -2426,18 +2426,22 @@ func ReplayBlocks(
 		}
 		promoter.stop()
 	}()
-	if genesis := startingGenesisParent(resumeState, mithrilState); genesis != nil {
-		lastSlotCtx, err = openGenesisParentBank(genesis, acctsDb, mithrilState, epochSchedule, unrootedTailState, partitionedEpochRewardsEnabled, replayCtx)
+	if mithrilState.IsGenesisLive() && epochSchedule.GetEpoch(startSlot) == currentEpoch {
+		identity := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // genesis: both zero
+		if resumeState != nil {
+			identity.AlpenglowBlockID, identity.HasAlpenglowBlockID = resumeState.ParentAlpenglowBlockID, resumeState.HasParentAlpenglowBlockID
+			identity.AlpenglowChainedMerkleRoot, identity.HasAlpenglowChainedMerkleRoot = resumeState.ParentAlpenglowChainedMerkleRoot, resumeState.HasParentAlpenglowChainedMerkleRoot
+		}
+		fork := captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots)
+		lastSlotCtx, err = openStartParentBank(acctsDb, resumeState, mithrilState, epochSchedule, unrootedTailState, fork, replayCtx)
 		if err != nil {
-			result.Error = fmt.Errorf("open genesis bank: %w", err)
+			result.Error = fmt.Errorf("open start bank: %w", err)
 			return result
 		}
-		genesisID := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // both zero
-		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), genesisID, ChainTipBankMetadata{}, unrootedTailState)
-		mlog.Log.Infof("replay starts from genesis: slot 0 bank %s", mithrilState.ManifestParentBankhash)
-	} else if resumeState == nil && mithrilState.IsGenesisLive() {
-		result.Error = fmt.Errorf("live genesis store at rooted slot %d has neither a resume context nor a verified slot-0 bank", mithrilState.LastRootedSlot)
-		return result
+		if lastSlotCtx != nil {
+			UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), identity, ChainTipBankMetadata{}, unrootedTailState)
+			mlog.Log.Infof("replay starts with bank %s at slot %d", base58.Encode(lastSlotCtx.FinalBankhash), lastSlotCtx.Slot)
+		}
 	}
 	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, unrootedTailHaltCap)
 	// Any stake-index entries still pending from a previous in-process replay

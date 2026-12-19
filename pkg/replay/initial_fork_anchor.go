@@ -34,6 +34,8 @@ func initialParentBankSysvars(source sealevel.AccountReader, parentSlot uint64, 
 		}
 		acct = acct.Clone()
 		acct.Key = key
+		// Both lists live in fixed-size accounts, which a young network has not
+		// filled yet.
 		if resume != nil {
 			switch key {
 			case sealevel.SysvarClockAddr:
@@ -42,16 +44,16 @@ func initialParentBankSysvars(source sealevel.AccountReader, parentSlot uint64, 
 				}
 			case sealevel.SysvarRecentBlockHashesAddr:
 				if resume.RecentBlockhashes != nil {
-					acct.Data = resume.RecentBlockhashes.MustMarshal()
+					acct.Data = paddedSysvarData(resume.RecentBlockhashes.MustMarshal(), len(acct.Data))
 				}
 			case sealevel.SysvarSlotHashesAddr:
 				if resume.SlotHashes != nil {
-					acct.Data = resume.SlotHashes.MustMarshal()
+					acct.Data = paddedSysvarData(resume.SlotHashes.MustMarshal(), len(acct.Data))
 				}
 			}
 		} else if key == sealevel.SysvarRecentBlockHashesAddr && persisted != nil && len(persisted.ManifestRecentBlockhashes) > 0 {
 			queue := DecodeRecentBlockhashes(persisted.ManifestRecentBlockhashes)
-			acct.Data = queue.MustMarshal()
+			acct.Data = paddedSysvarData(queue.MustMarshal(), len(acct.Data))
 		}
 		owned = append(owned, acct)
 		return nil
