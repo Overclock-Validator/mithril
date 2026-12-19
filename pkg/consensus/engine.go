@@ -1577,6 +1577,25 @@ func (e *AlpenglowObserverEngine) AlpenglowBlockProductionParent(slot uint64) al
 	return parent
 }
 
+// AlpenglowFooterFinalCert returns the encoded finality certificate a leader
+// puts in its block footer, or nil when no block is finalized yet. It is how a
+// node that receives no votes learns what the validators finalized.
+func (e *AlpenglowObserverEngine) AlpenglowFooterFinalCert() []byte {
+	if e.safetyError() != nil {
+		return nil
+	}
+	final, notar, ok := e.ensurePool().HighestFinalCert()
+	if !ok {
+		return nil
+	}
+	raw, err := alpenglow.EncodeFinalCert(final, notar)
+	if err != nil {
+		mlog.Log.Warnf("ALPENGLOW: finality certificate for slot %d left out of the footer: %v", final.Slot, err)
+		return nil
+	}
+	return raw
+}
+
 // FlushAlpenglowRewardVotes makes the lazy verifier publish all valid plain
 // skip/notarize votes needed by the slot+8 reward footer.
 func (e *AlpenglowObserverEngine) FlushAlpenglowRewardVotes(slot uint64) {

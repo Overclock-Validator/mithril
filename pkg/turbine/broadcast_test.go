@@ -33,7 +33,7 @@ func TestBroadcastSessionHeaderAndFooter(t *testing.T) {
 		Broadcaster:             capture,
 	})
 	require.NoError(t, session.BroadcastHeader(parentBlockID))
-	require.NoError(t, session.BroadcastFooter(solana.Hash{0xcc}, 1234, nil, nil))
+	require.NoError(t, session.BroadcastFooter(solana.Hash{0xcc}, 1234, nil, nil, nil))
 	require.Greater(t, capture.len(), 0)
 
 	var firstData *Shred

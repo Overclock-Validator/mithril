@@ -123,7 +123,7 @@ func BenchmarkProducer50kMaxSize(b *testing.B) {
 				}
 				totalBatches++
 			}
-			if err := session.BroadcastFooter(solana.Hash{1}, 0, nil, nil); err != nil {
+			if err := session.BroadcastFooter(solana.Hash{1}, 0, nil, nil, nil); err != nil {
 				b.Fatal(err)
 			}
 			if err := session.BroadcastEndingTickLast(builder.CurrentEntryHash()); err != nil {

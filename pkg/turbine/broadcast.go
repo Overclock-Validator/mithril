@@ -164,11 +164,12 @@ func (s *BroadcastSession) BroadcastEndingTick(hash solana.Hash) error {
 	return s.BroadcastEndingTickLast(hash)
 }
 
-func (s *BroadcastSession) BroadcastFooter(bankHash solana.Hash, producerTimeNanos uint64, skipRewardCert, notarRewardCert []byte) error {
+func (s *BroadcastSession) BroadcastFooter(bankHash solana.Hash, producerTimeNanos uint64, finalCert, skipRewardCert, notarRewardCert []byte) error {
 	component := NewBlockFooter(BlockFooter{
 		BankHash:               bankHash,
 		BlockProducerTimeNanos: producerTimeNanos,
 		BlockUserAgent:         append([]byte(nil), s.userAgent...),
+		BlockFinalCert:         append([]byte(nil), finalCert...),
 		SkipRewardCert:         append([]byte(nil), skipRewardCert...),
 		NotarRewardCert:        append([]byte(nil), notarRewardCert...),
 	})

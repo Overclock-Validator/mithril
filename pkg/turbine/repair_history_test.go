@@ -40,7 +40,7 @@ func produceBlock(t *testing.T, slot, parentSlot uint64, parentID solana.Hash, h
 	if err := session.BroadcastEntryBatch(entries); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.BroadcastFooter(solana.Hash{3}, 1, nil, nil); err != nil {
+	if err := session.BroadcastFooter(solana.Hash{3}, 1, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := session.BroadcastEndingTickLast(solana.Hash{4}); err != nil {

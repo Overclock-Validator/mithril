@@ -69,7 +69,7 @@ func receiveFastEpochBlock(t *testing.T, ingress *genesisIngressFixture, expecte
 	if len(entries) > 1 {
 		require.NoError(t, sender.BroadcastEntryBatch(entries[:len(entries)-1]))
 	}
-	require.NoError(t, sender.BroadcastFooter(solana.MustHashFromBase58(expected.Frozen.BankHash), expected.ProducerTimeNanos, nil, nil))
+	require.NoError(t, sender.BroadcastFooter(solana.MustHashFromBase58(expected.Frozen.BankHash), expected.ProducerTimeNanos, nil, nil, nil))
 	ending, err := turbine.NewEntryBatch(entries[len(entries)-1:])
 	require.NoError(t, err)
 	require.NoError(t, sender.BroadcastComponent(ending, true))

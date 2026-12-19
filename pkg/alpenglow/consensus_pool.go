@@ -597,6 +597,29 @@ func (p *ConsensusPool) HighestParentReady() (uint64, BlockID, bool) {
 	return slot, parents[0], true
 }
 
+// HighestFinalCert returns the certificates that finalize the highest finalized
+// block: one fast certificate (notar nil), or a finalize and a notarize
+// certificate. A fast certificate is preferred when the pool has both.
+func (p *ConsensusPool) HighestFinalCert() (final Certificate, notar *Certificate, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var block BlockID
+	for candidate, certType := range p.finalized {
+		if certType != CertificateGenesis && (!ok || candidate.Slot > block.Slot) {
+			block, ok = candidate, true
+		}
+	}
+	if !ok {
+		return Certificate{}, nil, false
+	}
+	if fast, found := p.completed[CertificateKey{Type: CertificateFinalizeFast, Slot: block.Slot, BlockHash: block.Hash}]; found {
+		return fast, nil, true
+	}
+	final, hasFinal := p.completed[CertificateKey{Type: CertificateFinalize, Slot: block.Slot}]
+	notarize, hasNotar := p.completed[CertificateKey{Type: CertificateNotarize, Slot: block.Slot, BlockHash: block.Hash}]
+	return final, &notarize, hasFinal && hasNotar
+}
+
 // CertificatesAtOrAfter snapshots accepted certificates for standstill
 // refresh. Returned signatures/bitmaps are deep-copied so broadcast never
 // aliases pool state.

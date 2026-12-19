@@ -42,10 +42,9 @@ func TestGenesisLeaderParentException(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, hashes, 1)
 	require.Equal(t, next.ParentBankhash, hashes[0].Hash)
-	for _, name := range []string{"hash", "identity", "presence", "view", "slot", "unverified"} {
+	for _, name := range []string{"hash", "identity", "presence", "view", "unverified"} {
 		t.Run(name, func(t *testing.T) {
 			bad := parent
-			slot := uint64(1)
 			switch name {
 			case "hash":
 				bad.ParentBankhash[0] ^= 1
@@ -55,15 +54,16 @@ func TestGenesisLeaderParentException(t *testing.T) {
 				bad.HasParentBlockID = false
 			case "view":
 				bad.BankSysvars, _ = view.Derive(0)
-			case "slot":
-				slot = 2
 			case "unverified":
 				bad.GenesisParent = new(replay.GenesisReplayBootstrap)
 			}
-			_, err := NewLeaderSlotCtx(slot, 0, nil, bad, nil)
+			_, err := NewLeaderSlotCtx(1, 0, nil, bad, nil)
 			require.Error(t, err)
 		})
 	}
+	// Slots before the first block may be skipped.
+	_, err = NewLeaderSlotCtx(4, 0, nil, parent, nil)
+	require.NoError(t, err)
 	ordinary := parent
 	ordinary.GenesisParent = nil
 	ctx, err = NewLeaderSlotCtx(1, 0, nil, ordinary, nil)

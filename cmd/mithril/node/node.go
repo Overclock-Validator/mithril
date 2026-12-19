@@ -3069,6 +3069,7 @@ postBootstrap:
 			},
 			LeaderForSlot: global.LeaderForSlot,
 			RewardCerts:   rewardPipeline,
+			FinalCert:     consensusEngine.AlpenglowFooterFinalCert,
 			Hooks:         leaderHooks,
 			GateTPU:       leaderHooks != nil,
 			OnBlock: func(produced *block.Block) {

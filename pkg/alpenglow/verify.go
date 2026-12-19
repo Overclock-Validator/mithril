@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 
@@ -1294,6 +1295,43 @@ func decompressBLSSignature(compressed []byte) ([]byte, error) {
 	}
 	raw := point.RawBytes()
 	return raw[:], nil
+}
+
+// EncodeFinalCert is the inverse of FinalCertToCertificates: the block-footer
+// FinalCertificate bytes for a fast finalization (notar nil), or for a slow one
+// with the notarization that names its block.
+func EncodeFinalCert(final Certificate, notar *Certificate) ([]byte, error) {
+	block := final.BlockHash
+	if notar != nil {
+		block = notar.BlockHash
+	}
+	out := binary.LittleEndian.AppendUint64(nil, final.Slot)
+	out = append(out, block[:]...)
+	out, err := appendVotesAggregate(out, final)
+	if err != nil {
+		return nil, fmt.Errorf("final aggregate: %w", err)
+	}
+	if notar == nil {
+		return append(out, 0), nil
+	}
+	if out, err = appendVotesAggregate(append(out, 1), *notar); err != nil {
+		return nil, fmt.Errorf("notar aggregate: %w", err)
+	}
+	return out, nil
+}
+
+func appendVotesAggregate(out []byte, cert Certificate) ([]byte, error) {
+	if len(cert.Bitmap) > math.MaxUint16 {
+		return nil, fmt.Errorf("bitmap has %d bytes", len(cert.Bitmap))
+	}
+	var point bls12381.G2Affine
+	if _, err := point.SetBytes(cert.Signature); err != nil {
+		return nil, err
+	}
+	compressed := point.Bytes()
+	out = append(out, compressed[:]...)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(cert.Bitmap)))
+	return append(out, cert.Bitmap...), nil
 }
 
 // FinalCertToCertificates turns a block-footer FinalCertificate's aggregates into

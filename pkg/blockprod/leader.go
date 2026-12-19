@@ -101,6 +101,7 @@ type LeaderLoop struct {
 	shredVersion          uint16
 	userAgent             []byte
 	rewardCerts           RewardCertBuilder
+	finalCert             func() []byte
 	epochSchedule         *sealevel.SysvarEpochSchedule
 	alpenglowClock        bool
 	parentContext         func(uint64) ParentContext
@@ -131,6 +132,7 @@ type LeaderLoop struct {
 	activeSink              *ShredSink
 	parentCtx               ParentContext
 	activeParentID          solana.Hash
+	activeFinalCert         []byte // chosen when the slot opens, checked in the background
 	activeParentChainedRoot solana.Hash
 	activeParentGeneration  uint64
 	activeHoldStartedAt     time.Time
@@ -174,8 +176,10 @@ type LeaderLoopConfig struct {
 	// identity is supplied atomically by ParentContext.
 	ParentBlockID func(parentSlot uint64) (solana.Hash, bool)
 	RewardCerts   RewardCertBuilder
-	PollInterval  time.Duration
-	SlotDuration  time.Duration
+	// FinalCert returns the footer's finality certificate, or nil.
+	FinalCert    func() []byte
+	PollInterval time.Duration
+	SlotDuration time.Duration
 	// CompletionReserve is time retained for finalization and broadcast. Zero
 	// uses the 15ms default; tune from measured completion margins.
 	CompletionReserve time.Duration
@@ -221,6 +225,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		currentSlot:           cfg.CurrentSlot,
 		leaderForSlot:         cfg.LeaderForSlot,
 		rewardCerts:           cfg.RewardCerts,
+		finalCert:             cfg.FinalCert,
 		pollInterval:          cfg.PollInterval,
 		slotDuration:          cfg.SlotDuration,
 		completionReserve:     cfg.CompletionReserve,
@@ -892,6 +897,7 @@ func (l *LeaderLoop) releaseActiveSlotLocked() {
 	l.activeSink = nil
 	l.activeSlot = 0
 	l.activeParentID = solana.Hash{}
+	l.activeFinalCert = nil
 	l.activeParentChainedRoot = solana.Hash{}
 	l.activeParentGeneration = 0
 	l.activeHoldStartedAt = time.Time{}
@@ -1203,6 +1209,8 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 	l.activeEpochRewards.Attach(producedBlock)
 	producedBlock.SkipRewardCert = append([]byte(nil), footerRewards.Skip...)
 	producedBlock.NotarRewardCert = append([]byte(nil), footerRewards.Notar...)
+	producedBlock.BlockFinalCert = l.activeFinalCert
+	producedBlock.AlpenglowFinalCert = l.activeFinalCert
 	producedBlock.FooterProducerTimeNanos = producerTimeNanos
 	producedBlock.HasAlpenglowFooter = true
 	producedBlock.AlpenglowShredVersion = l.shredVersion
@@ -1275,7 +1283,7 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 	}
 	defer releasePublication()
 	phaseStartedAt = time.Now()
-	if err := l.activeSess.BroadcastFooter(footerBankhash, producerTimeNanos, footerRewards.Skip, footerRewards.Notar); err != nil {
+	if err := l.activeSess.BroadcastFooter(footerBankhash, producerTimeNanos, producedBlock.BlockFinalCert, footerRewards.Skip, footerRewards.Notar); err != nil {
 		releasePublication()
 		l.failProductionWindowLocked(slot, leaderReasonFooterBroadcastFailed, err.Error())
 		l.abortActiveSlotLocked(leaderReasonFooterBroadcastFailed)
@@ -1559,6 +1567,10 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 	l.activeSess = session
 	l.activeSink = sink
 	l.activeParentID = parentID
+	if l.finalCert != nil {
+		l.activeFinalCert = l.finalCert()
+		replay.PrefetchLeaderFinalCert(slot, l.activeFinalCert, epochSchedule, l.shredVersion)
+	}
 	l.activeParentChainedRoot = parentChainedRoot
 	l.activeParentGeneration = parentCtx.ReplayGeneration
 	if l.hooks != nil {

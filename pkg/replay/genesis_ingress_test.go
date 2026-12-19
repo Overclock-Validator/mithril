@@ -241,7 +241,7 @@ func (f *genesisIngressFixture) receive(t *testing.T, fixture replayOracleBlock,
 	components := []turbine.BlockComponent{turbine.NewBlockHeader(fixture.ParentSlot, f.parentID), body, turbine.NewBlockFooter(footer), ending}
 	require.NoError(t, session.BroadcastHeader(f.parentID))
 	require.NoError(t, session.BroadcastEntryBatch(body.EntryBatch))
-	require.NoError(t, session.BroadcastFooter(bankHash, fixture.ProducerTimeNanos, nil, nil))
+	require.NoError(t, session.BroadcastFooter(bankHash, fixture.ProducerTimeNanos, nil, nil, nil))
 	// Preserve the pinned sleep-mode oracle's num_hashes=0 ending tick. The
 	// native producer's convenience method emits a num_hashes=1 tick instead.
 	require.NoError(t, session.BroadcastComponent(ending, true))
