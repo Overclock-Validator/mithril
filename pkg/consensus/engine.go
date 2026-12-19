@@ -1166,7 +1166,7 @@ func (e *AlpenglowObserverEngine) drainPendingSafeToNotarLocked() error {
 		e.observedReplayMu.Lock()
 		parent, executed := e.executedReplayBlocks[block]
 		e.observedReplayMu.Unlock()
-		if !executed || !parent.HasHash() || e.ensureChain().IsObjectivelyInvalidBlock(parent) ||
+		if !executed || !parent.IsParentID() || e.ensureChain().IsObjectivelyInvalidBlock(parent) ||
 			!e.ensurePool().HasNotarFallbackOrStronger(parent) {
 			e.ensurePool().RequeuePendingSafeToNotar(block)
 			continue

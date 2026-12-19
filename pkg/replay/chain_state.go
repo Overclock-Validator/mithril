@@ -37,6 +37,9 @@ type ChainTipSnapshot struct {
 	NanosecondClockAccount        *accounts.Account
 	HasNanosecondClockAccount     bool
 	UnrootedRead                  sealevel.AccountReader
+	// GenesisParent is set only while the tip is the verified slot-0 bank.
+	GenesisParent  *GenesisReplayBootstrap
+	VoteTimestamps map[solana.PublicKey]sealevel.BlockTimestamp // set with GenesisParent
 }
 
 // ChainTipBankMetadata contains replay-bank scalars that are not carried by
@@ -282,6 +285,10 @@ func ChainTipParentContext() ChainTipSnapshot {
 		HasNanosecondClockAccount:     chainTipHasNanosecondClockAccount,
 		UnrootedRead:                  chainTipUnrootedRead,
 		TransactionStatuses:           chainTipTransactionStatuses,
+	}
+	if genesis := liveGenesisParentFor(chainTipBankSysvars); genesis != nil {
+		ctx.GenesisParent = genesis
+		ctx.VoteTimestamps = genesis.voteTimestamps()
 	}
 	if chainTipAcctsLtHash != nil {
 		ctx.AcctsLtHash = chainTipAcctsLtHash.Clone()

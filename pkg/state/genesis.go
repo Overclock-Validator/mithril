@@ -33,14 +33,47 @@ func (s *MithrilState) HasGenesisRoot() bool {
 	return s != nil && (s.StateSchemaVersion == GenesisStateSchemaVersion || s.StateSchemaVersion == GenesisReplayStateSchemaVersion) && s.Origin == "genesis" && s.Genesis != nil
 }
 
+// IsGenesisLive reports a genesis store that `mithril run` advances.
+func (s *MithrilState) IsGenesisLive() bool {
+	return s != nil && s.StateSchemaVersion == GenesisLiveStateSchemaVersion && s.Origin == "genesis" && s.Genesis != nil
+}
+
 // HasDurableRoot distinguishes genesis's real slot-zero root from no watermark.
 func (s *MithrilState) HasDurableRoot() bool {
-	return s != nil && (s.HasGenesisRoot() || s.LastRootedSlot > 0)
+	return s != nil && (s.HasGenesisRoot() || s.IsGenesisLive() || s.LastRootedSlot > 0)
 }
 func (s *MithrilState) ValidateGenesisOrigin() error {
 	if !s.HasGenesisRoot() || s.Genesis.Version != 1 || s.Genesis.StorageFormat != GenesisStorageFormat || s.Genesis.RootSlot != 0 || s.Genesis.NextReplaySlot != 1 || s.SnapshotSlot != 0 || s.FullSnapshot != nil || s.IncrSnapshot != nil || s.LastSlot != 0 || s.LastRootedSlot != 0 {
 		return fmt.Errorf("unsupported or malformed genesis-origin state")
 	}
+	return s.validateGenesisHashes()
+}
+
+// ValidateGenesisLive checks the parts of a live genesis state that never
+// change. Its replay position is validated like any other rooted store's.
+func (s *MithrilState) ValidateGenesisLive() error {
+	if !s.IsGenesisLive() || s.Genesis.Version != 1 || s.Genesis.StorageFormat != GenesisStorageFormat || s.Genesis.RootSlot != 0 || s.Genesis.NextReplaySlot != 1 ||
+		s.SnapshotSlot != 0 || s.FullSnapshot != nil || s.IncrSnapshot != nil ||
+		s.ManifestParentSlot != 0 || s.ManifestParentBankhash != s.Genesis.BankHash {
+		return fmt.Errorf("unsupported or malformed live genesis state")
+	}
+	return s.validateGenesisHashes()
+}
+
+// ValidateGenesisLiveArtifacts checks the files a live genesis store needs on
+// every start. The accounts have moved on from slot 0, so only the genesis
+// itself and its metadata are compared with the state.
+func (s *MithrilState) ValidateGenesisLiveArtifacts(root string) error {
+	if err := s.ValidateGenesisLive(); err != nil {
+		return err
+	}
+	if err := requireArtifacts(root, "mithril_db", "bankhash_db", "accounts", "largest_file_id"); err != nil {
+		return err
+	}
+	return s.validateGenesisFiles(root)
+}
+
+func (s *MithrilState) validateGenesisHashes() error {
 	for _, value := range []string{s.GenesisHash, s.Genesis.BankHash} {
 		b, err := base58.Decode(value)
 		if err != nil || len(b) != 32 || bytes.Equal(b, make([]byte, 32)) {
@@ -100,6 +133,20 @@ func (s *MithrilState) ValidateGenesisSidecars(root string) error {
 			return fmt.Errorf("invalid genesis artifact %s", name)
 		}
 	}
+	if err := s.validateGenesisFiles(root); err != nil {
+		return err
+	}
+	if _, err := accountsdb.ValidateLargestFileID(root); err != nil {
+		return err
+	}
+	if _, err := accountsdb.ReadBootstrapHighFileID(root); err != nil {
+		return err
+	}
+	_, err := accountsdb.ValidateStakePubkeyIndex(filepath.Join(root, "stake_pubkeys.idx"))
+	return err
+}
+
+func (s *MithrilState) validateGenesisFiles(root string) error {
 	metadata, err := os.ReadFile(filepath.Join(root, GenesisBankFileName))
 	if err != nil {
 		return err
@@ -123,28 +170,29 @@ func (s *MithrilState) ValidateGenesisSidecars(root string) error {
 	if base58.Encode(bankhash) != s.Genesis.BankHash {
 		return fmt.Errorf("genesis bank_hash mismatch")
 	}
-	if _, err = accountsdb.ValidateLargestFileID(root); err != nil {
-		return err
-	}
-	if _, err = accountsdb.ReadBootstrapHighFileID(root); err != nil {
-		return err
-	}
-	_, err = accountsdb.ValidateStakePubkeyIndex(filepath.Join(root, "stake_pubkeys.idx"))
-	return err
+	return nil
 }
 
-// RejectGenesisLaunch runs before startup can clean a database or choose RPC.
-// An interrupted bootstrap is also protected, even without its ready marker.
-func RejectGenesisLaunch(root string) error {
+// GenesisLaunch says what `mithril run` finds in an AccountsDB directory.
+type GenesisLaunch int
+
+const (
+	NoGenesisStore    GenesisLaunch = iota
+	GenesisStoreReady               // completed by `mithril genesis init`, never run
+	GenesisStoreLive                // already taken over by `mithril run`
+)
+
+// InspectGenesisLaunch runs before startup can clean a database or choose RPC.
+// An interrupted initialization, an offline replay store and a state written by
+// a newer binary are errors, so none of them is mistaken for an absent database.
+func InspectGenesisLaunch(root string) (GenesisLaunch, error) {
 	if root == "" {
-		return nil
+		return NoGenesisStore, nil
 	}
-	for _, name := range []string{GenesisInitializingFileName, GenesisBankFileName} {
-		if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
-			return fmt.Errorf("genesis-origin AccountsDB detected: live genesis startup is not implemented; database preserved")
-		} else if !os.IsNotExist(err) {
-			return err
-		}
+	if _, err := os.Lstat(filepath.Join(root, GenesisInitializingFileName)); err == nil {
+		return NoGenesisStore, fmt.Errorf("genesis-origin AccountsDB detected: `mithril genesis init` did not finish; database preserved")
+	} else if !os.IsNotExist(err) {
+		return NoGenesisStore, err
 	}
 	s, err := LoadState(root)
 	if err != nil {
@@ -152,19 +200,42 @@ func RejectGenesisLaunch(root string) error {
 		// recognized genesis or newer schema must never reach that cleanup path.
 		raw, readErr := os.ReadFile(filepath.Join(root, StateFileName))
 		if readErr != nil {
-			return readErr
+			return NoGenesisStore, readErr
 		}
 		var header struct {
 			Version uint32 `json:"state_schema_version"`
 			Origin  string `json:"origin"`
 		}
 		if json.Unmarshal(raw, &header) == nil && (header.Version > CurrentStateSchemaVersion || header.Origin == "genesis") {
-			return err
+			return NoGenesisStore, err
 		}
-		return nil
+		s = nil
 	}
-	if s.HasGenesisRoot() {
-		return fmt.Errorf("genesis-origin AccountsDB detected: live genesis startup is not implemented; database preserved")
+	switch {
+	case s.IsGenesisLive():
+		return GenesisStoreLive, nil
+	case s.HasGenesisRoot() && s.StateSchemaVersion == GenesisStateSchemaVersion:
+		return GenesisStoreReady, nil
+	case s.HasGenesisRoot():
+		return NoGenesisStore, fmt.Errorf("genesis-origin AccountsDB detected: it holds offline replay checkpoints and cannot run live; database preserved")
+	}
+	if _, err := os.Lstat(filepath.Join(root, GenesisBankFileName)); err == nil {
+		return NoGenesisStore, fmt.Errorf("genesis-origin AccountsDB detected without its state file; database preserved")
+	} else if !os.IsNotExist(err) {
+		return NoGenesisStore, err
+	}
+	return NoGenesisStore, nil
+}
+
+// RejectGenesisLaunch protects a genesis store from the paths that build an
+// AccountsDB from a snapshot: those would delete it.
+func RejectGenesisLaunch(root string) error {
+	kind, err := InspectGenesisLaunch(root)
+	if err != nil {
+		return err
+	}
+	if kind != NoGenesisStore {
+		return fmt.Errorf("genesis-origin AccountsDB detected: refusing to replace it with a snapshot; database preserved")
 	}
 	return nil
 }

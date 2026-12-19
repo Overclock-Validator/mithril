@@ -456,7 +456,7 @@ func (l *LeaderLoop) productionWindowTargetLocked(wallSlot uint64) (uint64, bool
 		if target == l.productionWindow.startSlot {
 			switch {
 			case parent.Kind == alpenglow.BlockProductionParentReady &&
-				!parent.Parent.IsZero() && parent.Parent.HasHash() &&
+				parent.Parent.IsParentID() &&
 				parent.Parent.Slot < l.productionWindow.startSlot && !parent.ReadyAt.IsZero():
 				if parent.Parent != l.productionWindow.parent {
 					l.productionWindow.parent = parent.Parent
@@ -498,7 +498,7 @@ func (l *LeaderLoop) productionWindowTargetLocked(wallSlot uint64) (uint64, bool
 	now := l.now()
 	switch parent.Kind {
 	case alpenglow.BlockProductionParentReady:
-		if parent.Parent.IsZero() || !parent.Parent.HasHash() || parent.Parent.Slot >= startSlot {
+		if !parent.Parent.IsParentID() || parent.Parent.Slot >= startSlot {
 			l.rememberLeaderSlotFailureLocked(startSlot, leaderReasonParentReadyInvalid,
 				"verified ParentReady contains an invalid production parent")
 			return 0, false
@@ -547,7 +547,9 @@ func (l *LeaderLoop) inactiveProductionWindowCandidateLocked(wallSlot uint64) (u
 		return 0, alpenglow.BlockProductionParent{}, false
 	}
 	self := l.identity.PublicKey()
-	if currentLeader == self {
+	// Slot 0 is the genesis block, so its window is never produced: its other
+	// slots are skipped and a new network's first block is in the next window.
+	if currentLeader == self && current != 0 {
 		if !l.isLeaderSlotFinishedLocked(current) {
 			return current, l.productionParent(current), true
 		}
@@ -988,7 +990,7 @@ func (l *LeaderLoop) reportExpiredLeaderSlotsLocked(wallSlot uint64) {
 		failure, attempted := l.pendingFailures[slot]
 		if !attempted {
 			leader, ok := l.leaderForSlot(slot)
-			if !ok || leader != l.identity.PublicKey() {
+			if !ok || leader != l.identity.PublicKey() || slot < alpenglow.LeaderWindowSlots { // the genesis window has no leader
 				continue
 			}
 			failure = leaderSlotFailure{
@@ -1354,7 +1356,7 @@ func (l *LeaderLoop) revalidateProductionParentForStartLocked(slot uint64, selec
 	parent := l.productionParent(slot)
 	switch parent.Kind {
 	case alpenglow.BlockProductionParentReady:
-		if parent.Parent.IsZero() || !parent.Parent.HasHash() || parent.Parent.Slot >= slot ||
+		if !parent.Parent.IsParentID() || parent.Parent.Slot >= slot ||
 			parent.ReadyAt.IsZero() {
 			return fmt.Errorf("%w: invalid ParentReady value while opening leader window %d", errParentNotReady, slot)
 		}

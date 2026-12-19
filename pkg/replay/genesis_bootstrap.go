@@ -141,8 +141,16 @@ func (g *GenesisReplayBootstrap) FirstChildSlotHashes(slot, parentSlot uint64, p
 	return g.slotHashesAccount(&b.Block{Slot: slot, ParentSlot: parentSlot, ParentBankhash: parentHash}, parent)
 }
 
+// firstChildSlot reports whether a block at slot may extend genesis directly.
+// It is usually slot 1, and a later one when the slots before it were skipped.
+// The first epoch must contain it: a boundary needs a parent with SlotHashes.
+func (g *GenesisReplayBootstrap) firstChildSlot(slot uint64) bool {
+	schedule, ok := g.sysvars.EpochSchedule()
+	return ok && slot >= 1 && schedule.GetEpoch(slot) == 0
+}
+
 func (g *GenesisReplayBootstrap) slotHashesAccount(block *b.Block, parent *sealevel.BankSysvars) (*accounts.Account, error) {
-	if g == nil || g.sysvars == nil || block == nil || parent != g.sysvars || block.Slot != 1 || block.ParentSlot != 0 || block.ParentBankhash != solana.MustHashFromBase58(g.metadata.BankHash) {
+	if g == nil || g.sysvars == nil || block == nil || parent != g.sysvars || !g.firstChildSlot(block.Slot) || block.ParentSlot != 0 || block.ParentBankhash != solana.MustHashFromBase58(g.metadata.BankHash) {
 		return nil, fmt.Errorf("missing SlotHashes is only valid for the verified genesis parent")
 	}
 	rent, ok := parent.Rent()

@@ -44,7 +44,12 @@ func validateAlpenglowStartupState(reader alpenglowStartupAccountReader, parentS
 		"nanosecond clock",
 		NanosecondClockAccountAddr(),
 	)
-	if err != nil {
+	switch {
+	case parentSlot == 0 && activationSlot == 0 && errors.Is(err, accountsdb.ErrNoAccount):
+		// Alpenglow was active from genesis: the first block's footer creates
+		// the clock, and there is no TowerBFT history to migrate from.
+		clock = nil
+	case err != nil:
 		if errors.Is(err, accountsdb.ErrNoAccount) {
 			return fmt.Errorf(
 				"deployed feature %s activated at slot %d, but its nanosecond-clock PDA %s is absent; the local bank is pre-Alpenglow-genesis or incompatible, and this binary does not implement TowerBFT migration: %w",
@@ -56,7 +61,7 @@ func validateAlpenglowStartupState(reader alpenglowStartupAccountReader, parentS
 		}
 		return err
 	}
-	if len(clock.Data) != nanosecondClockDataLen {
+	if clock != nil && len(clock.Data) != nanosecondClockDataLen {
 		return fmt.Errorf("nanosecond-clock PDA %s has data length %d, expected %d",
 			clock.Key, len(clock.Data), nanosecondClockDataLen)
 	}

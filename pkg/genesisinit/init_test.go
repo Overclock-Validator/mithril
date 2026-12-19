@@ -39,7 +39,7 @@ func TestInitializeReopen(t *testing.T) {
 	require.True(t, s.HasDurableRoot())
 	require.Equal(t, uint64(1), s.GetResumeSlot())
 	require.Equal(t, uint64(0), s.DurableHighWater())
-	require.ErrorContains(t, state.RejectGenesisLaunch(root), "not implemented")
+	require.ErrorContains(t, state.RejectGenesisLaunch(root), "preserved")
 	db, reopened, err := open(t.Context(), root)
 	require.NoError(t, err)
 	require.Equal(t, *metadata, *reopened)

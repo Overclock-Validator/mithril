@@ -870,9 +870,11 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if len(accountsPaths) == 0 {
 		return fmt.Errorf("no accounts path configured (set storage.accounts)")
 	}
-	if err := state.RejectGenesisLaunch(accountsPaths[0]); err != nil {
+	genesisStore, err := loadGenesisStart(cmd.Context(), accountsPaths[0])
+	if err != nil {
 		return err
 	}
+	genesisStart = genesisStore
 	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
 		return err
 	}
@@ -906,7 +908,9 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	// cluster runs Alpenglow certificate fork choice and rooted-durable replay.
 	cluster = getString("cluster", "network.cluster")
 	clusterGenesisHash = getString("genesis-hash", "network.genesis_hash")
-	var err error
+	if genesisStart != nil && clusterGenesisHash == "" {
+		clusterGenesisHash = genesisStart.hash // the store names its own chain
+	}
 	clusterInfo, err = config.ResolveCluster(cluster, clusterGenesisHash)
 	if err != nil {
 		return err
@@ -919,7 +923,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 			mlog.Log.Infof("offline replay: ignoring network.rpc")
 		}
 		rpcEndpoints = nil
-	} else if len(rpcEndpoints) == 0 {
+	} else if len(rpcEndpoints) == 0 && genesisStart == nil {
 		if clusterInfo.Custom {
 			return fmt.Errorf("custom network.cluster %q requires network.rpc", cluster)
 		}
@@ -1127,7 +1131,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	case "turbine":
 		// Defaulted here, after Lightbringer may have taken over the source, so
 		// a node fed by Lightbringer never needs a native Turbine entrypoint.
-		if turbineGossipEntrypoint == "" && !offlineReplay {
+		if turbineGossipEntrypoint == "" && !offlineReplay && genesisStart == nil {
 			if clusterInfo.Custom {
 				return fmt.Errorf("custom network.cluster %q requires turbine.gossip_entrypoint", cluster)
 			}
@@ -1143,17 +1147,17 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 		if turbineServeRepairBindAddr != "" && catchupShredSpoolDir() == "" {
 			return fmt.Errorf("turbine.serve_repair_bind_addr requires storage.shredstore")
 		}
-		if turbineGossipEntrypoint != "" && catchupShredSpoolDir() != "" && turbineServeRepairBindAddr == "" && !turbineServeRepairExplicit {
+		if (turbineGossipEntrypoint != "" || genesisStart != nil && !offlineReplay) && catchupShredSpoolDir() != "" && turbineServeRepairBindAddr == "" && !turbineServeRepairExplicit {
 			turbineServeRepairBindAddr = "0.0.0.0:8003"
 			mlog.Log.Infof("serve repair bind address not set; defaulting to %s", turbineServeRepairBindAddr)
 		}
-		if turbineServeRepairBindAddr != "" && turbineGossipEntrypoint == "" {
+		if turbineServeRepairBindAddr != "" && turbineGossipEntrypoint == "" && genesisStart == nil {
 			return fmt.Errorf("turbine.serve_repair_bind_addr requires turbine.gossip_entrypoint so the repair socket has an advertised validator identity")
 		}
 		if turbineShredVersion < 0 || turbineShredVersion > 0xffff {
 			return fmt.Errorf("turbine.shred_version must be between 0 and 65535")
 		}
-		if len(rpcEndpoints) == 0 && !offlineReplay {
+		if len(rpcEndpoints) == 0 && !offlineReplay && genesisStart == nil {
 			return fmt.Errorf("block.source=turbine requires RPC endpoints for catchup and tip polling (set network.rpc)")
 		}
 	default:
@@ -1172,7 +1176,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 		if blockSource != "turbine" {
 			missing = append(missing, fmt.Sprintf("block.source=turbine (a validator cannot run off %q)", blockSource))
 		}
-		if turbineGossipEntrypoint == "" {
+		if turbineGossipEntrypoint == "" && genesisStart == nil {
 			missing = append(missing, "turbine.gossip_entrypoint (join the cluster's turbine tree)")
 		}
 		if alpenglowObserverBindAddr == "" {
@@ -1541,7 +1545,9 @@ func runLive(c *cobra.Command, args []string) error {
 	// Kill any existing mithril processes to prevent zombie accumulation.
 	// A backtest or an offline replay may share the host with other nodes and
 	// must not stop them.
-	if shouldKillExistingMithril(backtestMode, offlineReplay) {
+	// So may a node of a private network, whose store lock already stops a
+	// second process from opening the same database.
+	if genesisStart == nil && shouldKillExistingMithril(backtestMode, offlineReplay) {
 		if killed := killExistingMithrilProcesses(); killed > 0 {
 			fmt.Printf("  ⚠ Killed %d existing mithril process(es)\n\n", killed)
 		}
@@ -1551,6 +1557,13 @@ func runLive(c *cobra.Command, args []string) error {
 	// component. Gossip clients can discover a missing version internally, but
 	// leaving the shared CLI value at zero makes Alpenglow BLS verification hash
 	// a different vote payload than the cluster and makes every certificate fail.
+	if genesisStart != nil {
+		version, err := genesisStart.shredVersion(turbineShredVersion)
+		if err != nil {
+			klog.Fatalf("%v", err)
+		}
+		turbineShredVersion = version
+	}
 	if blockSource == "turbine" && turbineShredVersion == 0 {
 		discovered, err := resolveTurbineShredVersion(0, turbineGossipEntrypoint, gossip.QueryEntrypoint)
 		if err != nil {
@@ -1580,6 +1593,10 @@ func runLive(c *cobra.Command, args []string) error {
 		// No network to ask: the configured cluster names the chain, and the
 		// checks below still refuse an AccountsDB or ledger from another one.
 		networkGenesisHash = clusterInfo.GenesisHash
+	} else if genesisStart != nil {
+		// The store holds the genesis itself, and the network may not have an
+		// RPC node yet.
+		networkGenesisHash = genesisStart.hash
 	} else {
 		networkGenesisHash = fetchGenesisHash(ctx)
 	}
@@ -1588,6 +1605,11 @@ func runLive(c *cobra.Command, args []string) error {
 	}
 	if err := clusterInfo.CheckGenesis(networkGenesisHash); err != nil {
 		klog.Fatalf("FATAL: %v", err)
+	}
+	if genesisStart != nil {
+		if err := genesisStart.takeOver(ctx, accountsPath, cluster); err != nil {
+			klog.Fatalf("FATAL: start from genesis: %v", err)
+		}
 	}
 
 	mithrilState, err := loadBootstrapState(accountsPath, bootstrapMode)
@@ -2008,11 +2030,15 @@ func runLive(c *cobra.Command, args []string) error {
 		if err != nil {
 			klog.Fatalf("failed to open AccountsDB at %s: %v", accountsPath, err)
 		}
-		manifest, err = snapshot.LoadManifestFromFile(filepath.Join(accountsPath, "manifest"))
-		if err != nil {
-			klog.Fatalf("failed to load manifest: %v", err)
+		if genesisStart != nil {
+			manifest = genesisStart.manifest()
+		} else {
+			manifest, err = snapshot.LoadManifestFromFile(filepath.Join(accountsPath, "manifest"))
+			if err != nil {
+				klog.Fatalf("failed to load manifest: %v", err)
+			}
+			refreshManifestSeedFromManifest(accountsPath, mithrilState, manifest)
 		}
-		refreshManifestSeedFromManifest(accountsPath, mithrilState, manifest)
 		// Restore the durable fold frontier (index tail + NoSync bankhash rows)
 		// from the manifests before the integrity check reads those rows.
 		foldRecovery = mustRecoverFoldState(accountsDb, mithrilState)
@@ -2814,13 +2840,23 @@ postBootstrap:
 
 		epochSchedule := alpenglowEpochSchedule
 		global.SetWallClockSlotDuration(blockprod.AlpenglowSlotDuration)
-		wallClockSeed, err := queryWallClockSeedSlot(ctx, rpcEndpoints)
+		wallClockSeed, err := uint64(0), error(nil)
+		if genesisStart != nil && len(rpcEndpoints) == 0 {
+			wallClockSeed = uint64(startSlot - 1)
+		} else {
+			wallClockSeed, err = queryWallClockSeedSlot(ctx, rpcEndpoints)
+		}
 		if err != nil {
 			klog.Fatalf("validator voting requires a confirmed network wall-clock slot; refusing unsafe snapshot-slot fallback: %v", err)
 		}
 		global.SeedWallClockSlot(wallClockSeed)
 		startupWallSlot := global.WallClockSlot()
 		waitToVoteSlot := effectiveWaitToVoteSlot(startupWallSlot, validatorWaitToVoteSlot)
+		if genesisStart != nil && startSlot == 1 {
+			// A network that has not started has no earlier vote of ours to
+			// contradict, and it cannot start unless its validators vote.
+			waitToVoteSlot = validatorWaitToVoteSlot
+		}
 		mlog.Log.Infof("ALPENGLOW voting startup watermark: wall_clock=%d configured_wait_to_vote=%d wait_to_vote=%d", startupWallSlot, validatorWaitToVoteSlot, waitToVoteSlot)
 
 		broadcaster, err := turbine.NewTurbineBroadcaster(turbine.TurbineBroadcasterConfig{
@@ -3000,6 +3036,8 @@ postBootstrap:
 					HasNanosecondClockAccount:  tip.HasNanosecondClockAccount,
 					UnrootedRead:               tip.UnrootedRead,
 					TransactionStatuses:        tip.TransactionStatuses,
+					GenesisParent:              tip.GenesisParent,
+					VoteTimestamps:             tip.VoteTimestamps,
 				}
 			},
 			ProductionParent: consensusEngine.AlpenglowBlockProductionParent,
@@ -4814,7 +4852,8 @@ func runReplayWithRecovery(
 				break
 			}
 		}
-		if mithrilState.LastRootedContext == nil {
+		fromGenesis := mithrilState.IsGenesisLive() && mithrilState.LastRootedSlot == 0
+		if mithrilState.LastRootedContext == nil && !fromGenesis {
 			mlog.Log.Errorf("fork switch: no rooted checkpoint context to re-replay from; halting")
 			break
 		}
@@ -4846,10 +4885,14 @@ func runReplayWithRecovery(
 				stakes[e] = string(b)
 			}
 		}
-		rs, err := replay.ResumeStateFromRootedContext(mithrilState.LastRootedContext, stakes)
-		if err != nil {
-			mlog.Log.Errorf("fork switch: cannot rebuild resume context: %v; halting", err)
-			break
+		var rs *replay.ResumeState // nil replays again from the genesis bank
+		if !fromGenesis {
+			var err error
+			rs, err = replay.ResumeStateFromRootedContext(mithrilState.LastRootedContext, stakes)
+			if err != nil {
+				mlog.Log.Errorf("fork switch: cannot rebuild resume context: %v; halting", err)
+				break
+			}
 		}
 		mlog.Log.Warnf("fork switch: %s; re-replaying the selected chain from rooted slot %d (attempt %d/%d)",
 			recoveryReason, retryStart-1, attempt, maxForkSwitchRetries)

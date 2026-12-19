@@ -729,6 +729,7 @@ func blockSlotHashes(accountsDb blockAccountSource, block *b.Block, parentBankSy
 	case parentBankSysvars != nil:
 		parentSlotHashes, ok := parentBankSysvars.SlotHashes()
 		if !ok {
+			genesisParent = orLiveGenesisParent(genesisParent, parentBankSysvars)
 			// Only the first child of genesis has no parent SlotHashes.
 			if len(genesisParent) != 1 {
 				return nil, errors.New("SlotHashes sysvar is absent from parent bank snapshot")
@@ -913,6 +914,7 @@ func loadBlockAccountsAndUpdateSysvars(
 				var ok bool
 				slotHashesAcct, ok = parentBankSysvars.CloneAccount(sealevel.SysvarSlotHashesAddr)
 				if !ok {
+					genesisParent = orLiveGenesisParent(genesisParent, parentBankSysvars)
 					if len(genesisParent) != 1 {
 						return nil, nil, 0, nil, fmt.Errorf("required SlotHashes sysvar is absent from parent bank snapshot")
 					}
@@ -1532,14 +1534,16 @@ func configureInitialBlock(acctsDb *accountsdb.AccountsDb,
 	block.PrevNumSignatures = mithrilState.ManifestSignatureCount
 	block.InitialPreviousLamportsPerSignature = mithrilState.ManifestLamportsPerSignature
 
-	if mithrilState.ManifestEvictedBlockhash == "" {
+	switch {
+	case mithrilState.ManifestEvictedBlockhash != "":
+		evictedHash, err := base58.DecodeFromString(mithrilState.ManifestEvictedBlockhash)
+		if err != nil {
+			return fmt.Errorf("corrupted state file: failed to decode manifest_evicted_blockhash: %w", err)
+		}
+		block.LatestEvictedBlockhash = evictedHash
+	case !mithrilState.IsGenesisLive(): // genesis has not evicted a blockhash
 		return fmt.Errorf("state file missing manifest_evicted_blockhash - delete AccountsDB and rebuild from snapshot")
 	}
-	evictedHash, err := base58.DecodeFromString(mithrilState.ManifestEvictedBlockhash)
-	if err != nil {
-		return fmt.Errorf("corrupted state file: failed to decode manifest_evicted_blockhash: %w", err)
-	}
-	block.LatestEvictedBlockhash = evictedHash
 
 	setupInitialVoteAcctsAndStakeAccts(acctsDb, block, epochSchedule.GetEpoch(block.ParentSlot))
 	configureGlobalCtx(block)
@@ -1729,7 +1733,8 @@ func configureInitialBlockFromResume(acctsDb *accountsdb.AccountsDb,
 		// Validate that EvictedBlockhash and LastBlockhash are also present
 		// (they could be zero if decode failed in node.go)
 		var zeroHash [32]byte
-		if resumeState.EvictedBlockhash == zeroHash {
+		// A network younger than 151 blocks has not evicted a blockhash yet.
+		if resumeState.EvictedBlockhash == zeroHash && len(*resumeState.RecentBlockhashes) >= sealevel.SysvarRecentBlockhashesMaxEntries {
 			mlog.Log.Errorf("FATAL: blockhash context has RecentBlockhashes but EvictedBlockhash is zero")
 			mlog.Log.Errorf("State file may be corrupted. Delete AccountsDB directory and restart from snapshot.")
 			panic("cannot resume with zero EvictedBlockhash")
@@ -2421,6 +2426,19 @@ func ReplayBlocks(
 		}
 		promoter.stop()
 	}()
+	if genesis := startingGenesisParent(resumeState, mithrilState); genesis != nil {
+		lastSlotCtx, err = openGenesisParentBank(genesis, acctsDb, mithrilState, epochSchedule, unrootedTailState, partitionedEpochRewardsEnabled, replayCtx)
+		if err != nil {
+			result.Error = fmt.Errorf("open genesis bank: %w", err)
+			return result
+		}
+		genesisID := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // both zero
+		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), genesisID, ChainTipBankMetadata{}, unrootedTailState)
+		mlog.Log.Infof("replay starts from genesis: slot 0 bank %s", mithrilState.ManifestParentBankhash)
+	} else if resumeState == nil && mithrilState.IsGenesisLive() {
+		result.Error = fmt.Errorf("live genesis store at rooted slot %d has neither a resume context nor a verified slot-0 bank", mithrilState.LastRootedSlot)
+		return result
+	}
 	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, unrootedTailHaltCap)
 	// Any stake-index entries still pending from a previous in-process replay
 	// attempt (rooted-checkpoint re-replay after a fork switch or finality

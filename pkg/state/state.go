@@ -34,6 +34,11 @@ const GenesisStateSchemaVersion uint32 = 6
 // manifests select the durable replay position, without claiming finality.
 const GenesisReplayStateSchemaVersion uint32 = 7
 
+// GenesisLiveStateSchemaVersion marks a genesis store that `mithril run` has
+// taken over. From then on it is an ordinary rooted store whose base happens to
+// be slot 0: folds advance it and a restart resumes from the last rooted slot.
+const GenesisLiveStateSchemaVersion uint32 = 8
+
 // MithrilState tracks the current state of the mithril node.
 // The state file serves as an atomic marker of validity - AccountsDB is valid
 // if and only if this file exists with Stage == "ready".
@@ -442,6 +447,10 @@ func LoadState(accountsDbDir string) (*MithrilState, error) {
 		if err := state.ValidateGenesisOrigin(); err != nil {
 			return nil, err
 		}
+	} else if state.StateSchemaVersion == GenesisLiveStateSchemaVersion {
+		if err := state.ValidateGenesisLive(); err != nil {
+			return nil, err
+		}
 	} else if state.StateSchemaVersion != CurrentStateSchemaVersion || state.Origin != "" && state.Origin != "snapshot" || state.Genesis != nil {
 		return nil, fmt.Errorf("unsupported state schema/origin: version %d, origin %q; use a compatible Mithril binary", state.StateSchemaVersion, state.Origin)
 	}
@@ -662,8 +671,11 @@ func (s *MithrilState) UpdateOnShutdown(accountsDbDir string, slot uint64, bankh
 		s.LastRunAt = time.Now()
 	}
 
-	// Ensure schema version is set
-	s.StateSchemaVersion = CurrentStateSchemaVersion
+	// Ensure schema version is set. A live genesis store keeps its own version,
+	// so a binary without genesis support never opens it as a snapshot store.
+	if !s.IsGenesisLive() {
+		s.StateSchemaVersion = CurrentStateSchemaVersion
+	}
 
 	return s.Save(accountsDbDir)
 }
@@ -884,15 +896,10 @@ func DeleteState(accountsDbDir string) error {
 // ValidateAccountsDbArtifacts checks if expected AccountsDB artifacts exist.
 // This provides an extra layer of validation beyond just checking the state file.
 func ValidateAccountsDbArtifacts(accountsDbDir string) error {
-	requiredFiles := []string{
-		"mithril_db",
-		"bankhash_db",
-		"accounts",
-		"largest_file_id",
-		"bank_hash",
-		"manifest",
-	}
+	return requireArtifacts(accountsDbDir, "mithril_db", "bankhash_db", "accounts", "largest_file_id", "bank_hash", "manifest")
+}
 
+func requireArtifacts(accountsDbDir string, requiredFiles ...string) error {
 	for _, file := range requiredFiles {
 		path := filepath.Join(accountsDbDir, file)
 		if _, err := os.Stat(path); err != nil {
@@ -936,7 +943,11 @@ func CheckAndLoadValidState(accountsDbDir string) (*MithrilState, error) {
 	}
 
 	// Extra validation: check that artifacts actually exist
-	if state.HasGenesisRoot() {
+	if state.IsGenesisLive() {
+		if err := state.ValidateGenesisLiveArtifacts(accountsDbDir); err != nil {
+			return nil, fmt.Errorf("invalid genesis AccountsDB artifacts: %w", err)
+		}
+	} else if state.HasGenesisRoot() {
 		if err := state.ValidateGenesisArtifacts(accountsDbDir); err != nil {
 			return nil, fmt.Errorf("invalid genesis AccountsDB artifacts: %w", err)
 		}

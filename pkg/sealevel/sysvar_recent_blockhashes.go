@@ -21,6 +21,8 @@ type SysvarRecentBlockhashes []RecentBlockHashesEntry
 
 const (
 	recentBlockhashesMaxEntries = 150
+	// SysvarRecentBlockhashesMaxEntries is the length of a full sysvar.
+	SysvarRecentBlockhashesMaxEntries = recentBlockhashesMaxEntries
 )
 
 func (recentBlockhashes *SysvarRecentBlockhashes) UnmarshalWithDecoder(decoder *bin.Decoder) error {
