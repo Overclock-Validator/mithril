@@ -2884,6 +2884,8 @@ func ReplayBlocks(
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
 		opts.InitialAlpenglowBlockID = resumeState.ParentAlpenglowBlockID
 		opts.HasInitialAlpenglowBlockID = true
+	} else if startingGenesisParent(resumeState, mithrilState) != nil {
+		opts.HasInitialAlpenglowBlockID = true // genesis has the zero ID
 	}
 	// Streaming execution needs the turbine batch feed; it is only ever
 	// eligible under Alpenglow with the unrooted tail (see streamingExecutor).
