@@ -165,22 +165,10 @@ func (bs *BlockSource) runRepairCatchup(ctx context.Context, receiver *turbine.U
 			return
 		}
 
-		// Frontier: the resume gate slot on the first pass (replay has not
-		// executed anything yet), the live emission frontier afterwards.
-		var from uint64
-		if first {
-			from = bs.repairCatchupResumeFrontier()
-			if from == 0 {
-				mlog.Log.Warnf("repair catchup: no resume frontier (replaying from genesis); using RPC catchup")
-				return
-			}
-		} else {
-			bs.reorderMu.Lock()
-			from = bs.nextSlotToSend
-			bs.reorderMu.Unlock()
-			if from == 0 {
-				from = bs.lastExecutedSlot.Load() + 1
-			}
+		from := bs.repairCatchupStart(first)
+		if from == 0 {
+			mlog.Log.Warnf("repair catchup: no resume frontier (replaying from genesis); using RPC catchup")
+			return
 		}
 
 		// Once, before anything is served: a spooled block the cluster
@@ -319,6 +307,27 @@ func (bs *BlockSource) runRepairCatchup(ctx context.Context, receiver *turbine.U
 		// Stalled and fell back to RPC: loop back to monitoring (cooldown
 		// gates the next arming).
 	}
+}
+
+// repairCatchupStart returns the first slot catchup must fill. Until the first
+// arming that is the resume frontier, or later if certified skips have already
+// moved emission: a skipped slot is never complete in the spool, and a node
+// without peers arms only on a complete one. Afterwards it is the emission
+// frontier. Zero means there is no resume frontier.
+func (bs *BlockSource) repairCatchupStart(first bool) uint64 {
+	bs.reorderMu.Lock()
+	next := bs.nextSlotToSend
+	bs.reorderMu.Unlock()
+	if first {
+		if resume := bs.repairCatchupResumeFrontier(); resume != 0 {
+			return max(resume, next)
+		}
+		return 0
+	}
+	if next == 0 {
+		return bs.lastExecutedSlot.Load() + 1
+	}
+	return next
 }
 
 func (bs *BlockSource) clearSlotStateForLiveRefetch(slot uint64) {

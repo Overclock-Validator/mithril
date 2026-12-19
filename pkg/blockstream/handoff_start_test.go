@@ -51,3 +51,12 @@ func TestStagedHeadArmsWithoutAnotherBlock(t *testing.T) {
 	bs.armHandoffForStagedHead(30)
 	require.Equal(t, uint64(30), bs.liveHandoffSlot.Load())
 }
+
+func TestCatchupStartsAfterSkippedResumeSlots(t *testing.T) {
+	bs := startSource(1, true)
+	require.Equal(t, uint64(1), bs.repairCatchupStart(true))
+	bs.nextSlotToSend = 4 // slots 1 to 3 were skipped before catchup armed
+	require.Equal(t, uint64(4), bs.repairCatchupStart(true))
+	require.Equal(t, uint64(4), bs.repairCatchupStart(false))
+	require.Zero(t, startSource(0, false).repairCatchupStart(true))
+}
