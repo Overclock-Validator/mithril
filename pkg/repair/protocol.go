@@ -106,22 +106,19 @@ type Pong struct {
 	Hash gossip.Hash
 }
 
-// BuildPing returns the standard repair response challenge and the hash a
-// signed Pong must contain. Tokens come from the operating system RNG.
-func BuildPing(identity ed25519.PrivateKey) ([]byte, gossip.Hash, error) {
-	sender, err := senderPubkey(identity)
-	if err != nil {
-		return nil, gossip.Hash{}, err
+// EncodePing encodes the ping that answers a request from a peer whose address
+// is not verified yet. The answers to the block ID requests are a separate enum,
+// with its own variant for a ping.
+func EncodePing(ping gossip.Ping, kind RequestKind) []byte {
+	variant := repairProtocolPingResponse
+	if kind.BlockIDResponse() {
+		variant = blockIDResponsePing
 	}
-	var token [32]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return nil, gossip.Hash{}, err
-	}
-	packet := binary.LittleEndian.AppendUint32(nil, repairProtocolPingResponse)
-	packet = append(packet, sender[:]...)
-	packet = append(packet, token[:]...)
-	packet = append(packet, ed25519.Sign(identity, token[:])...)
-	return packet, hashPingToken(token), nil
+	packet := make([]byte, 0, repairPingSize)
+	packet = binary.LittleEndian.AppendUint32(packet, variant)
+	packet = append(packet, ping.From[:]...)
+	packet = append(packet, ping.Token[:]...)
+	return append(packet, ping.Signature[:]...)
 }
 
 // DecodePong verifies the original wire bytes with strict Ed25519 verification.
@@ -288,12 +285,6 @@ func AppendFECSetRootResponse(dst []byte, root gossip.Hash, proof []byte) []byte
 	dst = append(dst, root[:MerkleProofEntrySize]...)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(proof)))
 	return append(dst, proof...)
-}
-
-// MarkBlockIDPing turns a ping built by BuildPing into the form a requester of
-// a block ID response expects. The signature covers only the token.
-func MarkBlockIDPing(ping []byte) {
-	binary.LittleEndian.PutUint32(ping[:4], blockIDResponsePing)
 }
 
 // IsPing reports whether packet has the shape of a repair ping. DecodePing also

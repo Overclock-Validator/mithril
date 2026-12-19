@@ -2,7 +2,9 @@ package gossip
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
+	"net"
 	"sort"
 	"sync"
 	"time"
@@ -42,10 +44,16 @@ func (v contactVersion) newerThan(old contactVersion) bool {
 		(v.outset == old.outset && v.wallclock == old.wallclock && bytes.Compare(v.hash[:], old.hash[:]) > 0)
 }
 
-// contactRelay retains at most the existing gossip peer limit. Each push tick
-// relays at most one additional datagram per peer, rotating through contacts.
+// maxContacts bounds the contacts held for other nodes, as Agave bounds the
+// identities in its table. A contact is a few hundred bytes.
+const maxContacts = 8192
+
+// contactRelay holds the signed contacts of other nodes. Each push tick relays
+// one datagram of them to every push peer, in rotation, and pull requests are
+// answered from them.
 type contactRelay struct {
 	mu       sync.Mutex
+	limit    int // zero means maxContacts
 	contacts map[Pubkey]relayContact
 	sequence uint64
 }
@@ -73,7 +81,7 @@ func (r *contactRelay) accept(record contactRecord, now uint64) bool {
 		if !version.newerThan(old.version) {
 			return false
 		}
-	} else if len(r.contacts) >= maxKnownGossipPeers {
+	} else if len(r.contacts) >= cmp.Or(r.limit, maxContacts) {
 		var oldest Pubkey
 		oldestWallclock := ^uint64(0)
 		for key, contact := range r.contacts {
@@ -126,6 +134,48 @@ func (r *contactRelay) values(now uint64) []CrdsValue {
 		r.sequence++
 		contact.forwarded = r.sequence
 		r.contacts[key] = contact
+	}
+	return values
+}
+
+// hashes returns the value hash of every contact held.
+func (r *contactRelay) hashes() [][32]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][32]byte, 0, len(r.contacts))
+	for _, contact := range r.contacts {
+		out = append(out, contact.version.hash)
+	}
+	return out
+}
+
+// addrs returns the gossip address of every contact held.
+func (r *contactRelay) addrs() []*net.UDPAddr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*net.UDPAddr, 0, len(r.contacts))
+	for _, contact := range r.contacts {
+		out = append(out, contact.record.GossipAddr.UDPAddr())
+	}
+	return out
+}
+
+// missing returns up to maxBytes of live contacts that filter's sender lacks,
+// in random order, so that repeated pulls from a large table make progress.
+func (r *contactRelay) missing(filter *crdsFilter, caller Pubkey, now uint64, maxBytes int) []CrdsValue {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var values []CrdsValue
+	for key, contact := range r.contacts { // Go randomizes the order
+		record := contact.record
+		if key == caller || !recentContact(record.Wallclock, now, uint64(peerExpirationWindow/time.Millisecond)) ||
+			!filter.missing(&contact.version.hash) {
+			continue
+		}
+		if maxBytes -= len(record.signature) + len(record.data); maxBytes < 0 {
+			break
+		}
+		values = append(values, CrdsValue{Signature: record.signature, Data: record.data})
 	}
 	return values
 }

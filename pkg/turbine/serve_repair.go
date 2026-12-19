@@ -248,7 +248,7 @@ type ServeRepairServer struct {
 	pings    *serveRepairRateLimits
 	allPings serveRepairPeerLimit
 	budget   byteBudget
-	peers    *serveRepairPeers
+	peers    *gossip.PingCache
 	now      func() time.Time
 	counters serveRepairCounters
 
@@ -289,7 +289,7 @@ func NewServeRepairServer(cfg ServeRepairConfig) (*ServeRepairServer, error) {
 		limits:   newServeRepairRateLimits(serveRepairMaxTrackedPeers, serveRepairMaxRequestsPerSecond, now),
 		pings:    newServeRepairRateLimits(serveRepairMaxTrackedPeers, serveRepairMaxPingsPerSecond, now),
 		budget:   byteBudget{perSecond: float64(perSecond), tokens: float64(perSecond), last: now},
-		peers:    newServeRepairPeers(serveRepairMaxTrackedPeers),
+		peers:    gossip.NewPingCache(serveRepairMaxTrackedPeers),
 		now:      time.Now,
 	}, nil
 }
@@ -369,7 +369,7 @@ func (s *ServeRepairServer) handlePacket(packet []byte, addr netip.AddrPort, wor
 	}
 	if claim, ok := repairproto.PongClaim(packet); ok {
 		// Only a pong that answers an outstanding ping is worth verifying.
-		if !s.peers.outstanding(claim, addr, now) {
+		if !s.peers.Outstanding(claim.From, claim.Hash, addr, now) {
 			s.counters.dropUnverifiedPeer.Add(1)
 			return
 		}
@@ -378,7 +378,7 @@ func (s *ServeRepairServer) handlePacket(packet []byte, addr netip.AddrPort, wor
 			s.counters.dropSignature.Add(1)
 			return
 		}
-		if s.peers.accept(pong, addr, now) {
+		if s.peers.Accept(pong.From, pong.Hash, addr, now) {
 			s.counters.pongs.Add(1)
 		}
 		return
@@ -496,21 +496,17 @@ func (s *ServeRepairServer) runWorker(ctx context.Context, work <-chan serveRepa
 
 func (s *ServeRepairServer) serve(work *serveRepairWork, response []byte) {
 	request := &work.request
-	peer := serveRepairPeerKey{identity: request.Sender, addr: work.addr}
-	verified, ping, err := s.peers.check(peer, s.identity.Current().PrivateKey(), s.now())
+	verified, ping, err := s.peers.Check(request.Sender, work.addr, s.identity.Current().PrivateKey(), s.now())
 	if err != nil {
 		s.counters.sendErrors.Add(1)
 		return
 	}
 	if !verified {
 		s.counters.dropUnverifiedPeer.Add(1)
-		if len(ping) == 0 {
+		if ping == nil {
 			return
 		}
-		if request.Kind.BlockIDResponse() {
-			repairproto.MarkBlockIDPing(ping)
-		}
-		if _, err := s.conn.WriteToUDPAddrPort(ping, work.addr); err != nil {
+		if _, err := s.conn.WriteToUDPAddrPort(repairproto.EncodePing(*ping, request.Kind), work.addr); err != nil {
 			s.counters.sendErrors.Add(1)
 		} else {
 			s.counters.pings.Add(1)

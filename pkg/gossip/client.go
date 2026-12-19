@@ -2,8 +2,6 @@ package gossip
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -21,13 +19,15 @@ const (
 	defaultPushInterval  = 2 * time.Second
 	defaultPingInterval  = 10 * time.Second
 	defaultEchoTimeout   = 5 * time.Second
-	maxKnownGossipPeers  = 128
+	maxKnownGossipPeers  = 128 // nodes this one pushes to
 	peerExpirationWindow = 15 * time.Minute
 )
 
 var ErrIdentityInUse = errors.New("validator identity is already active in gossip")
 
 type Config struct {
+	// Entrypoint is a node to join through. The first node of a cluster has
+	// none; it then needs AdvertisedIP and ShredVersion.
 	Entrypoint        string
 	BindAddr          string
 	TVUAddr           string
@@ -60,6 +60,8 @@ type Client struct {
 	pendingContact []func(*ContactInfo) error
 	contactChanged chan struct{}
 	relay          contactRelay
+	pinged         *PingCache
+	pullAnswers    pullBudget // receive loop only
 
 	identityConflictMu        sync.Mutex
 	identityConflictGossip    contactEndpoint
@@ -155,8 +157,8 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Name == "" {
 		cfg.Name = ClientName
 	}
-	if cfg.Entrypoint == "" {
-		return nil, fmt.Errorf("gossip entrypoint is required")
+	if cfg.Entrypoint == "" && (cfg.ShredVersion == 0 || cfg.AdvertisedIP == "") {
+		return nil, fmt.Errorf("gossip without an entrypoint needs an advertised IP and a shred version")
 	}
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = DefaultBindAddr
@@ -170,9 +172,13 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.EntrypointTimeout == 0 {
 		cfg.EntrypointTimeout = defaultEchoTimeout
 	}
-	entrypoint, err := net.ResolveUDPAddr("udp", cfg.Entrypoint)
-	if err != nil {
-		return nil, fmt.Errorf("resolve gossip entrypoint: %w", err)
+	var entrypoint *net.UDPAddr
+	if cfg.Entrypoint != "" {
+		var err error
+		entrypoint, err = net.ResolveUDPAddr("udp", cfg.Entrypoint)
+		if err != nil {
+			return nil, fmt.Errorf("resolve gossip entrypoint: %w", err)
+		}
 	}
 	bindAddr, err := net.ResolveUDPAddr("udp", cfg.BindAddr)
 	if err != nil {
@@ -214,6 +220,7 @@ func NewClient(cfg Config) (*Client, error) {
 		identity:           holder,
 		identityConflictCh: make(chan error, 1),
 		contactChanged:     make(chan struct{}, 1),
+		pinged:             NewPingCache(maxPingedPeers),
 		peers:              make(map[udpAddrKey]knownPeer),
 		repairPeers:        make(map[Pubkey]RepairPeer),
 		tvuPeers:           make(map[Pubkey]TVUPeer),
@@ -327,6 +334,7 @@ func (c *Client) Run(ctx context.Context) error {
 	go func() {
 		errCh <- c.recvLoop(ctx, conn)
 	}()
+	go c.serveIPEcho(ctx, conn.LocalAddr().(*net.UDPAddr))
 
 	if err := c.pushContact(conn); err != nil {
 		return err
@@ -337,6 +345,9 @@ func (c *Client) Run(ctx context.Context) error {
 	defer pushTicker.Stop()
 	pingTicker := time.NewTicker(c.cfg.PingInterval)
 	defer pingTicker.Stop()
+	pullDelay := min(firstPullDelay, c.cfg.PingInterval)
+	pullTimer := time.NewTimer(pullDelay)
+	defer pullTimer.Stop()
 	statsTicker := time.NewTicker(10 * time.Second)
 	defer statsTicker.Stop()
 
@@ -361,9 +372,10 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 		case <-pingTicker.C:
 			_ = c.sendPing(conn, c.entrypoint)
-			// Pull peers' CRDS tables so discovery isn't purely passive (fixes
-			// peers=1). Peers ping us first if unponged; we answer, so this converges.
+		case <-pullTimer.C:
 			_ = c.sendPullRequests(conn)
+			pullDelay = min(2*pullDelay, c.cfg.PingInterval)
+			pullTimer.Reset(pullDelay)
 		case <-statsTicker.C:
 			stats := c.Stats()
 			mlog.Log.FileOnlyf("gossip client stats: rx=%d tx=%d peers=%d repair_peers=%d decode_errors=%d tx_errors=%d pings=%d/%d pongs=%d/%d contacts_rx=%d contacts_accepted=%d pull_requests=%d pull_responses=%d last_rx=%s last_tx=%s",
@@ -648,67 +660,20 @@ func (c *Client) pushContact(conn *net.UDPConn) error {
 	return nil
 }
 
-func (c *Client) sendPullResponse(conn *net.UDPConn, addr *net.UDPAddr) error {
-	value, kp, err := c.currentContactValue()
-	if err != nil {
-		return err
-	}
-	packet, err := encodePullResponse(Pubkey(kp.PublicKey()), []CrdsValue{value})
-	if err != nil {
-		return err
-	}
+// send writes one datagram and counts it.
+func (c *Client) send(conn *net.UDPConn, packet []byte, addr *net.UDPAddr) error {
 	if err := sendUDP(conn, packet, addr); err != nil {
 		c.txErrors.Add(1)
 		return err
 	}
 	c.recordTx()
-	c.txPullResponses.Add(1)
 	return nil
 }
-
-// sendPullRequests asks every known peer to dump its CRDS table (match-everything
-// filter), bootstrapping our peer/repair set. Peers ping us first if we're not yet
-// ponged; we answer pings, so repeated ticks converge. Best-effort per peer.
-func (c *Client) sendPullRequests(conn *net.UDPConn) error {
-	value, _, err := c.currentContactValue()
-	if err != nil {
-		return err
-	}
-	var seedBytes [8]byte
-	if _, err := rand.Read(seedBytes[:]); err != nil {
-		return err
-	}
-	packet, err := encodePullRequest(value, binary.LittleEndian.Uint64(seedBytes[:]))
-	if err != nil {
-		return err
-	}
-	// Pull from a bounded window each tick rather than flooding every peer (avoids
-	// peers rate-limiting our gossip, which the shared turbine path relies on). Start
-	// offset is derived from the random seed so the window rotates over time.
-	peers := c.currentPeers()
-	if len(peers) == 0 {
-		return nil
-	}
-	start := int(binary.LittleEndian.Uint64(seedBytes[:]) % uint64(len(peers)))
-	n := maxPullRequestsPerTick
-	if n > len(peers) {
-		n = len(peers)
-	}
-	for i := 0; i < n; i++ {
-		if err := sendUDP(conn, packet, peers[(start+i)%len(peers)]); err != nil {
-			c.txErrors.Add(1)
-			continue
-		}
-		c.recordTx()
-	}
-	return nil
-}
-
-// maxPullRequestsPerTick bounds outbound CRDS pull requests per ping tick so a
-// large peer table doesn't turn into a gossip flood.
-const maxPullRequestsPerTick = 8
 
 func (c *Client) sendPing(conn *net.UDPConn, addr *net.UDPAddr) error {
+	if addr == nil { // no entrypoint
+		return nil
+	}
 	ping, err := newPing(c.identity.Current().PrivateKey())
 	if err != nil {
 		return err
@@ -772,14 +737,20 @@ func (c *Client) handlePacket(conn *net.UDPConn, packet []byte, from *net.UDPAdd
 		return c.sendPong(conn, decoded.Ping, from)
 	case packetPong:
 		c.rxPongs.Add(1)
-		if decoded.Pong.Verify() {
-			c.recordPeer(from)
+		pong, now := decoded.Pong, time.Now()
+		addr := canonicalAddrPort(from)
+		if c.pinged.Outstanding(pong.From, pong.Hash, addr, now) {
+			if pong.Verify() && c.pinged.Accept(pong.From, pong.Hash, addr, now) {
+				c.recordPeer(from)
+			}
+		} else if sameAddr(from, c.entrypoint) && pong.Verify() {
+			c.recordPeer(from) // pinged every tick to keep it listed
 		}
 	case packetContacts:
 		c.rxContacts.Add(uint64(decoded.ContactCount))
 	case packetPullRequest:
 		c.rxPullRequests.Add(1)
-		return c.sendPullResponse(conn, from)
+		return c.handlePullRequest(conn, decoded.PullRequest, from, shredVersion)
 	}
 	return nil
 }
@@ -808,7 +779,12 @@ func (c *Client) handleContactRecord(record contactRecord, shredVersion uint16) 
 	c.tvuPeerMu.Lock()
 	defer c.tvuPeerMu.Unlock()
 	version := record.version()
-	if previous, ok := c.tvuPeers[record.Pubkey]; ok && !version.newerThan(previous.version) {
+	previous, known := c.tvuPeers[record.Pubkey]
+	if known && !version.newerThan(previous.version) {
+		return
+	}
+	// Identities cost nothing to make. Expired entries leave on every push.
+	if !known && len(c.tvuPeers) >= 4*maxContacts {
 		return
 	}
 	// The decoder verified the original signed bytes. Retain those bytes for relay.

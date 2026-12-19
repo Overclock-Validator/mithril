@@ -151,7 +151,7 @@ func TestContactRelayRejectsInvalidContacts(t *testing.T) {
 }
 
 func TestContactRelayPacketAndStorageBounds(t *testing.T) {
-	var relay contactRelay
+	relay := contactRelay{limit: maxKnownGossipPeers}
 	now := wallclockMillis()
 	for i := 0; i < maxKnownGossipPeers+10; i++ {
 		info, key := relayFixture(t)
@@ -223,6 +223,7 @@ func TestContactRelayEvictionPreservesRoutingOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			client.relay.limit = maxKnownGossipPeers
 			target, key := relayFixture(t)
 			target.Wallclock = wallclockMillis() - 1000
 			targetRecord := contactRecordFromInfo(t, target, key)
@@ -345,8 +346,25 @@ func runRelayClient(t *testing.T, seed string, key *identity.Holder) (*Client, f
 	if seed == "" {
 		seed = addr
 	}
-	client, err := NewClient(Config{Entrypoint: seed, BindAddr: addr, TVUAddr: addr, AlpenglowAddr: addr,
+	return runClient(t, Config{Entrypoint: seed, BindAddr: addr, TVUAddr: addr, AlpenglowAddr: addr,
 		AdvertisedIP: "127.0.0.1", ShredVersion: 4321, Identity: key, PushInterval: 50 * time.Millisecond, PingInterval: 50 * time.Millisecond})
+}
+
+// runClusterClient starts a node the way a real one starts: the first with no
+// entrypoint, the others with nothing but one.
+func runClusterClient(t *testing.T, entrypoint string, shredVersion uint16) (*Client, func()) {
+	t.Helper()
+	cfg := Config{Entrypoint: entrypoint, BindAddr: "127.0.0.1:0", TVUAddr: "127.0.0.1:9000", ShredVersion: shredVersion,
+		PushInterval: 100 * time.Millisecond, PingInterval: 100 * time.Millisecond}
+	if entrypoint == "" {
+		cfg.AdvertisedIP = "127.0.0.1"
+	}
+	return runClient(t, cfg)
+}
+
+func runClient(t *testing.T, cfg Config) (*Client, func()) {
+	t.Helper()
+	client, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

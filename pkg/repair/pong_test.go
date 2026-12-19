@@ -2,7 +2,10 @@ package repair
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"testing"
+
+	"github.com/Overclock-Validator/mithril/pkg/gossip"
 )
 
 func TestRepairChallengePongRejectsMalformedAndForgedPackets(t *testing.T) {
@@ -14,10 +17,10 @@ func TestRepairChallengePongRejectsMalformedAndForgedPackets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	packet, expected, err := BuildPing(server)
-	if err != nil {
-		t.Fatal(err)
-	}
+	challenge := gossip.Ping{From: gossip.Pubkey(server.Public().(ed25519.PublicKey)), Token: [32]byte{1, 2, 3}}
+	copy(challenge.Signature[:], ed25519.Sign(server, challenge.Token[:]))
+	expected := gossip.Hash(sha256.Sum256(append([]byte("SOLANA_PING_PONG"), challenge.Token[:]...)))
+	packet := EncodePing(challenge, RequestOrphan)
 	ping, ok := DecodePing(packet)
 	if !ok {
 		t.Fatal("generated ping did not verify")
@@ -41,8 +44,5 @@ func TestRepairChallengePongRejectsMalformedAndForgedPackets(t *testing.T) {
 		if _, ok := DecodePong(malformed); ok {
 			t.Fatal("malformed pong accepted")
 		}
-	}
-	if _, _, err := BuildPing(nil); err == nil {
-		t.Fatal("invalid identity accepted")
 	}
 }

@@ -740,7 +740,7 @@ func decodeCrdsDataContactRecord(d *decoder) (contactRecord, error) {
 	case crdsDataContactInfo:
 		return decodeContactRecord(d)
 	default:
-		return contactRecord{}, errUnsupportedCRDSValue
+		return contactRecord{}, skipCrdsData(d, variant)
 	}
 }
 
