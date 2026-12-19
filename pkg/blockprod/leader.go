@@ -97,6 +97,7 @@ type LeaderLoop struct {
 	identity              *identity.Holder
 	accountsDb            *accountsdb.AccountsDb
 	broadcaster           turbine.PacketBroadcaster
+	repairHistory         *turbine.RepairHistory
 	shredVersion          uint16
 	userAgent             []byte
 	rewardCerts           RewardCertBuilder
@@ -150,10 +151,12 @@ type leaderProductionWindow struct {
 }
 
 type LeaderLoopConfig struct {
-	Controller     *Controller
-	Identity       *identity.Holder // read when a slot starts; the slot keeps that identity across a swap
-	AccountsDb     *accountsdb.AccountsDb
-	Broadcaster    turbine.PacketBroadcaster
+	Controller  *Controller
+	Identity    *identity.Holder // read when a slot starts; the slot keeps that identity across a swap
+	AccountsDb  *accountsdb.AccountsDb
+	Broadcaster turbine.PacketBroadcaster
+	// RepairHistory, if set, keeps produced shreds for repair serving.
+	RepairHistory  *turbine.RepairHistory
 	ShredVersion   uint16
 	UserAgent      []byte
 	EpochSchedule  *sealevel.SysvarEpochSchedule
@@ -205,6 +208,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		identity:              cfg.Identity,
 		accountsDb:            cfg.AccountsDb,
 		broadcaster:           cfg.Broadcaster,
+		repairHistory:         cfg.RepairHistory,
 		shredVersion:          cfg.ShredVersion,
 		userAgent:             cfg.UserAgent,
 		epochSchedule:         cfg.EpochSchedule,
@@ -1294,6 +1298,7 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 		producedBlock.AlpenglowBlockID = blockID
 		producedBlock.HasAlpenglowBlockID = true
 		global.SetAlpenglowBlockID(slot, blockID)
+		l.activeSess.RecordBlock(blockID, parentSlot, l.activeParentID)
 	}
 	if chained := l.activeSess.ChainedMerkleRoot(); chained != (solana.Hash{}) {
 		producedBlock.AlpenglowLastChainedRoot = chained
@@ -1447,6 +1452,7 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		ParentChainedMerkleRoot: parentChainedRoot,
 		Version:                 l.shredVersion,
 		Broadcaster:             l.broadcaster,
+		RepairHistory:           l.repairHistory,
 		UserAgent:               l.userAgent,
 	})
 	slotCtx, err := NewLeaderSlotCtx(slot, parentSlot, l.accountsDb, parentCtx, epochSchedule)

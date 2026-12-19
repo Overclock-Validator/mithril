@@ -88,6 +88,9 @@ type BlockFetchOpts struct {
 	RepairCatchupMaxGapSlots uint64
 	// Repair request-rate ceiling override, requests/second (0 = default).
 	RepairMaxRequestsPerSecond int
+	// TurbineServeRepair answers inbound Solana repair requests. An empty Addr
+	// disables it.
+	TurbineServeRepair turbine.ServeRepairConfig
 	// Shreds-only: RPC never fetches blocks (block.rpc_fallback=false).
 	DisableRPCBlockFetch bool
 	// TurbinePrewarm: boot-time shred collector to hand over (stop + drain)
@@ -2859,6 +2862,7 @@ func ReplayBlocks(
 		opts.TipSafetyMargin = blockFetchOpts.TipSafetyMargin
 		opts.RepairCatchupMaxGapSlots = blockFetchOpts.RepairCatchupMaxGapSlots
 		opts.RepairMaxRequestsPerSecond = blockFetchOpts.RepairMaxRequestsPerSecond
+		opts.TurbineServeRepair = blockFetchOpts.TurbineServeRepair
 		opts.DisableRPCBlockFetch = blockFetchOpts.DisableRPCBlockFetch
 		opts.ShredSpoolDir = blockFetchOpts.ShredSpoolDir
 		opts.AlpenglowRecovery = blockFetchOpts.AlpenglowRecovery

@@ -89,6 +89,9 @@ type SlotAssembler struct {
 	// (received and recovered) under the assembler lock, before the slot's
 	// state is dropped. Only RecoverSlotDataShreds sets it.
 	completedShreds func(state *slotState)
+	// servedBlockSink, when set, receives what repair serving needs of each
+	// completed slot (SetServedBlockSink).
+	servedBlockSink func(slot uint64, block *servedBlock, recovered []*Shred)
 	// Configured before ingestion; tests may replace it with a blocking probe.
 	// Production uses the process-wide bounded transaction verifier.
 	verifyTransactions func(context.Context, *block.Block) error
@@ -595,6 +598,15 @@ func (a *SlotAssembler) finalizeCompletion(work *slotCompletionWork, processed p
 	if a.completedShreds != nil {
 		a.completedShreds(state)
 	}
+	servedBlockSink := a.servedBlockSink
+	var recovered []*Shred
+	if servedBlockSink != nil && state.recoveredShreds > 0 {
+		for _, shred := range state.shreds {
+			if shred != nil && shred.Recovered {
+				recovered = append(recovered, shred)
+			}
+		}
+	}
 	a.releasePrefetchLocked(state)
 	delete(a.slots, state.slot)
 	a.completedSlots[state.slot] = struct{}{}
@@ -619,6 +631,18 @@ func (a *SlotAssembler) finalizeCompletion(work *slotCompletionWork, processed p
 	// outside the global assembler mutex, but finish it before block delivery.
 	if onComplete != nil {
 		onComplete(state.slot, lastIndex, lastIndex+1)
+	}
+	if servedBlockSink != nil {
+		var served *servedBlock
+		if blk.HasAlpenglowBlockID {
+			served = &servedBlock{
+				blockID:       blk.AlpenglowBlockID,
+				parentSlot:    blk.SourceParentSlot,
+				parentBlockID: blk.AlpenglowParentBlockID,
+				fecSetRoots:   processed.roots,
+			}
+		}
+		servedBlockSink(state.slot, served, recovered)
 	}
 	blk.MarkTurbineIngressTimings(processed.timings)
 	admissionStart := processed.completionReadyAt
@@ -781,6 +805,14 @@ func (a *SlotAssembler) slotState(slot uint64, version uint16) *slotState {
 // Must be set before ingestion starts.
 func (a *SlotAssembler) SetOnComplete(fn func(slot uint64, lastIndex uint32, shreds uint32)) {
 	a.onComplete = fn
+}
+
+// SetServedBlockSink registers a hook for repair serving. It gets the block's
+// ID and FEC set roots, if the ID is known, and the data shreds that recovery
+// rebuilt. It runs before the block is delivered, so it must not block. Must be
+// set before ingestion starts.
+func (a *SlotAssembler) SetServedBlockSink(fn func(slot uint64, block *servedBlock, recovered []*Shred)) {
+	a.servedBlockSink = fn
 }
 
 // SetEdgeRepairLag bounds the freshness-repair scan to slots within lag of

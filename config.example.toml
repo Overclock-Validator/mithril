@@ -504,6 +504,19 @@ name = "mithril"
     # [block].turbine_bind_addr; set either one (this key takes precedence).
     # bind_addr = "0.0.0.0:8001"
 
+    # UDP address advertised in gossip for Solana serve-repair. Mithril answers
+    # other nodes' signed repair requests from its verified on-disk shredstore.
+    # Open this port inbound. Defaults to 0.0.0.0:8003 when gossip_entrypoint
+    # and storage.shredstore are set; an explicit empty string disables it.
+    serve_repair_bind_addr = "0.0.0.0:8003"
+
+    # Disk, in GB, for shreds that only repair serving needs: slots replay is
+    # done with and blocks this node produced. 0 serves the last 512 slots only.
+    # serve_repair_history_gb = 8
+
+    # Upload limit for repair answers, in bytes per second.
+    # serve_repair_max_bytes_per_second = 12000000
+
     # UDP address where Mithril listens for gossip traffic. Leave empty to let
     # the OS choose an available port. Set a fixed port if your firewall/NAT
     # needs an explicit rule.

@@ -69,3 +69,6 @@ jobs:
         run: |
           go test -race -count=1 ./pkg/lthash
           go test -count=1 -tags purego ./pkg/lthash
+
+      - name: Gossip and networking regressions
+        run: go test -race -p 2 -count=1 ./pkg/gossip ./pkg/repair ./pkg/blockstream

@@ -170,11 +170,16 @@ var (
 	lightbringerQuiet            bool
 
 	// Native turbine receiver config
-	turbineBindAddr         string
-	turbineGossipEntrypoint string
-	turbineGossipBindAddr   string
-	turbineAdvertisedIP     string
-	turbineShredVersion     int
+	turbineBindAddr            string
+	turbineServeRepairBindAddr string
+	// turbineServeRepairHistoryGB and turbineServeRepairMaxBytes bound the disk
+	// and upload that serving other nodes may use.
+	turbineServeRepairHistoryGB int
+	turbineServeRepairMaxBytes  int
+	turbineGossipEntrypoint     string
+	turbineGossipBindAddr       string
+	turbineAdvertisedIP         string
+	turbineShredVersion         int
 	// turbineShredReceivers get copies of the shreds this validator
 	// broadcasts, and turbineShredRetransmitReceivers of the shreds it relays.
 	turbineShredReceivers           []*net.UDPAddr
@@ -264,6 +269,29 @@ func alpenglowAddrForGossip(bindAddr string) string {
 		return ""
 	}
 	return bindAddr
+}
+
+// defaultServeRepairHistoryGB is the disk kept for serving older slots and this
+// node's own blocks. It equals the cap of the spool beside it.
+const defaultServeRepairHistoryGB = 8
+
+// openServeRepair returns the repair service's configuration. The history lasts
+// for the whole run, across the prewarm receiver and every stream restart.
+func openServeRepair() turbine.ServeRepairConfig {
+	cfg := turbine.ServeRepairConfig{
+		Addr:              turbineServeRepairBindAddr,
+		MaxBytesPerSecond: turbineServeRepairMaxBytes,
+	}
+	if cfg.Addr == "" || turbineServeRepairHistoryGB == 0 {
+		return cfg
+	}
+	history, err := turbine.OpenRepairHistory(turbine.RepairHistoryDir(catchupShredSpoolDir()), int64(turbineServeRepairHistoryGB)<<30)
+	if err != nil {
+		mlog.Log.Warnf("repair serving is limited to recent slots: %v", err)
+		return cfg
+	}
+	cfg.History = history
+	return cfg
 }
 
 // catchupShredSpoolDir places the disposable verified-shred spool on the
@@ -631,6 +659,7 @@ func init() {
 	Run.Flags().StringVar(&blockSource, "block-source", "", "Block source: 'turbine', 'rpc', or 'lightbringer' (default: turbine for Alpenglow, rpc otherwise)")
 	Run.Flags().StringVar(&lightbringerEndpoint, "lightbringer-endpoint", "", "Address for Lightbringer endpoint (only used when block-source=lightbringer)")
 	Run.Flags().StringVar(&turbineBindAddr, "turbine-bind-addr", "", "UDP address for native turbine shred receiver (only used when block-source=turbine)")
+	Run.Flags().StringVar(&turbineServeRepairBindAddr, "turbine-serve-repair-bind-addr", "", "UDP address for inbound Solana repair requests (defaults to 0.0.0.0:8003 with gossip; explicit empty disables)")
 	Run.Flags().StringVar(&turbineGossipEntrypoint, "turbine-gossip-entrypoint", "", "Solana gossip entrypoint for native turbine tree joining")
 	Run.Flags().StringVar(&turbineGossipBindAddr, "turbine-gossip-bind-addr", "", "UDP address for native turbine gossip traffic (only used when block-source=turbine)")
 	Run.Flags().IntVar(&repairCatchupMaxGapSlots, "repair-catchup-max-gap-slots", 8192, "Fill resume gaps up to this many slots via turbine repair instead of RPC getBlock (0 = always RPC catchup)")
@@ -990,6 +1019,13 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if turbineBindAddr == "" {
 		turbineBindAddr = config.GetString("turbine.bind_addr")
 	}
+	turbineServeRepairExplicit := flagChanged("turbine-serve-repair-bind-addr") || config.IsSet("turbine.serve_repair_bind_addr")
+	turbineServeRepairBindAddr = getString("turbine-serve-repair-bind-addr", "turbine.serve_repair_bind_addr")
+	turbineServeRepairHistoryGB = defaultServeRepairHistoryGB
+	if config.IsSet("turbine.serve_repair_history_gb") {
+		turbineServeRepairHistoryGB = config.GetInt("turbine.serve_repair_history_gb")
+	}
+	turbineServeRepairMaxBytes = config.GetInt("turbine.serve_repair_max_bytes_per_second")
 	turbineGossipEntrypoint = getString("turbine-gossip-entrypoint", "turbine.gossip_entrypoint")
 	turbineGossipBindAddr = getString("turbine-gossip-bind-addr", "turbine.gossip_bind_addr")
 	turbineAdvertisedIP = getString("turbine-advertised-ip", "turbine.advertised_ip")
@@ -1097,6 +1133,19 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 		if turbineBindAddr == "" {
 			turbineBindAddr = "0.0.0.0:8001" // documented default shred port
 			mlog.Log.Infof("turbine bind address not set; defaulting to %s", turbineBindAddr)
+		}
+		if turbineServeRepairHistoryGB < 0 || turbineServeRepairMaxBytes < 0 {
+			return fmt.Errorf("turbine.serve_repair_history_gb and turbine.serve_repair_max_bytes_per_second must not be negative")
+		}
+		if turbineServeRepairBindAddr != "" && catchupShredSpoolDir() == "" {
+			return fmt.Errorf("turbine.serve_repair_bind_addr requires storage.shredstore")
+		}
+		if turbineGossipEntrypoint != "" && catchupShredSpoolDir() != "" && turbineServeRepairBindAddr == "" && !turbineServeRepairExplicit {
+			turbineServeRepairBindAddr = "0.0.0.0:8003"
+			mlog.Log.Infof("serve repair bind address not set; defaulting to %s", turbineServeRepairBindAddr)
+		}
+		if turbineServeRepairBindAddr != "" && turbineGossipEntrypoint == "" {
+			return fmt.Errorf("turbine.serve_repair_bind_addr requires turbine.gossip_entrypoint so the repair socket has an advertised validator identity")
 		}
 		if turbineShredVersion < 0 || turbineShredVersion > 0xffff {
 			return fmt.Errorf("turbine.shred_version must be between 0 and 65535")
@@ -1617,6 +1666,11 @@ func runLive(c *cobra.Command, args []string) error {
 	// the running receiver picks up per shred (self-healing, no restart).
 	// Fail-open: any error just means no (or later) prewarm.
 	var turbinePrewarm *blockstream.TurbinePrewarm
+	serveRepair := turbine.ServeRepairConfig{}
+	if blockSource == "turbine" {
+		serveRepair = openServeRepair()
+		defer serveRepair.History.Close()
+	}
 	if useTurbine && turbineBindAddr != "" && turbineGossipEntrypoint != "" {
 		var prewarmMu sync.Mutex
 		seedManifestStakes := func(m *snapshot.SnapshotManifest) bool {
@@ -1664,6 +1718,7 @@ func runLive(c *cobra.Command, args []string) error {
 			}
 			pw, err := blockstream.StartTurbinePrewarm(blockstream.TurbinePrewarmConfig{
 				BindAddr:                   turbineBindAddr,
+				ServeRepair:                serveRepair,
 				GossipEntrypoint:           turbineGossipEntrypoint,
 				GossipBindAddr:             turbineGossipBindAddr,
 				AdvertisedIP:               turbineAdvertisedIP,
@@ -2731,14 +2786,15 @@ postBootstrap:
 			advertisedIP = turbineAdvertisedIP
 		}
 		sharedGossip, err = gossip.NewClient(gossip.Config{
-			Entrypoint:    turbineGossipEntrypoint,
-			BindAddr:      turbineGossipBindAddr,
-			TVUAddr:       turbineBindAddr,
-			AlpenglowAddr: alpenglowAddrForGossip(alpenglowObserverBindAddr),
-			AdvertisedIP:  advertisedIP,
-			ShredVersion:  uint16(turbineShredVersion),
-			Identity:      validatorIdentity,
-			Name:          gossip.ClientName,
+			Entrypoint:      turbineGossipEntrypoint,
+			BindAddr:        turbineGossipBindAddr,
+			TVUAddr:         turbineBindAddr,
+			ServeRepairAddr: turbineServeRepairBindAddr,
+			AlpenglowAddr:   alpenglowAddrForGossip(alpenglowObserverBindAddr),
+			AdvertisedIP:    advertisedIP,
+			ShredVersion:    uint16(turbineShredVersion),
+			Identity:        validatorIdentity,
+			Name:            gossip.ClientName,
 		})
 		if err != nil {
 			klog.Fatalf("validator gossip client: %v", err)
@@ -2900,6 +2956,7 @@ postBootstrap:
 			Identity:              validatorIdentity,
 			AccountsDb:            accountsDb,
 			Broadcaster:           broadcaster,
+			RepairHistory:         serveRepair.History,
 			ShredVersion:          uint16(turbineShredVersion),
 			EpochSchedule:         epochSchedule,
 			AlpenglowClock:        true,
@@ -2985,6 +3042,7 @@ postBootstrap:
 		NearTipLookahead:           blockNearTipLookahead,
 		RepairCatchupMaxGapSlots:   uint64(repairCatchupMaxGapSlots),
 		RepairMaxRequestsPerSecond: repairMaxRequestsPerSecond,
+		TurbineServeRepair:         serveRepair,
 		DisableRPCBlockFetch:       !blockRPCFallback,
 		TurbinePrewarm:             turbinePrewarm,
 		PrewarmBlocks:              validatorPrewarmBlocks,
@@ -3504,6 +3562,9 @@ func printStartupInfo(commandName string) {
 	}
 	if blockSource == "turbine" && turbineBindAddr != "" {
 		fmt.Printf("  Turbine UDP:  %s%s%s\n", gold, turbineBindAddr, reset)
+	}
+	if blockSource == "turbine" && turbineServeRepairBindAddr != "" {
+		fmt.Printf("  Repair UDP:   %s%s%s\n", gold, turbineServeRepairBindAddr, reset)
 	}
 	if blockSource == "turbine" && turbineGossipEntrypoint != "" {
 		fmt.Printf("  Gossip:       %s%s%s\n", gold, turbineGossipEntrypoint, reset)

@@ -40,6 +40,7 @@ type BlockSourceOpts struct {
 	SourceType              BlockSourceType
 	LightbringerEndpoint    string
 	TurbineBindAddr         string
+	TurbineServeRepair      turbine.ServeRepairConfig // Addr empty: off. Identity and Store are filled in.
 	TurbineGossipEntrypoint string
 	TurbineGossipBindAddr   string
 	TurbineAdvertisedIP     string
@@ -434,6 +435,7 @@ type BlockSource struct {
 	// Lightbringer live-stream handoff
 	lightbringerEndpoint         string
 	turbineBindAddr              string
+	turbineServeRepair           turbine.ServeRepairConfig
 	repairMaxRequestsPerSecond   int
 	turbineGossipEntrypoint      string
 	turbineGossipBindAddr        string
@@ -802,6 +804,7 @@ func NewBlockSource(opts *BlockSourceOpts) *BlockSource {
 		catchupTipSafety:               tipSafetyMargin, // Store original for switching back to catchup
 		lightbringerEndpoint:           opts.LightbringerEndpoint,
 		turbineBindAddr:                opts.TurbineBindAddr,
+		turbineServeRepair:             opts.TurbineServeRepair,
 		repairCatchupMaxGapSlots:       opts.RepairCatchupMaxGapSlots,
 		repairMaxRequestsPerSecond:     opts.RepairMaxRequestsPerSecond,
 		shredSpoolDir:                  opts.ShredSpoolDir,

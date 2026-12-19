@@ -58,6 +58,7 @@ const prewarmProbeSlots = 64
 // BlockSource constructs its own.
 type TurbinePrewarmConfig struct {
 	BindAddr         string
+	ServeRepair      turbine.ServeRepairConfig
 	GossipEntrypoint string
 	GossipBindAddr   string
 	AdvertisedIP     string
@@ -100,14 +101,15 @@ func StartTurbinePrewarm(cfg TurbinePrewarmConfig) (*TurbinePrewarm, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	gossipCfg := gossipclient.Config{
-		Entrypoint:    cfg.GossipEntrypoint,
-		BindAddr:      cfg.GossipBindAddr,
-		TVUAddr:       cfg.BindAddr,
-		AlpenglowAddr: cfg.AlpenglowAddr,
-		AdvertisedIP:  cfg.AdvertisedIP,
-		ShredVersion:  cfg.ShredVersion,
-		Identity:      cfg.Identity,
-		Name:          gossipclient.ClientName,
+		Entrypoint:      cfg.GossipEntrypoint,
+		BindAddr:        cfg.GossipBindAddr,
+		TVUAddr:         cfg.BindAddr,
+		ServeRepairAddr: cfg.ServeRepair.Addr,
+		AlpenglowAddr:   cfg.AlpenglowAddr,
+		AdvertisedIP:    cfg.AdvertisedIP,
+		ShredVersion:    cfg.ShredVersion,
+		Identity:        cfg.Identity,
+		Name:            gossipclient.ClientName,
 	}
 	client, err := gossipclient.NewClient(gossipCfg)
 	if err != nil {
@@ -150,6 +152,15 @@ func StartTurbinePrewarm(cfg TurbinePrewarmConfig) (*TurbinePrewarm, error) {
 			receiver.SetShredSpool(spool)
 			if dir, aerr := turbine.ArchiveFromEnv(spool); aerr != nil {
 				mlog.Log.FileOnlyf("prewarm shred archive disabled (%s): %v", dir, aerr)
+			}
+			if cfg.ServeRepair.Addr != "" {
+				serve := cfg.ServeRepair
+				serve.Identity = client.Identity()
+				if err := receiver.SetServeRepair(serve); err != nil {
+					cancel()
+					spool.Close()
+					return nil, fmt.Errorf("prewarm serve repair setup: %w", err)
+				}
 			}
 			// Assemble the resume-adjacent window in RAM; spool the far
 			// edge to disk only.
