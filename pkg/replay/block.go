@@ -566,11 +566,11 @@ func extractAndDedupeBlockAccts(block *b.Block) ([]solana.PublicKey, int) {
 	return pubkeys, writableAccountCount
 }
 
-func includeAlpenglowParentStateAccounts(pubkeys []solana.PublicKey, alpenglowClock bool) []solana.PublicKey {
+func includeAlpenglowParentStateAccounts(pubkeys []solana.PublicKey, alpenglowClock bool, bankFeatures ...*features.Features) []solana.PublicKey {
 	if !alpenglowClock {
 		return pubkeys
 	}
-	nanoClockAddr := NanosecondClockAccountAddr()
+	nanoClockAddr := NanosecondClockAccountAddr(bankFeatures...)
 	if slices.Contains(pubkeys, nanoClockAddr) {
 		return pubkeys
 	}
@@ -723,13 +723,19 @@ func recordSysvarAccountReadStats(dst *metrics.AccountLoader, src accountsdb.Acc
 // sysvars are installed: the parent's, from the same sources the SlotHashes
 // update below uses, with the parent slot's hash at the front, exactly as
 // that update and PrepareLeaderSlotSysvars derive them.
-func blockSlotHashes(accountsDb blockAccountSource, block *b.Block, parentBankSysvars *sealevel.BankSysvars) (sealevel.SysvarSlotHashes, error) {
+func blockSlotHashes(accountsDb blockAccountSource, block *b.Block, parentBankSysvars *sealevel.BankSysvars, genesisParent ...*GenesisReplayBootstrap) (sealevel.SysvarSlotHashes, error) {
 	var slotHashes sealevel.SysvarSlotHashes
 	switch {
 	case parentBankSysvars != nil:
 		parentSlotHashes, ok := parentBankSysvars.SlotHashes()
 		if !ok {
-			return nil, errors.New("SlotHashes sysvar is absent from parent bank snapshot")
+			// Only the first child of genesis has no parent SlotHashes.
+			if len(genesisParent) != 1 {
+				return nil, errors.New("SlotHashes sysvar is absent from parent bank snapshot")
+			}
+			if _, err := genesisParent[0].slotHashesAccount(block, parentBankSysvars); err != nil {
+				return nil, err
+			}
 		}
 		slotHashes = append(slotHashes, parentSlotHashes...)
 	case sealevel.SysvarCache.SlotHashes.Sysvar != nil:
@@ -755,10 +761,11 @@ func loadBlockAccountsAndUpdateSysvars(
 	parentBankSysvars *sealevel.BankSysvars,
 	planner *preparedDependencyPlanner,
 	minOverlayKeys int,
+	genesisParent ...*GenesisReplayBootstrap,
 ) (accounts.Accounts, accounts.Accounts, int, *sealevel.BankSysvars, error) {
 	var bankSysvars *sealevel.BankSysvars
 	phaseStart := time.Now()
-	slotHashes, err := blockSlotHashes(accountsDb, block, parentBankSysvars)
+	slotHashes, err := blockSlotHashes(accountsDb, block, parentBankSysvars, genesisParent...)
 	if err != nil {
 		return nil, nil, 0, bankSysvars, err
 	}
@@ -783,7 +790,7 @@ func loadBlockAccountsAndUpdateSysvars(
 	// mentions it. Pin the exact parent account (or AccountsDB's tombstone for
 	// absence) in the same batch snapshot as all other execution accounts. This
 	// preserves both the footer bounds anchor and the AccountsLtHash before-image.
-	dedupedAccts = includeAlpenglowParentStateAccounts(dedupedAccts, alpenglowClock)
+	dedupedAccts = includeAlpenglowParentStateAccounts(dedupedAccts, alpenglowClock, block.Features)
 	publicationCapacity := max(publicationMapCapacity(block, uniqueWritableAccounts, alpenglowClock), minOverlayKeys)
 	metrics.GlobalBlockReplay.AccountLoader.DedupeBlockAccounts.AddTimingSince(phaseStart)
 	ctx := context.Background()
@@ -906,11 +913,17 @@ func loadBlockAccountsAndUpdateSysvars(
 				var ok bool
 				slotHashesAcct, ok = parentBankSysvars.CloneAccount(sealevel.SysvarSlotHashesAddr)
 				if !ok {
-					panic("required SlotHashes sysvar is absent from parent bank snapshot")
+					if len(genesisParent) != 1 {
+						return nil, nil, 0, nil, fmt.Errorf("required SlotHashes sysvar is absent from parent bank snapshot")
+					}
+					slotHashesAcct, err = genesisParent[0].slotHashesAccount(block, parentBankSysvars)
+					if err != nil {
+						return nil, nil, 0, nil, err
+					}
 				}
-				parentSlotHashes, ok := parentBankSysvars.SlotHashes()
-				if !ok {
-					panic("decoded SlotHashes sysvar is absent from parent bank snapshot")
+				parentSlotHashes, decoded := parentBankSysvars.SlotHashes()
+				if ok && !decoded {
+					return nil, nil, 0, nil, fmt.Errorf("decoded SlotHashes sysvar is absent from parent bank snapshot")
 				}
 				// Update mutates the slice; detach it while sharing every other
 				// decoded sysvar with the immutable parent snapshot.
@@ -936,7 +949,7 @@ func loadBlockAccountsAndUpdateSysvars(
 				// so overwrite it with the authoritative data from SysvarCache.
 				// This ensures BPF programs reading the account data directly see correct values.
 				slotHashes = *sealevel.SysvarCache.SlotHashes.Sysvar
-				newData := slotHashes.MustMarshal()
+				newData := paddedSysvarData(slotHashes.MustMarshal(), len(slotHashesAcct.Data))
 				if len(newData) != len(slotHashesAcct.Data) {
 					panic(fmt.Sprintf("SlotHashes data length mismatch: marshaled=%d, account=%d",
 						len(newData), len(slotHashesAcct.Data)))
@@ -955,7 +968,7 @@ func loadBlockAccountsAndUpdateSysvars(
 			// Now update with the new slot/bankhash
 			slotHashes.Update(block.Slot, block.ParentSlot, block.ParentBankhash)
 			newSlotHashesBytes := slotHashes.MustMarshal()
-			slotHashesAcct.Data = newSlotHashesBytes
+			slotHashesAcct.Data = paddedSysvarData(newSlotHashesBytes, len(slotHashesAcct.Data))
 			sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
 			sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
 			err = accts.SetAccountWithoutLock(sealevel.SysvarSlotHashesAddr, slotHashesAcct)
@@ -995,7 +1008,7 @@ func loadBlockAccountsAndUpdateSysvars(
 					// so overwrite it with the authoritative data from SysvarCache.
 					// This ensures BPF programs reading the account data directly see correct values.
 					recentBlockhashes := sealevel.SysvarCache.RecentBlockHashes.Sysvar
-					newData := recentBlockhashes.MustMarshal()
+					newData := paddedSysvarData(recentBlockhashes.MustMarshal(), len(recentBlockhashesAcct.Data))
 					if len(newData) != len(recentBlockhashesAcct.Data) {
 						panic(fmt.Sprintf("RecentBlockhashes data length mismatch: marshaled=%d, account=%d",
 							len(newData), len(recentBlockhashesAcct.Data)))
@@ -3841,20 +3854,15 @@ func ReplayBlocks(
 		}
 
 		// post-epoch boundary rewards distribution
-		if partitionedEpochRewardsEnabled && partitionedRewardsInfo != nil && currentSlot >= partitionedRewardsInfo.FirstStakingRewardSlot && partitionedRewardsInfo.NumRewardPartitionsRemaining > 0 {
-			distributedAccts, parentDistributedAccts, stakeCommissions := distributePartitionedEpochRewardsForSlot(acctsDb, lastSlotCtx, block.EpochUpdatedAccts, replayCtx, partitionedRewardsInfo, currentSlot, block.BlockHeight, block.Epoch)
-			if err := replaceInflationRewardRecords(block, distributedAccts, parentDistributedAccts, rpc.RewardTypeStaking, stakeCommissions); err != nil {
-				result.Error = err
-				mlog.Log.Errorf("%v", err)
-				break
-			}
-			block.EpochUpdatedAccts = append(block.EpochUpdatedAccts, distributedAccts...)
-			block.ParentEpochUpdatedAccts = append(block.ParentEpochUpdatedAccts, parentDistributedAccts...)
+		distribution := partitionedRewardsInfo
+		if !partitionedEpochRewardsEnabled {
+			distribution = nil
 		}
-
-		block.EpochUpdatedAccts, block.ParentEpochUpdatedAccts = coalesceEpochAccountUpdates(
-			block.EpochUpdatedAccts, block.ParentEpochUpdatedAccts,
-		)
+		if err := distributeEpochRewardsForBlock(acctsDb, lastSlotCtx, replayCtx, distribution, block); err != nil {
+			result.Error = err
+			mlog.Log.Errorf("%v", err)
+			break
+		}
 
 		processBlockStart := time.Now()
 		metrics.GlobalBlockReplay.PreprocessBlock.AddTiming(processBlockStart.Sub(start))
@@ -5369,6 +5377,7 @@ func ProcessBlock(
 	transactionStatuses *TransactionStatusCache,
 	alpenglowClock bool,
 	parentBankSysvars *sealevel.BankSysvars,
+	genesisParent ...*GenesisReplayBootstrap,
 ) (*sealevel.SlotCtx, error) {
 	if block == nil {
 		return nil, errors.New("validate transaction messages: nil block")
@@ -5423,7 +5432,7 @@ func ProcessBlock(
 	start := time.Now()
 	exec.setReplayStage("load_accounts")
 	loadAcctsRegion := trace.StartRegion(exec.ctx, "LoadBlockAccounts")
-	accts, parentAccts, accountMapCapacity, bankSysvars, err := loadBlockAccountsAndUpdateSysvars(exec.blockSrc, block, epochSchedule, alpenglowClock, parentBankSysvars, planner, 0)
+	accts, parentAccts, accountMapCapacity, bankSysvars, err := loadBlockAccountsAndUpdateSysvars(exec.blockSrc, block, epochSchedule, alpenglowClock, parentBankSysvars, planner, 0, genesisParent...)
 	loadAcctsRegion.End()
 	if err != nil {
 		return nil, fmt.Errorf("load slot accounts and update sysvars at slot %d: %w", block.Slot, err)

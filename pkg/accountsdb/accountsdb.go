@@ -25,6 +25,9 @@ import (
 )
 
 type AccountsDb struct {
+	storeLock        *accountsDbStoreLock
+	shutdownOnce     sync.Once
+	shutdownErr      error
 	Index            *pebble.DB
 	BankHashStore    *pebble.DB
 	AcctsDir         string   // primary accounts directory; its parent holds the metadata
@@ -140,28 +143,89 @@ func NewAccountsIndexPebbleOptions(logger pebble.Logger) *pebble.Options {
 	}
 }
 
+// OpenDb opens the AccountsDB store while holding the same store guard
+// used by genesis initialization.
 func OpenDb(accountsDbDir string) (*AccountsDb, error) {
 	return OpenDbPaths([]string{accountsDbDir})
 }
 
-func OpenDbPaths(accountsPaths []string) (*AccountsDb, error) {
+// OpenDbPaths opens a store whose appendvecs are spread over several
+// directories. The first holds all metadata and the store lock.
+func OpenDbPaths(accountsPaths []string) (_ *AccountsDb, retErr error) {
 	if err := ValidateAccountsPaths(accountsPaths); err != nil {
 		return nil, err
 	}
-	// The first path holds all metadata (index, manifest, state); every path
-	// holds an "accounts" dir with that disk's share of the appendvecs.
-	accountsDbDir := accountsPaths[0]
-	// The per-disk big-file layout (num_shards, accounts/data) was replaced
-	// before release; such a store must be rebuilt from a snapshot.
-	if _, err := os.Stat(filepath.Join(accountsDbDir, "num_shards")); err == nil {
-		return nil, fmt.Errorf("AccountsDB at %s uses the retired per-disk big-file layout; rebuild it from a snapshot", accountsDbDir)
+	// Report a wrong directory list as such even while the store is in use.
+	if err := checkStoreLayout(accountsPaths); err != nil {
+		return nil, err
 	}
-	built, err := readAccountsDirCount(accountsDbDir)
+	guard, err := AcquireExclusiveAccountsDbStore(accountsPaths[0])
 	if err != nil {
 		return nil, err
 	}
+	defer func() { retErr = errors.Join(retErr, guard.Close()) }()
+	return openDbWithStoreGuard(accountsPaths, guard, false, false)
+}
+
+// OpenDbWithStoreGuard reopens an existing store, transferring guard ownership
+// only after both databases have opened successfully.
+func OpenDbWithStoreGuard(root string, guard *AccountsDbStoreGuard) (*AccountsDb, error) {
+	return OpenDbPathsWithStoreGuard([]string{root}, guard)
+}
+
+func OpenDbPathsWithStoreGuard(accountsPaths []string, guard *AccountsDbStoreGuard) (*AccountsDb, error) {
+	return openDbWithStoreGuard(accountsPaths, guard, false, true)
+}
+
+// CreateDbWithStoreGuard creates both indexes exclusively. The caller must
+// prepare the appendvecs and bootstrap sidecars under this same guard first.
+func CreateDbWithStoreGuard(root string, guard *AccountsDbStoreGuard) (*AccountsDb, error) {
+	return openDbWithStoreGuard([]string{root}, guard, true, false)
+}
+
+func openDbWithStoreGuard(accountsPaths []string, guard *AccountsDbStoreGuard, create, existing bool) (*AccountsDb, error) {
+	if err := ValidateAccountsPaths(accountsPaths); err != nil {
+		return nil, err
+	}
+	var result *AccountsDb
+	err := guard.transferAccountsDbStoreLockOnSuccess(accountsPaths[0], func(lock *accountsDbStoreLock) error {
+		db, err := openDbLocked(accountsPaths, create, existing)
+		if err != nil {
+			return err
+		}
+		db.storeLock = lock
+		result = db
+		return nil
+	})
+	return result, err
+}
+
+func checkStoreLayout(accountsPaths []string) error {
+	accountsDbDir := accountsPaths[0]
+	if err := RejectUnsupportedIndexArtifacts(accountsDbDir); err != nil {
+		return err
+	}
+	// The per-disk big-file layout (num_shards, accounts/data) was replaced
+	// before release; such a store must be rebuilt from a snapshot.
+	if _, err := os.Stat(filepath.Join(accountsDbDir, "num_shards")); err == nil {
+		return fmt.Errorf("AccountsDB at %s uses the retired per-disk big-file layout; rebuild it from a snapshot", accountsDbDir)
+	}
+	built, err := readAccountsDirCount(accountsDbDir)
+	if err != nil {
+		return err
+	}
 	if built != len(accountsPaths) {
-		return nil, fmt.Errorf("configured %d accounts directories but the AccountsDB was built with %d; rebuild required", len(accountsPaths), built)
+		return fmt.Errorf("configured %d accounts directories but the AccountsDB was built with %d; rebuild required", len(accountsPaths), built)
+	}
+	return nil
+}
+
+func openDbLocked(accountsPaths []string, create, existing bool) (*AccountsDb, error) {
+	// The first path holds all metadata (index, manifest, state); every path
+	// holds an "accounts" dir with that disk's share of the appendvecs.
+	accountsDbDir := accountsPaths[0]
+	if err := checkStoreLayout(accountsPaths); err != nil {
+		return nil, err
 	}
 	// check for existence of the 'accounts' directories, which hold the appendvecs
 	appendVecsDirs := make([]string, len(accountsPaths))
@@ -172,11 +236,21 @@ func OpenDbPaths(accountsPaths []string) (*AccountsDb, error) {
 		}
 	}
 	appendVecsDir := appendVecsDirs[0]
+	if err := ValidateCacheSettings(); err != nil {
+		return nil, err
+	}
+	largestFileId, err := ValidateLargestFileID(accountsDbDir)
+	if err != nil {
+		return nil, fmt.Errorf("reading largest_file_id: %w", err)
+	}
 
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	opts := NewAccountsIndexPebbleOptions(silentLogger{})
-	if err := ValidateCacheSettings(); err != nil {
-		return nil, err
+	opts.ErrorIfExists, opts.ErrorIfNotExists = create, existing
+	// Creation must durably publish the genesis index even if the caller
+	// configured WAL-less replay (which relies on subsequent fold manifests).
+	if create {
+		opts.DisableWAL = false
 	}
 	opts.Cache = pebble.NewCache(int64(IndexCacheMaxMB) << 20)
 	opts.EventListener = pebbleEventListener("index")
@@ -189,39 +263,43 @@ func OpenDbPaths(accountsPaths []string) (*AccountsDb, error) {
 	}
 
 	bankhashDir := filepath.Join(accountsDbDir, "bankhash_db")
-	bankhashDb, err := openUpgradingPebble(bankhashDir, &pebble.Options{Logger: silentLogger{}, EventListener: pebbleEventListener("bankhash")})
+	bankhashDb, err := openUpgradingPebble(bankhashDir, &pebble.Options{Logger: silentLogger{}, EventListener: pebbleEventListener("bankhash"), ErrorIfExists: create, ErrorIfNotExists: existing})
 	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("opening bankhashDir=%s: %w", bankhashDir, err)
+		return nil, errors.Join(fmt.Errorf("opening bankhashDir=%s: %w", bankhashDir, err), db.Close())
 	}
 
 	accountsDb := &AccountsDb{
-		IndexWALDisabled: DisableIndexWAL, Index: db, BankHashStore: bankhashDb, AcctsDir: appendVecsDir, AcctsDirs: appendVecsDirs}
-	largestBytes, err := os.ReadFile(filepath.Join(accountsDbDir, "largest_file_id"))
-	if err == nil && len(largestBytes) != 8 {
-		err = fmt.Errorf("expected 8 bytes, found %d", len(largestBytes))
-	}
-	if err != nil {
-		bankhashDb.Close()
-		db.Close()
-		return nil, fmt.Errorf("reading largest_file_id: %w", err)
-	}
-	accountsDb.LargestFileId.Store(binary.LittleEndian.Uint64(largestBytes))
+		IndexWALDisabled: opts.DisableWAL, Index: db, BankHashStore: bankhashDb, AcctsDir: appendVecsDir, AcctsDirs: appendVecsDirs}
+	accountsDb.LargestFileId.Store(largestFileId)
 	accountsDb.bindLockDiagnostics()
-
 	return accountsDb, nil
 }
 
+// Shutdown closes both databases and then releases the store lock.
+// Once started it finishes closing even if ctx is cancelled during shutdown.
+func (accountsDb *AccountsDb) Shutdown(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	accountsDb.shutdownOnce.Do(func() {
+		mlog.Log.Infof("CloseDb: syncing and closing Index...")
+		if accountsDb.Index != nil {
+			accountsDb.shutdownErr = errors.Join(accountsDb.shutdownErr, accountsDb.Index.Close())
+		}
+		mlog.Log.Infof("CloseDb: syncing and closing BankHashStore...")
+		if accountsDb.BankHashStore != nil {
+			accountsDb.shutdownErr = errors.Join(accountsDb.shutdownErr, accountsDb.BankHashStore.Close())
+		}
+		accountsDb.shutdownErr = errors.Join(accountsDb.shutdownErr, accountsDb.storeLock.Close())
+		mlog.Log.Infof("CloseDb: done\n") // extra newline for spacing after close
+	})
+	return accountsDb.shutdownErr
+}
+
 func (accountsDb *AccountsDb) CloseDb() {
-	mlog.Log.Infof("CloseDb: syncing and closing Index...")
-	if err := accountsDb.Index.Close(); err != nil {
-		mlog.Log.Errorf("CloseDb: Index.Close() error: %v", err)
+	if err := accountsDb.Shutdown(context.Background()); err != nil {
+		mlog.Log.Errorf("CloseDb: %v", err)
 	}
-	mlog.Log.Infof("CloseDb: syncing and closing BankHashStore...")
-	if err := accountsDb.BankHashStore.Close(); err != nil {
-		mlog.Log.Errorf("CloseDb: BankHashStore.Close() error: %v", err)
-	}
-	mlog.Log.Infof("CloseDb: done\n") // extra newline for spacing after close
 }
 
 func (accountsDb *AccountsDb) InitCaches() {

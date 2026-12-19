@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,14 +45,15 @@ func BuildAccountsDbAuto(
 	blockDir string,
 	snapCfg snapshotdl.SnapshotConfig,
 	dp *progress.DualProgress,
-) (*accountsdb.AccountsDb, *SnapshotManifest, error) {
-	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
+) (_ *accountsdb.AccountsDb, _ *SnapshotManifest, retErr error) {
+	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
+	guard, err := prepareSnapshotStore(accountsPaths)
+	if err != nil {
 		return nil, nil, err
 	}
+	defer func() { retErr = errors.Join(retErr, guard.Close()) }()
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
-	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
-	CleanAccountsDbDirs(accountsPaths)
 
 	mlog.Log.Infof("Parsing full snapshot manifest...")
 	manifest, err := UnmarshalManifestFromSnapshot(ctx, fullSnapshotFile, accountsDbDir)
@@ -316,7 +318,7 @@ func BuildAccountsDbAuto(
 	}
 	bankhashDb.Close()
 
-	accountsDb, err := accountsdb.OpenDbPaths(accountsPaths)
+	accountsDb, err := accountsdb.OpenDbPathsWithStoreGuard(accountsPaths, guard)
 	if err != nil {
 		return nil, nil, err
 	}

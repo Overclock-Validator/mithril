@@ -870,6 +870,9 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if len(accountsPaths) == 0 {
 		return fmt.Errorf("no accounts path configured (set storage.accounts)")
 	}
+	if err := state.RejectGenesisLaunch(accountsPaths[0]); err != nil {
+		return err
+	}
 	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
 		return err
 	}

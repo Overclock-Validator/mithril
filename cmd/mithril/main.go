@@ -11,6 +11,7 @@ import (
 	"github.com/Overclock-Validator/mithril/cmd/mithril/configcmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/corpuscmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/dashboardcmd"
+	"github.com/Overclock-Validator/mithril/cmd/mithril/genesiscmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/node"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/setidentitycmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/setupcmd"
@@ -54,6 +55,7 @@ func init() {
 	cmd.PersistentFlags().StringVar(&config.ConfigFile, "config", "", "Path to TOML config file")
 
 	cmd.AddCommand(
+		genesiscmd.NewCommand(),
 		&node.Run,                  // Primary command for running Mithril
 		&node.Backtest,             // Offline replay of a shredcap capture
 		&alpenglowcmd.AlpenglowCmd, // Alpenglow diagnostics and tools

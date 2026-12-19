@@ -57,7 +57,10 @@ func (db *AccountsDb) RecoverFoldState() (RecoveryResult, error) {
 	// Recovery, rewind and their forensic moves change the directory outside
 	// compaction's tracking; the next compaction cycle rescans it.
 	defer db.invalidateCompactionInventoryLocked()
+	return db.recoverFoldStateLocked()
+}
 
+func (db *AccountsDb) recoverFoldStateLocked() (RecoveryResult, error) {
 	res := RecoveryResult{}
 
 	meta, haveMeta, err := db.readFoldMeta()
