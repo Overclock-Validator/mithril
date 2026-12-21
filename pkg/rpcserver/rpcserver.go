@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -69,6 +71,9 @@ type RpcServer struct {
 
 	clusterRPCEndpoints []string
 	clusterNodesFetcher clusterNodesFetcher
+	// gossipTPUs, when set, gives leaders' TPU QUIC sockets for a node with
+	// no cluster RPC endpoints (see SetGossipTPUSource).
+	gossipTPUs atomic.Pointer[func() map[solana.PublicKey]netip.AddrPort]
 	// transactionSender is injectable for tests; production supports QUIC with UDP fallback.
 	transactionSender                 transactionSender
 	sendTransactionLeaderForwardCount uint64

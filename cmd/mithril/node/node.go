@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2929,6 +2930,21 @@ postBootstrap:
 		}
 		if err := sharedGossip.SetTPUQUIC(tpuAdvertise); err != nil {
 			mlog.Log.Warnf("validator gossip TPU advertisement: %v", err)
+		}
+		// Without cluster RPC endpoints, sendTransaction finds the leaders'
+		// TPU sockets in gossip, this validator's own included.
+		if rpcServer != nil && len(rpcEndpoints) == 0 {
+			unmap := func(a netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(a.Addr().Unmap(), a.Port()) }
+			self, selfAddr := validatorIdentity.PublicKey(), unmap(tpuAdvertise.AddrPort())
+			rpcServer.SetGossipTPUSource(func() map[solana.PublicKey]netip.AddrPort {
+				peers := sharedGossip.TPUQUICPeers()
+				out := make(map[solana.PublicKey]netip.AddrPort, len(peers)+1)
+				for identity, addr := range peers {
+					out[identity] = unmap(addr.AddrPort())
+				}
+				out[self] = selfAddr
+				return out
+			})
 		}
 		// Harmonic is optional. Without it the leader loop has no hooks and
 		// its banks admit TPU transactions from the start.

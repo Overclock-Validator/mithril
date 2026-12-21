@@ -511,6 +511,9 @@ func (rpcServer *RpcServer) fetchClusterNodes(ctx context.Context) ([]*solanarpc
 		endpoints = configuredSendTransactionRPCEndpoints()
 	}
 	if len(endpoints) == 0 {
+		if source := rpcServer.gossipTPUs.Load(); source != nil {
+			return clusterNodesFromTPUs((*source)()), nil
+		}
 		return nil, fmt.Errorf("no cluster RPC endpoints configured for sendTransaction leader resolution")
 	}
 
@@ -528,6 +531,29 @@ func (rpcServer *RpcServer) fetchClusterNodes(ctx context.Context) ([]*solanarpc
 		lastErr = fmt.Errorf("unable to fetch cluster nodes")
 	}
 	return nil, lastErr
+}
+
+// SetGossipTPUSource gives sendTransaction the leaders' TPU QUIC sockets from
+// gossip, for a node without cluster RPC endpoints, such as one of a network
+// started from its own genesis. Configured endpoints still take precedence.
+func (rpcServer *RpcServer) SetGossipTPUSource(source func() map[solana.PublicKey]netip.AddrPort) {
+	if source == nil {
+		rpcServer.gossipTPUs.Store(nil)
+		return
+	}
+	rpcServer.gossipTPUs.Store(&source)
+}
+
+func clusterNodesFromTPUs(tpus map[solana.PublicKey]netip.AddrPort) []*solanarpc.GetClusterNodesResult {
+	nodes := make([]*solanarpc.GetClusterNodesResult, 0, len(tpus))
+	for identity, addr := range tpus {
+		if !addr.IsValid() {
+			continue
+		}
+		quic := addr.String()
+		nodes = append(nodes, &solanarpc.GetClusterNodesResult{Pubkey: identity, TPUQUIC: &quic})
+	}
+	return nodes
 }
 
 func (rpcServer *RpcServer) refreshLeaderTPUCache(ctx context.Context) error {

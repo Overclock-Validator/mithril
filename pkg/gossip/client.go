@@ -83,6 +83,9 @@ type Client struct {
 	alpenglowPeerMu sync.Mutex
 	alpenglowPeers  map[Pubkey]AlpenglowPeer
 
+	tpuPeerMu sync.Mutex
+	tpuPeers  map[Pubkey]AlpenglowPeer // AlpenglowAddr holds the TPU QUIC socket
+
 	rxPackets        atomic.Uint64
 	txPackets        atomic.Uint64
 	rxDecodeErrors   atomic.Uint64
@@ -225,6 +228,7 @@ func NewClient(cfg Config) (*Client, error) {
 		repairPeers:        make(map[Pubkey]RepairPeer),
 		tvuPeers:           make(map[Pubkey]TVUPeer),
 		alpenglowPeers:     make(map[Pubkey]AlpenglowPeer),
+		tpuPeers:           make(map[Pubkey]AlpenglowPeer),
 	}, nil
 }
 
@@ -799,6 +803,7 @@ func (c *Client) handleContactRecord(record contactRecord, shredVersion uint16) 
 	}
 	c.recordRepairPeerRecord(record)
 	c.recordAlpenglowPeerRecord(record)
+	c.recordTPUPeerRecord(record)
 	// Expire ordering no earlier than the service endpoints it protects.
 	c.tvuPeers[record.Pubkey] = TVUPeer{
 		Pubkey:   record.Pubkey,
@@ -1022,6 +1027,37 @@ func (c *Client) recordAlpenglowPeerRecord(record contactRecord) {
 		AlpenglowAddr: addr,
 		LastSeen:      time.Now(),
 	}
+}
+
+func (c *Client) recordTPUPeerRecord(record contactRecord) {
+	addr := record.Sockets[socketTagTPUQUIC].UDPAddr()
+	c.tpuPeerMu.Lock()
+	defer c.tpuPeerMu.Unlock()
+	if addr == nil {
+		delete(c.tpuPeers, record.Pubkey)
+		return
+	}
+	c.tpuPeers[record.Pubkey] = AlpenglowPeer{Pubkey: record.Pubkey, AlpenglowAddr: addr, LastSeen: time.Now()}
+}
+
+// TPUQUICPeers returns the non-expired TPU QUIC sockets other nodes publish
+// in their signed contacts, by identity.
+func (c *Client) TPUQUICPeers() map[solana.PublicKey]*net.UDPAddr {
+	if c == nil {
+		return nil
+	}
+	now := time.Now()
+	c.tpuPeerMu.Lock()
+	defer c.tpuPeerMu.Unlock()
+	out := make(map[solana.PublicKey]*net.UDPAddr, len(c.tpuPeers))
+	for key, peer := range c.tpuPeers {
+		if now.Sub(peer.LastSeen) > peerExpirationWindow {
+			delete(c.tpuPeers, key)
+			continue
+		}
+		out[solana.PublicKey(key)] = cloneUDPAddr(peer.AlpenglowAddr)
+	}
+	return out
 }
 
 func (c *Client) recordTx() {
