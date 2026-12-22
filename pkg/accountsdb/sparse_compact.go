@@ -38,7 +38,7 @@ type sparseCompactionPlan struct {
 // The cycle validates its view before changing any files. The caller has
 // excluded every in-horizon or parked whole-file pin.
 func (cycle *compactionCycle) sparsifyFile(c compactCandidate, undo map[uint64][32]byte, indexCache *sparseIndexCache) (reclaimed, scanned int64, deleted bool, err error) {
-	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (sparseCompactionPlan, error) {
+	plan, err := readCompactionPlan(cycle, c.slot, c.fileId, func(index pebble.Reader) (sparseCompactionPlan, error) {
 		return planSparseCompaction(index, c, undo, indexCache)
 	})
 	if err != nil {

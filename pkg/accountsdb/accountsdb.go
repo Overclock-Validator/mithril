@@ -74,6 +74,7 @@ type AccountsDb struct {
 	durableThrough atomic.Uint64 // observability: highest durably folded slot
 	foldHooks      foldTestHooks // test-only crash injection
 	foldPhase      foldPhase     // what CommitBatch is doing now, for slow-load attribution
+	snapshotHold   snapshotHold  // account files a snapshot still needs; compaction leaves them alone
 
 	// Keep compaction cycles serialized across unlocked scans. foldMu guards
 	// the inventory generation and the active candidate's validity.
