@@ -2750,6 +2750,13 @@ postBootstrap:
 	if alpenglowEpochSchedule == nil {
 		klog.Fatalf("Alpenglow consensus requires an epoch schedule in the snapshot/state seed")
 	}
+	if clusterInfo.Custom && len(rpcEndpoints) > 0 {
+		if slot, err := queryWallClockSeedSlot(ctx, rpcEndpoints); err == nil {
+			if msg := beyondKnownLeaders(alpenglowEpochSchedule, uint64(startSlot-1), slot); msg != "" {
+				mlog.Log.Errorf("%s", msg)
+			}
+		}
+	}
 	consensusEngine, err = consensusengine.NewEngine(consensusengine.Config{
 		AlpenglowObserverBindAddr: alpenglowObserverBindAddr,
 		AlpenglowMaxMessageBytes:  alpenglowMaxMessageBytes,
@@ -3943,8 +3950,7 @@ func queryCurrentSlot(ctx context.Context, rpcEndpoints []string) (uint64, error
 	}
 
 	// Use the first RPC endpoint
-	client := solrpc.New(rpcEndpoints[0])
-	slot, err := client.GetSlot(ctx, solrpc.CommitmentFinalized)
+	slot, err := networkSlot(ctx, rpcEndpoints[0], solrpc.CommitmentFinalized)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get slot from RPC: %w", err)
 	}
@@ -3961,9 +3967,8 @@ func queryWallClockSeedSlot(ctx context.Context, rpcEndpoints []string) (uint64,
 	found := false
 	failures := make([]string, 0, len(rpcEndpoints))
 	for _, endpoint := range rpcEndpoints {
-		client := solrpc.New(endpoint)
 		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		slot, err := client.GetSlot(requestCtx, solrpc.CommitmentConfirmed)
+		slot, err := networkSlot(requestCtx, endpoint, solrpc.CommitmentConfirmed)
 		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", endpoint, err))

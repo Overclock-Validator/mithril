@@ -69,6 +69,48 @@ address of any running node. The first node makes no blocks until it can reach
 another one, unless it is the network's only validator. Send transactions to any validator's RPC with
 `sendTransaction`; it finds the leaders through gossip.
 
+## 3. Snapshots for nodes that join later
+
+A node that starts from genesis can only join in the first two epochs. After
+that it needs a snapshot. Let at least one node build and serve them:
+
+```toml
+[snapshot.build]
+full_interval_slots = 4000
+incremental_interval_slots = 500          # 0 for full snapshots only
+serve = true                              # on the RPC port
+
+[rpc]
+port = 8899
+bind_address = "0.0.0.0"
+```
+
+Both kinds are off by default, and `config.example.toml` describes the other
+settings. Take snapshots more often than once an epoch: one from an earlier epoch
+than the network's previous one is too old to follow from.
+
+The new node needs no genesis file, only its hash and the address of one or more
+nodes that serve snapshots. Its accounts directory starts empty:
+
+```toml
+[storage]
+accounts = "/data/accounts"
+shredstore = "/data/shreds"
+snapshots = "/data/snapshots"
+
+[network]
+cluster = "my-network"
+genesis_hash = "<printed by genesis create, in genesis-summary.json>"
+rpc = ["http://203.0.113.1:8899"]
+```
+
+It takes the newest state on offer, then repairs the blocks since then. The other
+settings are the same as above. The snapshot is trusted as it is, so only name
+nodes you trust.
+
+A validator that was away too long returns the same way, with a new accounts
+directory. Keep its `shredstore`: that holds its record of past votes.
+
 ## Stopping and restarting
 
 - Blocks stay final while validators holding at least 60% of the stake vote. With
@@ -77,16 +119,18 @@ another one, unless it is the network's only validator. Send transactions to any
 - After every node has stopped, start them all again with the same configuration.
   Each continues from its own store and recorded votes. Never delete a
   validator's vote history or run two nodes with one identity.
+- A node that joined from a snapshot needs one of its `rpc` nodes running when it
+  starts, and waits a few slots before it votes. So a network that has stopped as
+  a whole needs validators with at least 60% of the stake that still have the
+  store they made from the genesis file.
 
 ## Limits
 
-- **Falling behind or joining late.** A node knows the leader schedule to the end
-  of the epoch after its own. Once the network is past that, the node ignores
-  live blocks and waits forever. So a node can be offline for at most one to two
-  epochs, and a new node, which starts at genesis, can join only during the first
-  two. Lifting this needs snapshots of the network, which Mithril does not
-  produce yet. Use the longest epochs: 8,192 slots take 30 to 55 minutes at 0.2 to
-  0.4 s a block.
+- **Falling behind.** A node knows the leader schedule to the end of the epoch
+  after its own. Once the network is past that, it needs a snapshot. Longer epochs
+  give more time: 8,192 slots take 30 to 55 minutes at 0.2 to 0.4 s a block.
+- **Snapshots are for Mithril.** They leave out the list of stake delegations,
+  which Mithril reads from the accounts, so an Agave validator cannot use them.
 - **Old blocks.** A node that catches up repairs every block it missed, so its
   peers must still hold them: raise `turbine.serve_repair_history_gb` if needed.
 - **RPC balances.** `getAccountInfo` reads the last state written to disk, which
