@@ -60,9 +60,9 @@ selects the pre-boundary checkpoint and recalculates the partitions. No reward s
 is treated as durable progress, and stale files for a recalculated partition are
 removed before producing its replacement.
 
-This is a Go API and integration harness; `run --bootstrap genesis` remains
-disabled. Networking setup, live consensus, validator launch and snapshot production
-are separate milestones. The receiver does not vote. Lightbringer is unchanged.
+This is a Go API and integration harness, separate from `mithril run`, which
+starts and resumes a live network by its own path
+([independent-network.md](independent-network.md)). The receiver does not vote.
 
 ## Durable boundary
 

@@ -2,11 +2,15 @@ package genesiscmd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"fmt"
 	"os"
 
+	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/genesis"
 	"github.com/Overclock-Validator/mithril/pkg/genesisinit"
+	"github.com/gagliardetto/solana-go"
 	"github.com/spf13/cobra"
 )
 
@@ -68,6 +72,19 @@ func NewCommand() *cobra.Command {
 	init.Flags().StringVar(&accounts, "accounts-path", "", "Empty or new AccountsDB directory")
 	_ = init.MarkFlagRequired("genesis")
 	_ = init.MarkFlagRequired("accounts-path")
-	root.AddCommand(create, init)
+	blsPubkey := &cobra.Command{Use: "bls-pubkey <authorized-voter-keypair.json>", Short: "Print the bls_public_key of a validator's authorized voter (by default its identity)", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		key, err := solana.PrivateKeyFromSolanaKeygenFile(args[0])
+		if err != nil {
+			return err
+		}
+		signer, err := alpenglow.DeriveBLSSigner(ed25519.PrivateKey(key))
+		if err != nil {
+			return err
+		}
+		public := signer.PublicKeyCompressed()
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), hex.EncodeToString(public[:]))
+		return err
+	}}
+	root.AddCommand(create, init, blsPubkey)
 	return root
 }

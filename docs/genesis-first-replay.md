@@ -89,12 +89,8 @@ that the complete slot-4 bank is persisted or that snapshots are produced yet.
 
 The [native producer integration](genesis-native-production.md) now creates its
 own entries and footer and sends them through this path into independent replay.
-Live startup can later start one voting validator and a separate non-voting full node. It still
-needs the genesis consensus-parent case in live consensus admission, epoch/leader
-startup, and complete durable child-bank checkpoints before enabling `run
---bootstrap genesis`; the current early launch refusal remains in place. The full
-node must never join the voting path, and bootstrap must not fall back to external
-RPC. The test retains Agave's 64 sleep-mode ticks, including a final tick with
+Live startup is described in [independent-network.md](independent-network.md).
+The test retains Agave's 64 sleep-mode ticks, including a final tick with
 `num_hashes=0`; it uses `BroadcastComponent` to preserve that tick. The native
 producer's `BroadcastEndingTickLast` convenience method emits `num_hashes=1`;
 the native producer fixture now verifies that behavior independently with Agave.

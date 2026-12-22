@@ -1,9 +1,9 @@
 # Native genesis and slot-0 bootstrap
 
-This milestone creates a deterministic Solana-format genesis and a verified,
-reopenable AccountsDB containing the completed slot-0 bank. The offline harness also exercises native block production and signed UDP replay.
-Live cluster startup, voting and snapshot production remain separate work.
-Mithril's verifying full-node mode does not vote.
+These commands create a deterministic Solana-format genesis and a verified,
+reopenable AccountsDB containing the completed slot-0 bank. `mithril run` starts
+from that database; see [independent-network.md](independent-network.md) to run
+a network from it. Snapshot production remains separate work.
 
 ```sh
 go build -o mithril ./cmd/mithril
@@ -14,8 +14,9 @@ go build -o mithril ./cmd/mithril
 
 The example is public test material, not a set of operational validator keys.
 Provide identities, vote/stake account addresses, authorities and compressed BLS
-public keys from your own key-management process. The commands never generate,
-read or save private keys. BLS keys use exactly 96 hexadecimal characters and
+public keys from your own key-management process. `create` and `init` never
+generate, read or save private keys; `genesis bls-pubkey` reads one keypair file
+and prints its BLS public key. BLS keys use exactly 96 hexadecimal characters and
 must be nonidentity points in the correct subgroup. Genesis initialization uses
 Agave's genesis privilege; no transaction proof of possession is generated.
 
@@ -102,8 +103,8 @@ An occupied destination is refused. The store lock's persistent inode is never
 removed. After interruption, durable partial artifacts remain without a ready
 marker, and initialization refuses to overwrite them. Use a new empty directory
 after inspecting an interrupted attempt. Writers clean up only temporary files
-they created. Both completed and interrupted genesis databases are recognized by
-`mithril run`, which refuses launch before cleanup or external-RPC fallback.
+they created. `mithril run` starts from a completed genesis database and refuses
+an interrupted one, before any cleanup or external-RPC fallback.
 Ordinary snapshot and resume validation does not receive a slot-zero exemption.
 
 ## Verification
