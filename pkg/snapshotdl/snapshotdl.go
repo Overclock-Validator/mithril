@@ -102,6 +102,10 @@ type SnapshotConfig struct {
 	// RPC endpoints for reference slot and cluster discovery
 	RPCAddresses []string
 
+	// DirectPeers are asked for snapshots themselves, before any discovery.
+	// Set for custom clusters, which may have no node that lists the others.
+	DirectPeers []string
+
 	// Stage 1: Fast parallel triage
 	Stage1WarmKiB     int64
 	Stage1WindowKiB   int64
@@ -829,6 +833,11 @@ func GetSnapshotURL(ctx context.Context, snapCfg SnapshotConfig) (string, int, i
 // details useful for display (node IP, version, speed, age).
 func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*SnapshotInfo, error) {
 	defer suppressStdlogOutput()()
+	if o := newestOffer(directOffers(ctx, snapCfg)); o != nil {
+		mlog.Log.Infof("Snapshot source: %s offers slot %d (full snapshot at %d)", o.peer, o.end, o.full)
+		_, host, _ := strings.Cut(o.peer, "://")
+		return &SnapshotInfo{URL: o.fullURL, Slot: o.full, ReferenceSlot: o.end, NodeIP: host, RTTMs: int(o.rtt.Milliseconds())}, nil
+	}
 	cfg := snapCfg.toInternalConfig("")
 	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
 
@@ -1007,6 +1016,9 @@ func GetSnapshotURLWithInfo(ctx context.Context, snapCfg SnapshotConfig) (*Snaps
 // snapshot's slot makes any incremental that merely extends past the full
 // look "fresh" (negative age) and defeats the staleness gate entirely.
 func GetReferenceSlot(snapCfg SnapshotConfig) (int, error) {
+	if o := newestOffer(directOffers(context.Background(), snapCfg)); o != nil {
+		return o.end, nil
+	}
 	cfg := snapCfg.toInternalConfig("")
 	referenceSlot, _, err := rpc.GetReferenceSlotFromMultiple(cfg.RPCAddresses)
 	if err != nil {
@@ -1379,6 +1391,15 @@ func GetIncrementalSnapshotURL(fullSnapshotURL string, referenceSlot int, fullSn
 	cfg := snapCfg.toInternalConfig("")
 	blacklist := newSnapshotNodeBlacklist(snapCfg.NodeBlacklist)
 	ctx := context.Background()
+
+	if offers := directOffers(ctx, snapCfg); len(offers) > 0 {
+		url, end := newestDirectIncremental(ctx, snapCfg, fullSnapshotSlot)
+		if url == "" {
+			return "", 0, 0, ErrNoIncremental
+		}
+		mlog.Log.Infof("Incremental snapshot source: %s (base=%d, end=%d)", url, fullSnapshotSlot, end)
+		return url, fullSnapshotSlot, end, nil
+	}
 
 	// Extract the source node RPC from the full snapshot URL
 	// Example: "http://node.example.com:8899/snapshot-123-abc.tar.zst" -> "http://node.example.com:8899"

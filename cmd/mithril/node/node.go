@@ -50,6 +50,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/sigverify"
 	"github.com/Overclock-Validator/mithril/pkg/snapshot"
+	"github.com/Overclock-Validator/mithril/pkg/snapshotbuild"
 	"github.com/Overclock-Validator/mithril/pkg/snapshotdl"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/statsd"
@@ -1251,6 +1252,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if snapshotDlPath == "" {
 		snapshotDlPath = config.GetString("storage.snapshots")
 	}
+	builtSnapshotsParent := snapshotDlPath
 	if snapshotDlPath == "" {
 		snapshotDlPath = snapshotArchivePath // Fallback to explicit path if set
 	}
@@ -1372,7 +1374,11 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if err := buildSnapshotConfig(rpcEndpoints).ValidateKnownValidators(); err != nil {
 		return err
 	}
-	return configureDiskBudget()
+	if err := configureDiskBudget(); err != nil {
+		return err
+	}
+	snapshotCfg, err = snapshotSettingsFromConfig(builtSnapshotsParent)
+	return err
 }
 
 // buildSnapshotConfig creates a snapshotdl.SnapshotConfig from the mithril config.
@@ -1380,6 +1386,9 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 func buildSnapshotConfig(rpcEndpoints []string) snapshotdl.SnapshotConfig {
 	cfg := snapshotdl.DefaultSnapshotConfig()
 	cfg.RPCAddresses = rpcEndpoints
+	if clusterInfo.Custom {
+		cfg.DirectPeers = rpcEndpoints
+	}
 
 	// Override with TOML values if set
 	if config.IsSet("snapshot.verbose") {
@@ -2726,6 +2735,11 @@ postBootstrap:
 			klog.Fatalf("unable to load RPC epoch rewards: %v", err)
 		}
 		rpcServer.SetRequestLimits(config.GetInt("rpc.max_request_mb"), config.GetInt("rpc.max_batch_calls"))
+		if snapshotCfg.serve {
+			dir := snapshotCfg.dir(networkGenesisHash)
+			rpcServer.SetSnapshotServer(snapshotbuild.NewServer(dir, snapshotCfg.downloads, snapshotCfg.serveRate))
+			mlog.Log.Infof("snapshot: serving %s on the RPC port", dir)
+		}
 		rpcServer.Start()
 		mlog.Log.Infof("Started RPC server on %s", net.JoinHostPort(rpcBindAddress, strconv.Itoa(rpcPort)))
 	}
@@ -3170,6 +3184,13 @@ postBootstrap:
 	// (move + scan budgets) and serialized against folds via the store's
 	// internal lock; the rewind horizon pins are what it must never touch.
 	stopCompactor := func() {}
+	// Before compaction starts: files the next incremental snapshot needs must
+	// be held first. Closed after compaction stops and before AccountsDB closes.
+	replay.SnapshotBuilder, err = snapshotCfg.open(accountsDb, mithrilState, networkGenesisHash)
+	if err != nil {
+		klog.Fatalf("unable to build snapshots: %v", err)
+	}
+	defer replay.SnapshotBuilder.Close()
 	if compactEnabled {
 		stopCompactor = startAccountsCompactor(ctx, accountsDb, compactCfg, compactInterval)
 		defer stopCompactor()
@@ -3202,6 +3223,7 @@ postBootstrap:
 	result := runReplayWithRecovery(ctx, accountsDb, accountsPath, manifest, resumeState, uint64(startSlot), liveEndSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, uint16(turbineShredVersion), turbineAlpenglowAddr, validatorIdentity, blockstorePath, int(txParallelism), true, useLightbringer, useTurbine, dbgOpts, metricsWriter, slotCtxSetter, mithrilState, blockFetchOpts, consensusOpts, compactCfg.RewindHorizonBatches, replayStartTime)
 	lastReplayResult = result
 	stopCompactor() // join before shutdown closes AccountsDB
+	replay.SnapshotBuilder.Close()
 
 	if result.Error != nil {
 		if result.LastPersistedSlot == 0 {
@@ -4637,13 +4659,20 @@ func rewindStoreBelowDivergence(accountsDbPath string, accountsDb *accountsdb.Ac
 		return false
 	}
 	oldRooted := s.LastRootedSlot
-	res, err := accountsDb.RewindToBatchBoundaryAndPersist(target, func(res accountsdb.RewindResult) error {
+	var res accountsdb.RewindResult
+	persist := func(res accountsdb.RewindResult) error {
 		if rewards, ok := rpcServer.(interface{ SetRootedEpochRewardsSlot(uint64) error }); ok {
 			if err := rewards.SetRootedEpochRewardsSlot(res.NewThrough); err != nil {
 				return fmt.Errorf("rewind RPC epoch rewards: %w", err)
 			}
 		}
 		return persistRewindResult(accountsDbPath, s, res)
+	}
+	// A snapshot in progress reads files the rewind retires.
+	err = replay.SnapshotBuilder.Rewind(func() (uint64, error) {
+		var err error
+		res, err = accountsDb.RewindToBatchBoundaryAndPersist(target, persist)
+		return res.NewThrough, err
 	})
 	if err != nil {
 		mlog.Log.Errorf("fork switch: rewind to boundary %d failed: %v; halting", target, err)

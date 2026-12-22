@@ -2036,6 +2036,7 @@ func ReplayBlocks(
 		startStartupStakeScan(acctsDb, saved, savedIndex)
 		defer finishStartupStakeScan()
 	}
+	defer SnapshotBuilder.SetReplaying(false)
 	rewardPublisher, _ := rpcServer.(epochRewardPublisher)
 	rewardReadPublisher, _ := rpcServer.(epochRewardReadPublisher)
 	if rewardReadPublisher != nil {
@@ -2549,6 +2550,7 @@ func ReplayBlocks(
 				clearAlpenglowEvidence(mithrilState, slot)
 			}
 		}
+		startDueSnapshot(ctx, promotedThrough, rootedCtx, transactionStatuses, unrootedTailState)
 	}
 
 	// applyFoldOutcome applies a completed async fold on the loop thread. A
@@ -3718,6 +3720,7 @@ func ReplayBlocks(
 			record.FullToReady.AddTiming(ingressTimings.FullToReady)
 		}
 		start := time.Now()
+		SnapshotBuilder.SetReplaying(true)
 		foldBusyAtStart := promoter.busyThrough(start)
 
 		// Notify block source we're starting execution - in near-tip mode this
@@ -4274,6 +4277,7 @@ func ReplayBlocks(
 		// Stop before per-slot logging, summary generation, and metric export so
 		// PostProcessBlock accounts only for execution-critical state publication.
 		slotReplayEnd := time.Now()
+		SnapshotBuilder.SetReplaying(false)
 		metrics.GlobalBlockReplay.CompletedUnixNano = slotReplayEnd.UnixNano()
 		metrics.GlobalBlockReplay.PostProcessBlock.AddTiming(slotReplayEnd.Sub(postProcessBlockStart))
 		slotReplayDuration := slotReplayEnd.Sub(start)

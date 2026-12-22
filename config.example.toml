@@ -986,6 +986,50 @@ name = "mithril"
     # Set to 0 to disable speed filtering.
     min_incremental_speed_mbs = 2.0
 
+    # -------------------------------------------------------------------------
+    # Building Snapshots (off by default)
+    # -------------------------------------------------------------------------
+    # A running node can write snapshots of itself, so that others on an
+    # independent network can join from it. Not needed on public clusters.
+    #
+    # A snapshot is taken where a storage fold ends (about every 128 slots), so
+    # an interval is met at the first fold after it. The work runs on one
+    # low-priority thread, outside the page cache, and pauses while a block is
+    # executing or a fold is being written.
+    #
+    # These are read by Mithril. They keep no stake delegations, so an Agave
+    # validator cannot start from them.
+    [snapshot.build]
+        # Slots between full snapshots. 0 = none, and then no incremental ones
+        # either. A full snapshot is about as large as the accounts it holds.
+        full_interval_slots = 0
+
+        # Slots between incremental snapshots, which hold what changed since the
+        # last full one. 0 = full snapshots only. Must be shorter than
+        # full_interval_slots. Each one reads everything that changed since the
+        # full snapshot, and none is made while a full one is being written.
+        incremental_interval_slots = 0
+
+        # Where to keep them (default: "built" in [storage].snapshots). Each
+        # network gets a folder named after its genesis hash.
+        # path = "/mnt/mithril-ledger/snapshots/built"
+
+        # Full snapshots to keep. 0 counts as 1.
+        max_full_snapshots = 2
+
+        # Most MB/s to read while building. 0 = no limit.
+        max_read_mbs = 200
+
+        # Offer the snapshots on the RPC port at /snapshot.tar.zst and
+        # /incremental-snapshot.tar.zst. A new node of a custom cluster asks its
+        # [network].rpc endpoints for them. Anyone who can reach the port can
+        # download them.
+        serve = false
+
+        # Downloads at once, and most MB/s for all of them together (0 = no limit).
+        serve_max_downloads = 4
+        serve_max_mbs = 100
+
 # ============================================================================
 # [log] - Logging Configuration
 # ============================================================================

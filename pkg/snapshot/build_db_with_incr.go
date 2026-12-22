@@ -172,6 +172,11 @@ func BuildAccountsDbAuto(
 	mlog.Log.Infof("finding incremental snapshot matching full slot %d...", fullSnapshotSlot)
 	incrSnapshotDlStart := time.Now()
 	incrementalSnapshotPath, _, incrSlot, err := snapshotdl.GetIncrementalSnapshotURL(fullSnapshotFile, referenceSlot, fullSnapshotSlot, snapCfg)
+	fullOnly := errors.Is(err, snapshotdl.ErrNoIncremental)
+	if fullOnly {
+		mlog.Log.Infof("no incremental snapshot on top of slot %d is on offer; starting from the full snapshot", fullSnapshotSlot)
+		incrementalManifest, incrSlot, err = manifest, fullSnapshotSlot, nil
+	}
 	if err != nil {
 		// Return error instead of fatal exit so caller can handle gracefully
 		errMsg := fmt.Sprintf("failed to find incremental snapshot: %v", err)
@@ -190,6 +195,9 @@ func BuildAccountsDbAuto(
 	// Retry loop for incremental snapshot download
 	// If download fails mid-way (not context cancellation), re-discover sources and retry
 	maxIncrRetries := 3
+	if fullOnly {
+		maxIncrRetries = 0
+	}
 	for incrAttempt := range maxIncrRetries {
 		if ctx.Err() != nil {
 			return nil, nil, fmt.Errorf("attempting to download incremental snapshot: %w", ctx.Err())
@@ -206,7 +214,8 @@ func BuildAccountsDbAuto(
 		}
 
 		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
-		incrementalManifestCopy, err := UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
+		var incrementalManifestCopy *SnapshotManifest
+		incrementalManifestCopy, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
 		if err != nil {
 			mlog.Log.Errorf("reading incremental snapshot manifest: %v", err)
 			continue
@@ -325,7 +334,9 @@ func BuildAccountsDbAuto(
 
 	rpcClient := rpcclient.NewRpcClient(rpcEndpoints[0])
 	latestSlot, err := rpcClient.GetSlot()
-	_, incrSlot = snapshotdl.ExtractIncrementalSnapshotSlots(incrementalSnapshotPath)
+	if !fullOnly {
+		_, incrSlot = snapshotdl.ExtractIncrementalSnapshotSlots(incrementalSnapshotPath)
+	}
 
 	if err != nil || latestSlot == 0 {
 		mlog.Log.Infof("Node currently at slot %d (unable to fetch chain tip)", incrSlot)
