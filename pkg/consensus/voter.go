@@ -832,7 +832,8 @@ func (v *alpenglowVoter) castTarget(vote alpenglow.Vote, restoring bool, guarded
 			v.beforeLocalVoteInject(vote)
 		}
 	}
-	if err := v.engine.injectLocalVote(message, result); err != nil {
+	verified, err := v.engine.injectLocalVote(message, result)
+	if err != nil {
 		if errors.Is(err, errLocalVoteStale) {
 			v.warnVoteSkipped(vote.Slot, err)
 			return false, nil
@@ -843,6 +844,7 @@ func (v *alpenglowVoter) castTarget(vote alpenglow.Vote, restoring bool, guarded
 		if err := v.broadcaster.Enqueue(alpenglow.Message{Vote: &message}); err != nil {
 			return false, fmt.Errorf("rebroadcast restored %s vote at slot %d: %w", vote.Type, vote.Slot, err)
 		}
+		v.engine.countLocalVote(verified)
 		v.restored[message.Key()] = true
 		mlog.Log.FileOnlyf("ALPENGLOW voting: restored and rebroadcast %s vote slot=%d rank=%d block=%s", vote.Type, vote.Slot, message.Rank, vote.BlockHash)
 		return true, nil
@@ -850,6 +852,8 @@ func (v *alpenglowVoter) castTarget(vote alpenglow.Vote, restoring bool, guarded
 	if err := v.broadcaster.Enqueue(alpenglow.Message{Vote: &message}); err != nil {
 		return false, fmt.Errorf("broadcast persisted %s vote at slot %d: %w", vote.Type, vote.Slot, err)
 	}
+	// After the broadcast, since completing a quorum verifies the waiting votes.
+	v.engine.countLocalVote(verified)
 	metrics.RecordVoteEvent(vote.Slot, string(vote.Type), metrics.VoteQueued, 0, time.Now())
 	v.markVotingStarted(vote.Slot, "vote")
 	v.landingMu.Lock()

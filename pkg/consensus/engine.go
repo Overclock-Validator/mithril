@@ -1000,12 +1000,12 @@ func (e *AlpenglowObserverEngine) restoreLocalFirstVoteProvenance(vote alpenglow
 	return e.handleConsensusUpdate(update)
 }
 
-func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage, result alpenglow.VoteVerifyResult) error {
+func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage, result alpenglow.VoteVerifyResult) (alpenglow.VerifiedVote, error) {
 	if err := e.safetyError(); err != nil {
-		return err
+		return alpenglow.VerifiedVote{}, err
 	}
 	if epoch, ok := e.alpenglowEpochForSlot(message.Vote.Slot); ok && epoch != result.Epoch {
-		return fmt.Errorf("local vote epoch mismatch at slot %d: slot lookup=%d signer=%d", message.Vote.Slot, epoch, result.Epoch)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("local vote epoch mismatch at slot %d: slot lookup=%d signer=%d", message.Vote.Slot, epoch, result.Epoch)
 	}
 	// Verify locally even though this process just signed it. This protects the
 	// pool from rank/DST/encoding integration mistakes and makes local and
@@ -1014,25 +1014,34 @@ func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage,
 	// vote slot's selected epoch rather than the verifier's latest installed set.
 	verifiedResult, err := e.ensureVerifier().VerifyVoteMessageForEpoch(result.Epoch, message)
 	if err != nil {
-		return fmt.Errorf("self-verify signed vote: %w", err)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("self-verify signed vote: %w", err)
 	}
 	// Compare consensus metadata, not the verifier's private parsed-signature
 	// cache: the signer constructs its result before this verification runs.
 	if verifiedResult.Epoch != result.Epoch || verifiedResult.Rank != result.Rank ||
 		verifiedResult.Stake != result.Stake || verifiedResult.TotalStake != result.TotalStake {
-		return fmt.Errorf("self-verified vote metadata mismatch: got %+v want %+v", verifiedResult, result)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("self-verified vote metadata mismatch: got %+v want %+v", verifiedResult, result)
 	}
-	admission, err := e.acceptVerifiedVoteResult(alpenglow.VerifiedVote{Message: message, Result: verifiedResult, Local: true})
+	vote := alpenglow.VerifiedVote{Message: message, Result: verifiedResult, Local: true}
+	admission, err := e.acceptVerifiedVoteResult(vote)
 	if err != nil {
-		return err
+		return alpenglow.VerifiedVote{}, err
 	}
 	switch admission {
 	case alpenglow.VoteAdmissionAccepted, alpenglow.VoteAdmissionExactDuplicate:
-		return nil
+		return vote, nil
 	case alpenglow.VoteAdmissionRooted:
-		return fmt.Errorf("%w: %s vote at slot %d rank %d", errLocalVoteStale, message.Vote.Type, message.Vote.Slot, message.Rank)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("%w: %s vote at slot %d rank %d", errLocalVoteStale, message.Vote.Type, message.Vote.Slot, message.Rank)
 	default:
-		return fmt.Errorf("verified consensus pool rejected local %s vote at slot %d rank %d: %s", message.Vote.Type, message.Vote.Slot, message.Rank, admission)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("verified consensus pool rejected local %s vote at slot %d rank %d: %s", message.Vote.Type, message.Vote.Slot, message.Rank, admission)
+	}
+}
+
+// countLocalVote adds an accepted local vote to the stake that decides when
+// peers' votes are worth verifying.
+func (e *AlpenglowObserverEngine) countLocalVote(vote alpenglow.VerifiedVote) {
+	if e.certPool != nil {
+		e.certPool.AddLocalVote(vote)
 	}
 }
 

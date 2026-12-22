@@ -124,8 +124,10 @@ func TestLocalVoteExactDuplicateAdmissionIsIdempotent(t *testing.T) {
 
 	message, result, err := voter.sign(alpenglow.NewSkipVote(40), false)
 	require.NoError(t, err)
-	require.NoError(t, engine.injectLocalVote(message, result))
-	require.NoError(t, engine.injectLocalVote(message, result))
+	for range 2 {
+		_, err := engine.injectLocalVote(message, result)
+		require.NoError(t, err)
+	}
 	snapshot := engine.ensurePool().Snapshot()
 	require.Equal(t, uint64(1), snapshot.VerifiedVotes)
 	require.Equal(t, uint64(1), snapshot.DuplicateVotes)

@@ -157,6 +157,14 @@ type poolSlot struct {
 	pendingByRank map[uint16]int
 }
 
+func newPoolSlot() *poolSlot {
+	return &poolSlot{
+		tallies:       make(map[tallyKey]*tally),
+		verifiedHash:  make(map[voteDedupKey][]solana.Hash),
+		pendingByRank: make(map[uint16]int),
+	}
+}
+
 type voteDedupKey struct {
 	Rank uint16
 	Type VoteType
@@ -323,11 +331,7 @@ func (p *CertPool) AddVote(msg VoteMessage) {
 				p.mu.Unlock()
 				return
 			}
-			ps = &poolSlot{
-				tallies:       make(map[tallyKey]*tally),
-				verifiedHash:  make(map[voteDedupKey][]solana.Hash),
-				pendingByRank: make(map[uint16]int),
-			}
+			ps = newPoolSlot()
 			p.slots[slot] = ps
 		}
 		// Ordinary arrivals can join the bounded pending maps during BLS work.
@@ -1114,49 +1118,10 @@ func (p *CertPool) verifyAndFoldTallyWithLockReleased(slot uint64, ps *poolSlot,
 		if !rooted {
 			verified = append(verified, vote)
 		}
-		// Vote budget + equivocation, on VERIFIED votes only. A rank may cast a
-		// notarize-fallback for up to 3 distinct hashes; every other type is
-		// single-shot. A conflicting VERIFIED vote beyond budget is cryptographic
-		// equivocation evidence and is not counted.
-		dk := voteDedupKey{Rank: msg.Rank, Type: msg.Vote.Type}
-		seen := ps.verifiedHash[dk]
-		dupHash := false
-		for _, h := range seen {
-			if h == msg.Vote.BlockHash {
-				dupHash = true
-				break
-			}
-		}
-		if dupHash {
-			continue // already counted this exact verified vote
-		}
-		budget := 1
-		if msg.Vote.Type == VoteTypeNotarizeFallback {
-			budget = 3
-		}
-		if len(seen) >= budget {
-			p.recordEquivocationLocked(EquivocationEvidence{
-				Slot: slot, Rank: msg.Rank, Type: msg.Vote.Type,
-				First: seen[0], Second: msg.Vote.BlockHash,
-			})
+		// Reuse the exact signature point authenticated by verifyBatch.
+		if !p.countVerifiedLocked(slot, ps, tl, msg, &good[i].sig, result.Stake) {
 			continue
 		}
-		// Base↔fallback disjointness: a rank already counted in the paired tally
-		// (notarize↔notarize-fallback on the same block, skip↔skip-fallback) must
-		// not also count here, or the base3 bitmap would double-encode it.
-		if pairKey, paired := pairedTallyKey(msg.Vote); paired {
-			if pt := ps.tallies[pairKey]; pt != nil {
-				if _, in := pt.verified[msg.Rank]; in {
-					continue
-				}
-			}
-		}
-
-		// Reuse the exact signature point authenticated by verifyBatch.
-		tl.aggSig.AddMixed(&good[i].sig)
-		tl.verified[msg.Rank] = struct{}{}
-		tl.stake += set.Validators[msg.Rank].Stake
-		ps.verifiedHash[dk] = append(seen, msg.Vote.BlockHash)
 		if rooted {
 			verified = append(verified, vote)
 		}
@@ -1169,6 +1134,94 @@ func (p *CertPool) verifyAndFoldTallyWithLockReleased(slot uint64, ps *poolSlot,
 	p.mu.Unlock()
 	p.publishVerifiedVotes(sink, verified, publication)
 	p.mu.Lock()
+}
+
+// countVerifiedLocked adds one verified vote to its tally, unless the rank
+// already counts there or has used its vote budget. It reports whether the vote
+// was added.
+func (p *CertPool) countVerifiedLocked(slot uint64, ps *poolSlot, tl *tally, msg VoteMessage, sig *bls12381.G2Affine, stake uint64) bool {
+	// Vote budget + equivocation, on VERIFIED votes only. A rank may cast a
+	// notarize-fallback for up to 3 distinct hashes; every other type is
+	// single-shot. A conflicting VERIFIED vote beyond budget is cryptographic
+	// equivocation evidence and is not counted.
+	dk := voteDedupKey{Rank: msg.Rank, Type: msg.Vote.Type}
+	seen := ps.verifiedHash[dk]
+	for _, h := range seen {
+		if h == msg.Vote.BlockHash {
+			return false // already counted this exact verified vote
+		}
+	}
+	budget := 1
+	if msg.Vote.Type == VoteTypeNotarizeFallback {
+		budget = 3
+	}
+	if len(seen) >= budget {
+		p.recordEquivocationLocked(EquivocationEvidence{
+			Slot: slot, Rank: msg.Rank, Type: msg.Vote.Type,
+			First: seen[0], Second: msg.Vote.BlockHash,
+		})
+		return false
+	}
+	// Base↔fallback disjointness: a rank already counted in the paired tally
+	// (notarize↔notarize-fallback on the same block, skip↔skip-fallback) must
+	// not also count here, or the base3 bitmap would double-encode it.
+	if pairKey, paired := pairedTallyKey(msg.Vote); paired {
+		if pt := ps.tallies[pairKey]; pt != nil {
+			if _, in := pt.verified[msg.Rank]; in {
+				return false
+			}
+		}
+	}
+	tl.aggSig.AddMixed(sig)
+	tl.verified[msg.Rank] = struct{}{}
+	tl.stake += stake
+	ps.verifiedHash[dk] = append(seen, msg.Vote.BlockHash)
+	return true
+}
+
+// AddLocalVote counts this node's own vote, which the consensus pool has
+// already verified and accepted. Peers' votes stay unverified until their stake
+// could complete a certificate, and the node's own stake is part of that sum:
+// without it, a finalize quorum that needs this node would never be verified.
+// The vote is not published to the verified-vote sink a second time. It never
+// waits for a slot's current owner, so the voter can call it.
+func (p *CertPool) AddLocalVote(vote VerifiedVote) {
+	sig, ok := vote.VerifiedSignature()
+	if !ok {
+		return
+	}
+	msg := vote.Message
+	slot := msg.Vote.Slot
+	p.mu.Lock()
+	set := p.setForSlotLocked(slot)
+	if slot <= p.floor || set == nil || set.Epoch != vote.Result.Epoch || int(msg.Rank) >= len(set.Validators) {
+		p.mu.Unlock()
+		return
+	}
+	ps := p.slots[slot]
+	if ps == nil {
+		if len(p.slots) >= p.cfg.MaxLiveSlots && !p.evictFartherFutureSlotLocked(slot) {
+			p.mu.Unlock()
+			return
+		}
+		ps = newPoolSlot()
+		p.slots[slot] = ps
+	}
+	tk := tallyKey{Type: msg.Vote.Type, Hash: msg.Vote.BlockHash}
+	tl := ps.tallies[tk]
+	if tl == nil {
+		tl = newTally()
+		ps.tallies[tk] = tl
+	}
+	p.countVerifiedLocked(slot, ps, tl, msg, &sig, set.Validators[msg.Rank].Stake)
+	if ps.processing || ps.flushWaiting > 0 {
+		ps.dirty = true // the current or queued owner checks the quorums again
+		p.mu.Unlock()
+		return
+	}
+	ps.processing = true
+	emits := p.drainSlotLocked(slot, ps, false)
+	p.finishSlotAndUnlock(slot, ps, emits)
 }
 
 // Installed sets own immutable parsed-key arrays. Reinstallation, even for the
