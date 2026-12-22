@@ -246,10 +246,11 @@ func NewTransactionStatusCacheFromSnapshot(data []byte) (*TransactionStatusCache
 	return cache, nil
 }
 
-// ValidateAgaveStatusSnapshotDeltas verifies that deltas represent a single
-// replay-eligible rooted lineage ending at expectedRoot with complete coverage
-// (maxTransactionStatusRoots roots, or rooted genesis 0). Returns sorted roots.
-func ValidateAgaveStatusSnapshotDeltas(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) ([]txstatus.SnapshotSlotDelta, error) {
+// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
+// from Agave's snapshots/status_cache member. Root deltas are serialized from
+// a HashSet and therefore sorted here; non-root fork deltas are deliberately
+// excluded from the canonical parent lineage.
+func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
 	roots := make([]txstatus.SnapshotSlotDelta, 0, len(deltas))
 	for _, delta := range deltas {
 		if delta.IsRoot {
@@ -276,18 +277,6 @@ func ValidateAgaveStatusSnapshotDeltas(deltas []txstatus.SnapshotSlotDelta, expe
 	if len(roots) != maxTransactionStatusRoots && roots[0].Slot != 0 {
 		return nil, fmt.Errorf("Agave transaction status snapshot has only %d rooted bank deltas and does not retain genesis root 0; need %d for complete coverage",
 			len(roots), maxTransactionStatusRoots)
-	}
-	return roots, nil
-}
-
-// NewTransactionStatusCacheFromAgaveSnapshot builds complete rooted coverage
-// from Agave's snapshots/status_cache member. Root deltas are serialized from
-// a HashSet and therefore sorted here; non-root fork deltas are deliberately
-// excluded from the canonical parent lineage.
-func NewTransactionStatusCacheFromAgaveSnapshot(deltas []txstatus.SnapshotSlotDelta, expectedRoot uint64) (*TransactionStatusCache, error) {
-	roots, err := ValidateAgaveStatusSnapshotDeltas(deltas, expectedRoot)
-	if err != nil {
-		return nil, err
 	}
 
 	cache := NewTransactionStatusCache()
@@ -796,64 +785,96 @@ func (s *transactionStatusSnapshot) MarshalBinary() ([]byte, error) {
 	return marshalTransactionStatusNodes(s.nodes, s.rootedSinceSeed, s.complete, s.coverageFromGenesis)
 }
 
-// ToAgaveSlotDeltas converts an immutable transaction-status snapshot into the
-// SnapshotSlotDelta representation for encoding snapshots/status_cache.
-func (s *transactionStatusSnapshot) ToAgaveSlotDeltas() []txstatus.SnapshotSlotDelta {
-	if s == nil {
-		return nil
+// StatusCacheFile is the snapshots/status_cache member of a snapshot archive
+// for the bank at one slot. It is immutable, so it can be written on another
+// goroutine while replay continues.
+type StatusCacheFile struct{ snapshot *transactionStatusSnapshot }
+
+// CaptureStatusCacheFile captures the transaction statuses a snapshot at slot
+// through needs. It copies only small node headers. It fails until the cache
+// covers every root a recent blockhash can come from: a node that started
+// from an incomplete cache could accept a transaction twice.
+func (c *TransactionStatusCache) CaptureStatusCacheFile(through uint64) (*StatusCacheFile, error) {
+	captured, err := c.CaptureSnapshotThrough(through)
+	if err != nil {
+		return nil, err
 	}
-	if len(s.nodes) == 0 {
-		if s.coverageFromGenesis {
-			return []txstatus.SnapshotSlotDelta{{Slot: 0, IsRoot: true}}
+	s, ok := captured.(*transactionStatusSnapshot)
+	if !ok || s == nil {
+		return nil, errors.New("transaction status cache is not available")
+	}
+	if !s.complete {
+		return nil, fmt.Errorf("transaction status cache covers %d of %d roots", s.rootedSinceSeed, maxTransactionStatusRoots)
+	}
+	if len(s.nodes) == 0 && !s.coverageFromGenesis {
+		return nil, fmt.Errorf("transaction status cache holds no root at or below slot %d", through)
+	}
+	return &StatusCacheFile{snapshot: s}, nil
+}
+
+// needsGenesisSlot reports whether an empty slot 0 has to be written. It tells
+// the reader that a window shorter than the full one is still complete.
+func (f *StatusCacheFile) needsGenesisSlot() bool {
+	s := f.snapshot
+	return s.coverageFromGenesis && len(s.nodes) < maxTransactionStatusRoots && (len(s.nodes) == 0 || s.nodes[0].slot != 0)
+}
+
+// Size returns the exact number of bytes WriteStatusCache writes.
+func (f *StatusCacheFile) Size() int64 {
+	size := int64(txstatus.AgaveSnapshotHeaderSize)
+	if f.needsGenesisSlot() {
+		size += txstatus.AgaveSlotSize(0, 0)
+	}
+	for _, node := range f.snapshot.nodes {
+		groups, keys := 0, 0
+		for _, group := range node.delta {
+			if group != nil {
+				groups++
+				keys += len(group.keys)
+			}
 		}
-		return nil
+		size += txstatus.AgaveSlotSize(groups, keys)
 	}
-	hasSlot0 := false
-	out := make([]txstatus.SnapshotSlotDelta, 0, len(s.nodes)+1)
-	for _, node := range s.nodes {
-		if node == nil {
+	return size
+}
+
+// WriteStatusCache writes the file. Only one slot's keys are copied at a time.
+func (f *StatusCacheFile) WriteStatusCache(dst io.Writer) error {
+	slots := len(f.snapshot.nodes)
+	genesis := f.needsGenesisSlot()
+	if genesis {
+		slots++
+	}
+	w := txstatus.NewAgaveSnapshotWriter(dst, slots)
+	if genesis {
+		if err := w.Write(txstatus.SnapshotSlotDelta{IsRoot: true}); err != nil {
+			return err
+		}
+	}
+	for _, node := range f.snapshot.nodes {
+		if err := w.Write(node.agaveSlotDelta()); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
+}
+
+func (node *transactionStatusNode) agaveSlotDelta() txstatus.SnapshotSlotDelta {
+	out := txstatus.SnapshotSlotDelta{Slot: node.slot, IsRoot: true}
+	for blockhash, group := range node.delta {
+		if group == nil {
 			continue
 		}
-		if node.slot == 0 {
-			hasSlot0 = true
+		keys := make([][txstatus.CachedKeySize]byte, 0, len(group.keys))
+		for key := range group.keys {
+			keys = append(keys, [txstatus.CachedKeySize]byte(key[:txstatus.CachedKeySize]))
 		}
-		blockhashes := make([]solana.Hash, 0, len(node.delta))
-		for bh := range node.delta {
-			blockhashes = append(blockhashes, bh)
-		}
-		sort.Slice(blockhashes, func(i, j int) bool {
-			return bytes.Compare(blockhashes[i][:], blockhashes[j][:]) < 0
-		})
-		statuses := make([]txstatus.SnapshotStatus, 0, len(blockhashes))
-		for _, bh := range blockhashes {
-			group := node.delta[bh]
-			if group == nil {
-				continue
-			}
-			keys := make([][txstatus.CachedKeySize]byte, 0, len(group.keys))
-			for k := range group.keys {
-				var kk [txstatus.CachedKeySize]byte
-				copy(kk[:], k[:])
-				keys = append(keys, kk)
-			}
-			sort.Slice(keys, func(i, j int) bool {
-				return bytes.Compare(keys[i][:], keys[j][:]) < 0
-			})
-			statuses = append(statuses, txstatus.SnapshotStatus{
-				RecentBlockhash: bh,
-				KeyIndex:        uint64(group.keyIndex),
-				Keys:            keys,
-			})
-		}
-		out = append(out, txstatus.SnapshotSlotDelta{
-			Slot:     node.slot,
-			IsRoot:   true,
-			Statuses: statuses,
-		})
+		sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i][:], keys[j][:]) < 0 })
+		out.Statuses = append(out.Statuses, txstatus.SnapshotStatus{RecentBlockhash: blockhash, KeyIndex: uint64(group.keyIndex), Keys: keys})
 	}
-	if s.coverageFromGenesis && !hasSlot0 && len(out) < maxTransactionStatusRoots {
-		out = append([]txstatus.SnapshotSlotDelta{{Slot: 0, IsRoot: true}}, out...)
-	}
+	sort.Slice(out.Statuses, func(i, j int) bool {
+		return bytes.Compare(out.Statuses[i].RecentBlockhash[:], out.Statuses[j].RecentBlockhash[:]) < 0
+	})
 	return out
 }
 

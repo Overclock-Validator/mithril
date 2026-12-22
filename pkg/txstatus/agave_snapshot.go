@@ -210,71 +210,100 @@ func skipInstructionError(r *wincode.Reader) error {
 	}
 }
 
-// AgaveSnapshotSize returns the exact tar member size for the status cache.
-// Each cached key is followed by a four-byte Result::Ok(()) tag.
+// AgaveSnapshotHeaderSize and AgaveSlotSize give the exact size of a status
+// cache file before it is written, which a tar header needs.
+const AgaveSnapshotHeaderSize = 8
+
+// AgaveSlotSize is the encoded size of one slot with the given number of
+// cached keys spread over groups. Each key is followed by a four-byte
+// Result::Ok(()) tag.
+func AgaveSlotSize(groups, keys int) int64 {
+	return 8 + 1 + 8 + int64(groups)*(32+8+8) + int64(keys)*(CachedKeySize+4)
+}
+
+// AgaveSnapshotSize returns the encoded size of deltas.
 func AgaveSnapshotSize(deltas []SnapshotSlotDelta) int64 {
-	size := int64(8)
+	size := int64(AgaveSnapshotHeaderSize)
 	for _, d := range deltas {
-		size += 8 + 1 + 8
-		for _, s := range d.Statuses {
-			size += 32 + 8 + 8 + int64(len(s.Keys))*(CachedKeySize+4)
+		keys := 0
+		for i := range d.Statuses {
+			keys += len(d.Statuses[i].Keys)
 		}
+		size += AgaveSlotSize(len(d.Statuses), keys)
 	}
 	return size
 }
 
-// WriteAgaveSnapshot streams rooted deltas without materializing another full
-// copy of the status cache while the archive is being compressed.
+// AgaveSnapshotWriter writes a status cache one slot at a time, so that the
+// caller need not hold every slot's keys at once.
+type AgaveSnapshotWriter struct{ buf *bufio.Writer }
+
+// NewAgaveSnapshotWriter starts a status cache of exactly slots slots.
+func NewAgaveSnapshotWriter(dst io.Writer, slots int) *AgaveSnapshotWriter {
+	w := &AgaveSnapshotWriter{buf: bufio.NewWriterSize(dst, 64<<10)}
+	w.uint64(uint64(slots))
+	return w
+}
+
+func (w *AgaveSnapshotWriter) uint64(v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	w.buf.Write(b[:]) // bufio keeps the first error and returns it from Flush
+}
+
+// Write appends one slot. Slots must be given in ascending order.
+func (w *AgaveSnapshotWriter) Write(d SnapshotSlotDelta) error {
+	w.uint64(d.Slot)
+	if d.IsRoot {
+		w.buf.WriteByte(1)
+	} else {
+		w.buf.WriteByte(0)
+	}
+	w.uint64(uint64(len(d.Statuses)))
+	for i := range d.Statuses {
+		s := &d.Statuses[i]
+		if s.KeyIndex > MaxCachedKeyIndex {
+			return fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, s.KeyIndex, MaxCachedKeyIndex)
+		}
+		w.buf.Write(s.RecentBlockhash[:])
+		w.uint64(s.KeyIndex)
+		w.uint64(uint64(len(s.Keys)))
+		for keys := s.Keys; len(keys) > 0; {
+			if w.buf.Available() < CachedKeySize+4 {
+				if err := w.buf.Flush(); err != nil {
+					return err
+				}
+			}
+			chunk := w.buf.AvailableBuffer()
+			n := min(len(keys), cap(chunk)/(CachedKeySize+4))
+			for i := range n {
+				chunk = append(chunk, keys[i][:]...)
+				chunk = binary.LittleEndian.AppendUint32(chunk, 0)
+			}
+			if _, err := w.buf.Write(chunk); err != nil {
+				return err
+			}
+			keys = keys[n:]
+		}
+	}
+	return nil
+}
+
+func (w *AgaveSnapshotWriter) Flush() error { return w.buf.Flush() }
+
+// WriteAgaveSnapshot writes deltas in slot order.
 func WriteAgaveSnapshot(dst io.Writer, deltas []SnapshotSlotDelta) error {
 	sorted := append([]SnapshotSlotDelta(nil), deltas...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].Slot < sorted[j].Slot
 	})
-
-	buf := bufio.NewWriterSize(dst, 64<<10)
-	var b8 [8]byte
-	binary.LittleEndian.PutUint64(b8[:], uint64(len(sorted)))
-	buf.Write(b8[:])
+	w := NewAgaveSnapshotWriter(dst, len(sorted))
 	for _, d := range sorted {
-		binary.LittleEndian.PutUint64(b8[:], d.Slot)
-		buf.Write(b8[:])
-		if d.IsRoot {
-			buf.WriteByte(1)
-		} else {
-			buf.WriteByte(0)
-		}
-		binary.LittleEndian.PutUint64(b8[:], uint64(len(d.Statuses)))
-		buf.Write(b8[:])
-		for i := range d.Statuses {
-			s := &d.Statuses[i]
-			if s.KeyIndex > MaxCachedKeyIndex {
-				return fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, s.KeyIndex, MaxCachedKeyIndex)
-			}
-			buf.Write(s.RecentBlockhash[:])
-			binary.LittleEndian.PutUint64(b8[:], s.KeyIndex)
-			buf.Write(b8[:])
-			binary.LittleEndian.PutUint64(b8[:], uint64(len(s.Keys)))
-			buf.Write(b8[:])
-			for keys := s.Keys; len(keys) > 0; {
-				if buf.Available() < CachedKeySize+4 {
-					if err := buf.Flush(); err != nil {
-						return err
-					}
-				}
-				chunk := buf.AvailableBuffer()
-				n := min(len(keys), cap(chunk)/(CachedKeySize+4))
-				for i := range n {
-					chunk = append(chunk, keys[i][:]...)
-					chunk = binary.LittleEndian.AppendUint32(chunk, 0)
-				}
-				if _, err := buf.Write(chunk); err != nil {
-					return err
-				}
-				keys = keys[n:]
-			}
+		if err := w.Write(d); err != nil {
+			return err
 		}
 	}
-	return buf.Flush()
+	return w.Flush()
 }
 
 // EncodeAgaveSnapshot returns the status cache for callers needing a byte slice.
