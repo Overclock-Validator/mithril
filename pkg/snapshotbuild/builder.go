@@ -281,7 +281,8 @@ func (b *Builder) run(ctx context.Context, what kind, base *baseSnapshot, bank B
 			mlog.Log.Warnf("snapshot: removing old archives: %v", err)
 		}
 	case ctx.Err() != nil:
-		mlog.Log.Infof("snapshot: %s snapshot at slot %d cancelled", what, slot)
+		mlog.Log.Infof("snapshot: %s snapshot at slot %d stopped after reading %s in %s (%s waiting for replay and the rate limit)",
+			what, slot, size(res.read), time.Since(started).Round(time.Millisecond), res.waited.Round(time.Millisecond))
 	default:
 		mlog.Log.Errorf("snapshot: %s snapshot at slot %d failed, replay is not affected: %v", what, slot, err)
 	}
@@ -332,6 +333,7 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 	p := &pacer{ctx: ctx, rate: newLimiter(b.cfg.BytesPerSecond, rateBurst), busy: func() bool {
 		return b.replaying.Load() || b.db.FoldInProgress()
 	}}
+	defer func() { res.read, res.waited = p.read, p.waited }()
 	var foldSeq uint64
 	nextId := b.db.LargestFileId.Load() + 1
 	if what == full {
@@ -363,7 +365,7 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 	if err = os.Rename(partial, filepath.Join(b.cfg.Dir, res.name)); err != nil {
 		return res, err
 	}
-	res.accounts, res.read, res.waited = a.accounts, p.read, p.waited
+	res.accounts = a.accounts
 	if what == full {
 		res.base = &baseSnapshot{Slot: slot, Hash: name.Hash, Capitalization: bank.Context.Capitalization, FoldSeq: foldSeq, NextFileId: nextId}
 		if err := writeBase(b.cfg.Dir, res.base); err != nil {

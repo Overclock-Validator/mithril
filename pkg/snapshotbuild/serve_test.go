@@ -80,4 +80,5 @@ func TestServer(t *testing.T) {
 	res, err = http.Get(web.URL + "/snapshot.tar.zst")
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
+	res.Body.Close()
 }

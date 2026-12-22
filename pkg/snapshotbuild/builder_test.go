@@ -228,6 +228,9 @@ func (c *chainSim) restore(dir, fullName, incrementalName string, slot uint64) {
 // Random folds, closed accounts, compaction, a fork rewind and a restart, with
 // every archive restored and compared with the state it should hold.
 func TestSnapshotsRestoreTheStateAtTheirSlot(t *testing.T) {
+	old := snapshot.SnapshotIndexShards
+	t.Cleanup(func() { snapshot.SnapshotIndexShards = old })
+	snapshot.SnapshotIndexShards = 4 // each one is a file that a restore syncs
 	seeds := []int64{1, 2, 3}
 	if testing.Short() {
 		seeds = seeds[:1]

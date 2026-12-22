@@ -1007,7 +1007,8 @@ name = "mithril"
         # Slots between incremental snapshots, which hold what changed since the
         # last full one. 0 = full snapshots only. Must be shorter than
         # full_interval_slots. Each one reads everything that changed since the
-        # full snapshot, and none is made while a full one is being written.
+        # full snapshot, and compaction leaves those files alone until the next
+        # full one. None is made while a full one is being written.
         incremental_interval_slots = 0
 
         # Where to keep them (default: "built" in [storage].snapshots). Each
