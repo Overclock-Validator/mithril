@@ -86,6 +86,7 @@ func BuildAccountsDbAuto(
 	}
 	defer cleanupIndexWorkDir()
 	sl := NewShardLogger(numShards, logsDir)
+	sl.check = newAccountsCheck(appendVecDirs)
 
 	// Create stake pubkey collector for building stake index during appendvec processing
 	stakeCollector := &stakeIndexCollector{
@@ -198,6 +199,10 @@ func BuildAccountsDbAuto(
 	if fullOnly {
 		maxIncrRetries = 0
 	}
+	if err := sl.mark(); err != nil {
+		return nil, nil, err
+	}
+	stakeEntries := len(stakeCollector.entries)
 	for incrAttempt := range maxIncrRetries {
 		if ctx.Err() != nil {
 			return nil, nil, fmt.Errorf("attempting to download incremental snapshot: %w", ctx.Err())
@@ -258,6 +263,12 @@ func BuildAccountsDbAuto(
 		}
 		// Download failed mid-way, will retry with re-discovery
 		mlog.Log.Errorf("Incremental download failed: %v", err)
+		// The next attempt can get another archive, for another slot. Nothing
+		// of this one may stay behind.
+		if err := sl.rollback(); err != nil {
+			return nil, nil, fmt.Errorf("removing a partial incremental snapshot: %w", err)
+		}
+		stakeCollector.entries = stakeCollector.entries[:stakeEntries]
 	}
 	if err != nil {
 		return nil, nil, err
@@ -273,9 +284,18 @@ func BuildAccountsDbAuto(
 	// Show indexing progress for shard flush
 	indexProgress := progress.NewIndexingProgress("Flush (shard logs)")
 	indexProgress.Start(numShards)
-	sl.CloseWithProgress(ctx, func(completed, total int) {
+	err = sl.CloseWithProgress(ctx, func(completed, total int) {
 		indexProgress.Update(completed, total)
 	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("closing shard logger: %w", err)
+	}
+	if err := sl.check.verify(incrementalManifest); err != nil {
+		// Do not start from the same archives again.
+		removeDownloaded(snapshotDownloadPath, fullSnapshotFile, incrementalSnapshotPath)
+		return nil, nil, err
+	}
+	sl.check.report()
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	index, err := ingestSSTFiles(indexDir, logsDir)
 	if err != nil {

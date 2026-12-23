@@ -116,6 +116,9 @@ type MithrilState struct {
 	// Epoch account hash (base64 for consistency with LtHash)
 	ManifestEpochAcctsHash string `json:"manifest_epoch_accts_hash,omitempty"` // base64
 
+	// ManifestBankSettings are passed on in the snapshots this node makes.
+	ManifestBankSettings *ManifestBankSettings `json:"manifest_bank_settings,omitempty"`
+
 	// Transaction count at snapshot slot
 	ManifestTransactionCount uint64 `json:"manifest_transaction_count,omitempty"`
 
@@ -237,6 +240,19 @@ type ManifestEpochScheduleSeed struct {
 	Warmup                   bool   `json:"warmup"`
 	FirstNormalEpoch         uint64 `json:"first_normal_epoch"`
 	FirstNormalSlot          uint64 `json:"first_normal_slot"`
+}
+
+// ManifestBankSettings are bank settings that never change. Mithril does not
+// use them, but a validator that starts from a snapshot checks them.
+type ManifestBankSettings struct {
+	GenesisCreationTime int64      `json:"genesis_creation_time"` // Unix seconds
+	HardForks           []HardFork `json:"hard_forks,omitempty"`
+}
+
+// HardFork is a slot at which the cluster was restarted, and how many times.
+type HardFork struct {
+	Slot  uint64 `json:"slot"`
+	Count uint64 `json:"count"`
 }
 
 // SlotHashEntry represents a single entry in the SlotHashes sysvar

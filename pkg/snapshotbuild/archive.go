@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	// memberBytes is when a packed account file is closed and the next one
+	// memberBytes is when a merged account file is closed and the next one
 	// started. Its size has to be known before it is written, so this much is
 	// held in memory. A restore handles files of this size in parallel.
 	memberBytes = 16 << 20
@@ -178,66 +178,55 @@ func accountFileName(slot, fileId uint64) string {
 	return "accounts/" + accountsdb.SegmentDataName(slot, fileId)
 }
 
-// packer writes account records into new account files of one slot each.
-type packer struct {
-	archive *archive
-	slot    uint64
-	nextId  *uint64
-	buf     []byte
-	count   int64
-}
+// An archive has at most one account file per slot, because Agave refuses more.
+// The slot in a name only orders versions: of an account that is in several
+// files, the one with the highest slot counts.
 
-func (p *packer) added() error {
-	p.count++
-	if len(p.buf) >= memberBytes {
-		return p.flush()
+// writeFull writes the account files. Nearly all are copied as they are, which
+// costs no index lookups; a restore keeps the newest version of each account,
+// exactly as it does for the snapshot this node started from.
+func writeFull(a *archive, p *pacer, files []accountsdb.SnapshotFile) error {
+	buf := directio.NewBuffer(directio.DefaultBuffer)
+	for len(files) > 0 {
+		n := 1
+		for n < len(files) && files[n].Slot == files[0].Slot {
+			n++
+		}
+		write := writeMerged
+		if n == 1 && files[0].Records == nil {
+			write = copyFile
+		}
+		if err := write(a, p, files[:n], buf); err != nil {
+			return fmt.Errorf("%s: %w", accountsdb.SegmentDataName(files[0].Slot, files[0].FileId), err)
+		}
+		files = files[n:]
 	}
 	return nil
 }
 
-func (p *packer) flush() error {
-	if len(p.buf) == 0 {
+func openFile(p *pacer, f *accountsdb.SnapshotFile, buf []byte) (*directio.Reader, error) {
+	r, err := directio.Open(f.Path, directio.DefaultBuffer, buf)
+	if err != nil {
+		return nil, err
+	}
+	r.OnLoad = p.wait
+	if r.Size() != f.Size {
+		return nil, errors.Join(fmt.Errorf("size changed from %d to %d", f.Size, r.Size()), r.Close())
+	}
+	return r, nil
+}
+
+// copyFile writes one file unchanged.
+func copyFile(a *archive, p *pacer, files []accountsdb.SnapshotFile, buf []byte) (err error) {
+	f := &files[0]
+	if f.Size == 0 {
 		return nil
 	}
-	err := p.archive.bytes(accountFileName(p.slot, *p.nextId), p.buf)
-	p.archive.accounts += int64(len(p.buf))
-	*p.nextId++
-	p.buf = p.buf[:0]
-	return err
-}
-
-// writeFull copies every account file into the archive. Files are copied as
-// they are, which costs no index lookups; a restore keeps the newest version
-// of each account, exactly as it does for the snapshot this node started from.
-func writeFull(a *archive, p *pacer, files []accountsdb.SnapshotFile, nextId *uint64) error {
-	buf := directio.NewBuffer(directio.DefaultBuffer)
-	pack := &packer{archive: a, nextId: nextId}
-	for i := range files {
-		f := &files[i]
-		if f.Size == 0 {
-			continue
-		}
-		r, err := directio.Open(f.Path, directio.DefaultBuffer, buf)
-		if err != nil {
-			return err
-		}
-		r.OnLoad = p.wait
-		if f.Records != nil {
-			err = packRecords(pack, r, f)
-		} else {
-			err = copyFile(a, r, f)
-		}
-		if err = errors.Join(err, r.Close()); err != nil {
-			return fmt.Errorf("%s: %w", accountsdb.SegmentDataName(f.Slot, f.FileId), err)
-		}
+	r, err := openFile(p, f, buf)
+	if err != nil {
+		return err
 	}
-	return nil
-}
-
-func copyFile(a *archive, r *directio.Reader, f *accountsdb.SnapshotFile) error {
-	if r.Size() != f.Size {
-		return fmt.Errorf("size changed from %d to %d", f.Size, r.Size())
-	}
+	defer func() { err = errors.Join(err, r.Close()) }()
 	if err := a.header(accountFileName(f.Slot, f.FileId), f.Size); err != nil {
 		return err
 	}
@@ -263,33 +252,78 @@ func copyFile(a *archive, r *directio.Reader, f *accountsdb.SnapshotFile) error 
 	return nil
 }
 
-func packRecords(pack *packer, r *directio.Reader, f *accountsdb.SnapshotFile) error {
-	records, err := f.Records()
-	if err != nil {
+// writeMerged writes the accounts in files, which all have the same slot, as
+// one file. That is needed for a file with discarded parts, and for two files
+// that share a slot after compaction moved some accounts into a second one;
+// they then agree on the accounts they both have. The size has to be known
+// first, so files longer than one buffer are read twice.
+func writeMerged(a *archive, p *pacer, files []accountsdb.SnapshotFile, buf []byte) error {
+	type span struct{ from, to int64 }
+	var total int64
+	keep := make([][]span, len(files))
+	seen := make(map[[32]byte]struct{})
+	each := func(visit func(i int, r *directio.Reader) error) error {
+		for i := range files {
+			if files[i].Size == 0 {
+				continue
+			}
+			r, err := openFile(p, &files[i], buf)
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(visit(i, r), r.Close()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	err := each(func(i int, r *directio.Reader) error {
+		defer func() { total = align(total) }()
+		return files[i].Each(r.ReadFullAt, func(key [32]byte, off, size int64) {
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+			total += size
+			if last := len(keep[i]) - 1; last >= 0 && keep[i][last].to == off {
+				keep[i][last].to += size
+			} else {
+				keep[i] = append(keep[i], span{off, off + size})
+			}
+		})
+	})
+	if err != nil || total == 0 {
 		return err
 	}
-	pack.slot = f.Slot
-	for i := range records {
-		off := int64(records[i].Offset)
-		start := len(pack.buf)
-		pack.buf = append(pack.buf, make([]byte, accountsdb.AccountHeaderSize)...)
-		if err := r.ReadFullAt(pack.buf[start:], off); err != nil {
-			return err
-		}
-		size := accountsdb.RecordLength(pack.buf[start:])
-		if size < accountsdb.AccountHeaderSize || off+size > f.Size {
-			return fmt.Errorf("record at %d is damaged", off)
-		}
-		pack.buf = append(pack.buf, make([]byte, size-accountsdb.AccountHeaderSize)...)
-		if err := r.ReadFullAt(pack.buf[start:], off); err != nil {
-			return err
-		}
-		if err := pack.added(); err != nil {
-			return err
-		}
+	if err := a.header(accountFileName(files[0].Slot, files[0].FileId), total); err != nil {
+		return err
 	}
-	return pack.flush() // the next file has another slot
+	a.accounts += total
+	var written int64
+	return each(func(i int, r *directio.Reader) error {
+		for _, s := range keep[i] {
+			for off := s.from; off < s.to; {
+				w, err := r.Window(off)
+				if err != nil {
+					return err
+				}
+				w = w[:min(int64(len(w)), s.to-off)]
+				if _, err := a.paced.Write(w); err != nil {
+					return err
+				}
+				off += int64(len(w))
+				written += int64(len(w))
+			}
+		}
+		// The last account of a file can lack its padding.
+		pad := align(written) - written
+		written += pad
+		_, err := a.paced.Write(make([]byte, pad))
+		return err
+	})
 }
+
+func align(n int64) int64 { return (n + 7) &^ 7 }
 
 const (
 	// maxFolds bounds the open files of one merge.
@@ -301,7 +335,11 @@ const (
 // writeIncremental writes the newest version of every account the folds
 // changed. Each fold is sorted by account, so a merge finds it in one ordered
 // pass over the fold files, without a table of accounts in memory.
-func writeIncremental(a *archive, p *pacer, db *accountsdb.AccountsDb, folds []accountsdb.ManifestHeader, slot uint64, nextId *uint64) (int64, error) {
+//
+// Every file needs a slot of its own, and all slots after base up to slot are
+// free to use: no account is in two of these files, and all are newer than
+// the full snapshot's.
+func writeIncremental(a *archive, p *pacer, db *accountsdb.AccountsDb, folds []accountsdb.ManifestHeader, base, slot, nextId uint64) (int64, error) {
 	if len(folds) > maxFolds {
 		return 0, fmt.Errorf("%d folds since the last full snapshot is more than %d; use a shorter full_interval_slots", len(folds), maxFolds)
 	}
@@ -332,15 +370,35 @@ func writeIncremental(a *archive, p *pacer, db *accountsdb.AccountsDb, folds []a
 	}
 	merge.init()
 
-	pack := &packer{archive: a, slot: slot, nextId: nextId}
+	var total uint64
+	for _, h := range folds {
+		total += h.DataLen
+	}
+	// Files of this size cannot be more than there are slots.
+	fileBytes := max(memberBytes, int(total/(slot-base))+1)
+	var buf []byte
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		if slot <= base {
+			return errors.New("more account files than slots")
+		}
+		err := a.bytes(accountFileName(slot, nextId), buf)
+		a.accounts += int64(len(buf))
+		slot, nextId, buf = slot-1, nextId+1, buf[:0]
+		return err
+	}
+	var count int64
 	var last [32]byte
 	for len(merge) > 0 {
 		r := merge[0]
 		var err error
-		if pack.count == 0 || *r.Key() != last {
+		if count == 0 || *r.Key() != last {
 			last = *r.Key()
-			if pack.buf, err = r.Append(pack.buf); err == nil {
-				err = pack.added()
+			count++
+			if buf, err = r.Append(buf); err == nil && len(buf) >= fileBytes {
+				err = flush()
 			}
 		} else {
 			err = r.Skip()
@@ -360,7 +418,7 @@ func writeIncremental(a *archive, p *pacer, db *accountsdb.AccountsDb, folds []a
 		}
 		merge.down(0)
 	}
-	return pack.count, pack.flush()
+	return count, flush()
 }
 
 // foldHeap orders readers by account, and the newest fold first for the same

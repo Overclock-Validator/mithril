@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -33,6 +34,10 @@ type appendVecDirs struct {
 	stopped  chan struct{}
 	warnOnce sync.Once
 	closed   sync.Once
+
+	trackMu  sync.Mutex
+	tracking bool
+	tracked  []string
 }
 
 var (
@@ -146,6 +151,34 @@ func (d *appendVecDirs) place(origFileId uint64, size int) (dir int, fileId uint
 		}
 	}
 	return dir, fileId
+}
+
+// track starts a new list of the files written from now on.
+func (d *appendVecDirs) track() {
+	d.trackMu.Lock()
+	defer d.trackMu.Unlock()
+	d.tracking, d.tracked = true, nil
+}
+
+func (d *appendVecDirs) writing(path string) {
+	d.trackMu.Lock()
+	defer d.trackMu.Unlock()
+	if d.tracking {
+		d.tracked = append(d.tracked, path)
+	}
+}
+
+// deleteTracked deletes the files written since track.
+func (d *appendVecDirs) deleteTracked() (err error) {
+	d.trackMu.Lock()
+	defer d.trackMu.Unlock()
+	for _, path := range d.tracked {
+		if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
+			err = errors.Join(err, e)
+		}
+	}
+	d.tracked = nil
+	return err
 }
 
 func (d *appendVecDirs) finish(dir int, size int) {

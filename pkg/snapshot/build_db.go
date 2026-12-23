@@ -400,6 +400,7 @@ func BuildAccountsDbPaths(
 	defer cleanupIndexWorkDir()
 	numShards := snapshotIndexShards()
 	sl := NewShardLogger(numShards, logsDir)
+	sl.check = newAccountsCheck(appendVecDirs)
 
 	// Create stake pubkey collector for building stake index during appendvec processing
 	stakeCollector := &stakeIndexCollector{
@@ -480,6 +481,15 @@ func BuildAccountsDbPaths(
 	if err != nil {
 		return nil, nil, fmt.Errorf("closing shard logger: %w", err)
 	}
+	if incrementalManifest != nil {
+		err = sl.check.verify(incrementalManifest)
+	} else {
+		err = sl.check.verify(manifest)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	sl.check.report()
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	index, err := ingestSSTFiles(indexDir, logsDir)
 	if err != nil {
@@ -865,6 +875,13 @@ func initWorkerPools(
 			return
 		}
 
+		if sl.check != nil {
+			if err := sl.check.addFile(task.Data[:task.FileSize], entries); err != nil {
+				workerErrors.Record(fmt.Errorf("hashing accounts of %d.%d: %w", task.Slot, task.FileId, err))
+				return
+			}
+		}
+
 		// Collect stake entries with appendvec location hints for building stake index
 		stakeCollector.Add(stakeEntries)
 
@@ -959,6 +976,7 @@ func initWorkerPools(
 
 		dir, fileId := appendVecDirs.place(origFileId, int(fileSize))
 		outPath := filepath.Join(appendVecDirs.dirs[dir], accountsdb.SegmentDataName(slot, fileId))
+		appendVecDirs.writing(outPath)
 		err := os.WriteFile(outPath, appendVecBytes[:fileSize], 0644)
 		appendVecDirs.finish(dir, int(fileSize))
 		if err != nil {

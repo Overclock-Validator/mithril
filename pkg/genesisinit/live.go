@@ -49,6 +49,9 @@ func PromoteToLive(ctx context.Context, root, cluster string) (_ *state.MithrilS
 	if err := s.ValidateGenesisLive(); err != nil {
 		return nil, err
 	}
+	if err := saveEpochVotes(root, g, metadata); err != nil {
+		return nil, err
+	}
 	if err := s.Save(root); err != nil {
 		return nil, err
 	}
@@ -88,6 +91,8 @@ func seedLiveState(s *state.MithrilState, m *genesis.BankMetadata, config genesi
 		FirstNormalSlot:          m.EpochSchedule.FirstNormalSlot,
 	}
 
+	s.ManifestBankSettings = &state.ManifestBankSettings{GenesisCreationTime: m.CreationTime}
+
 	validators := make(map[string]genesis.Validator, len(config.Validators))
 	for _, v := range config.Validators {
 		validators[v.VoteAccount] = v
@@ -125,6 +130,31 @@ func seedLiveState(s *state.MithrilState, m *genesis.BankMetadata, config genesi
 			return err
 		}
 		s.ManifestEpochStakes[epoch.Epoch] = string(raw)
+	}
+	return nil
+}
+
+// saveEpochVotes records the vote accounts behind the first epochs' stakes,
+// for the snapshots this node will make.
+func saveEpochVotes(root string, g *genesis.Genesis, m *genesis.BankMetadata) error {
+	data := make(map[solana.PublicKey][]byte)
+	for _, account := range g.Accounts {
+		if account.Owner == solana.VoteProgramID {
+			data[account.Pubkey] = account.Data
+		}
+	}
+	for _, epoch := range m.EpochStakes {
+		votes := make(epochstakes.VoteContents, len(epoch.Votes))
+		for _, vote := range epoch.Votes {
+			key, err := solana.PublicKeyFromBase58(vote.VoteAccount)
+			if err != nil {
+				return err
+			}
+			votes[key] = data[key]
+		}
+		if err := epochstakes.SaveVoteContents(root, epoch.Epoch, votes); err != nil {
+			return err
+		}
 	}
 	return nil
 }

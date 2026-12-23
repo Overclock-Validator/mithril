@@ -21,6 +21,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/base58"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
+	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/snapshot"
 	"github.com/Overclock-Validator/mithril/pkg/state"
@@ -47,26 +48,81 @@ func hashOf(slot uint64, tag byte) [32]byte {
 	return h
 }
 
+var (
+	testVote = solana.PublicKey{1}
+	testNode = solana.PublicKey{2}
+	idleVote = solana.PublicKey{3} // has no stake
+)
+
+// voteData is a vote account whose voter for epoch e is {5, e}.
+func voteData(node solana.PublicKey) []byte {
+	voters := sealevel.AuthorizedVoters{}
+	for e := range uint64(4) {
+		voters.AuthorizedVoters.Set(e, solana.PublicKey{5, byte(e)})
+	}
+	data, err := sealevel.MarshalVersionedVoteState(&sealevel.VoteStateVersions{Type: sealevel.VoteStateVersionV4, V4: sealevel.VoteState4{
+		NodePubkey: node, AuthorizedWithdrawer: solana.PublicKey{6}, BlockRevenueCollector: node, InflationRewardsCollector: node,
+		InflationRewardsCommissionBps: 300, PendingDelegatorRewards: 77, AuthorizedVoters: voters,
+		EpochCredits: []sealevel.EpochCredits{{Epoch: 1, Credits: 20, PrevCredits: 10}},
+	}})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func testStakes(epoch uint64) epochstakes.Snapshot {
+	account := func(node solana.PublicKey) *epochstakes.VoteAccount {
+		commission := uint16(300)
+		return &epochstakes.VoteAccount{NodePubkey: node, BlockRevenueCollector: &node, InflationRewardsCommissionBps: &commission, Data: voteData(node)}
+	}
+	return epochstakes.Snapshot{
+		Epoch: epoch, TotalStake: 9, Stakes: map[solana.PublicKey]uint64{testVote: 9, idleVote: 0},
+		VoteAccounts: map[solana.PublicKey]*epochstakes.VoteAccount{testVote: account(testNode), idleVote: account(solana.PublicKey{4})},
+	}
+}
+
 func bankAt(slot uint64) Bank {
 	hash := func(slot uint64, tag byte) string { h := hashOf(slot, tag); return base58.Encode(h[:]) }
 	count := slot * 3
 	ctx := &state.ResumeContext{
-		Slot: slot, Bankhash: hash(slot, 1), BlockHeight: slot - 5, AcctsLtHash: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{byte(slot)}, 2048)),
-		LamportsPerSignature: 5000, NumSignatures: 7, Capitalization: slot * 1000, SlotsPerYear: 1e6, TransactionCount: &count,
+		Slot: slot, Bankhash: hash(slot, 1), BlockHeight: slot - 5, AcctsLtHash: base64.StdEncoding.EncodeToString(make([]byte, 2048)),
+		LamportsPerSignature: 5000, NumSignatures: 7, SlotsPerYear: agaveSlotsPerYear, TransactionCount: &count, AlpenglowBlockID: hash(slot, 3),
 		SlotHashes: []state.SlotHashEntry{{Slot: slot - 1, Hash: hash(slot-1, 1)}}, EvictedBlockhash: hash(slot-150, 2),
 	}
 	for i := range uint64(150) {
 		ctx.RecentBlockhashes = append(ctx.RecentBlockhashes, state.BlockhashEntry{Blockhash: hash(slot-i, 2), LamportsPerSignature: 5000})
 	}
-	vote, node, commission := solana.PublicKey{1}, solana.PublicKey{2}, uint16(300)
-	return Bank{Context: ctx, Statuses: fakeStatuses{slot}, EpochStakes: []epochstakes.Snapshot{{
-		Epoch: 1, TotalStake: 9, Stakes: map[solana.PublicKey]uint64{vote: 9},
-		VoteAccounts: map[solana.PublicKey]*epochstakes.VoteAccount{vote: {NodePubkey: node, BlockRevenueCollector: &node, InflationRewardsCommissionBps: &commission}},
-	}}}
+	bank := Bank{Context: ctx, Leader: testNode, Statuses: fakeStatuses{slot}}
+	for epoch := range uint64(4) {
+		bank.EpochStakes = append(bank.EpochStakes, testStakes(epoch))
+	}
+	return bank
 }
 
+// agaveSlotsPerYear is that of 400 ms slots.
+const agaveSlotsPerYear = 78892314.984
+
 func testChain() Chain {
-	return Chain{EpochSchedule: sealevel.SysvarEpochSchedule{SlotsPerEpoch: 512, LeaderScheduleSlotOffset: 512}, FeeRate: sealevel.FeeRateGovernor{TargetLamportsPerSignature: 10000}}
+	return Chain{
+		EpochSchedule:       sealevel.SysvarEpochSchedule{SlotsPerEpoch: 512, LeaderScheduleSlotOffset: 512},
+		FeeRate:             sealevel.FeeRateGovernor{TargetLamportsPerSignature: 10000},
+		GenesisCreationTime: 1700000000, HardForks: []state.HardFork{{Slot: 100, Count: 1}},
+	}
+}
+
+// bank is the bank at slot with the accounts of that slot.
+func (c *chainSim) bank(slot uint64) Bank {
+	bank := bankAt(slot)
+	var sum, one lthash.LtHash
+	for _, a := range c.at[slot] {
+		if a.Lamports > 0 {
+			sum.MixIn(one.InitWithAcct(a))
+			bank.Context.Capitalization += a.Lamports
+		}
+	}
+	bank.Context.AcctsLtHash = base64.StdEncoding.EncodeToString(sum.Hash())
+	return bank
 }
 
 func newStore(t *testing.T) (*accountsdb.AccountsDb, string) {
@@ -139,7 +195,7 @@ func (c *chainSim) read(dir string, names []string, slot uint64) {
 		data           []byte
 	}
 	got := map[solana.PublicKey]version{}
-	ids := map[uint64]bool{}
+	ids, slots := map[uint64]bool{}, map[uint64]bool{}
 	for _, name := range names {
 		f, err := os.Open(filepath.Join(dir, name))
 		require.NoError(c.t, err)
@@ -156,19 +212,26 @@ func (c *chainSim) read(dir string, names []string, slot uint64) {
 				continue
 			}
 			require.LessOrEqual(c.t, fileSlot, slot)
+			// Agave refuses these.
+			require.False(c.t, slots[fileSlot], "two account files for slot %d", fileSlot)
+			slots[fileSlot] = true
+			require.Positive(c.t, h.Size)
 			require.False(c.t, ids[id], "file ID %d is used twice", id)
 			ids[id] = true
 			data, err := io.ReadAll(tr)
 			require.NoError(c.t, err)
 			keys, entries, _, err := accountsdb.BuildIndexEntriesFromAppendVecs(data, uint64(len(data)), fileSlot, id)
 			require.NoError(c.t, err)
+			inFile := map[solana.PublicKey]bool{}
 			for i, key := range keys {
+				require.False(c.t, inFile[key], "account %s is twice in %s", key, h.Name)
+				inFile[key] = true
 				if old, ok := got[key]; ok && old.slot > fileSlot {
 					continue
 				}
-				header := data[entries[i].Offset:]
-				start := entries[i].Offset + accountsdb.AccountHeaderSize
-				got[key] = version{fileSlot, binary.LittleEndian.Uint64(header[48:]), data[start : start+binary.LittleEndian.Uint64(header[8:])]}
+				var acct accounts.Account
+				require.NoError(c.t, accountsdb.AccountInFile(data, entries[i].Offset, &acct))
+				got[key] = version{fileSlot, acct.Lamports, acct.Data}
 			}
 		}
 		dec.Close()
@@ -214,7 +277,8 @@ func (c *chainSim) restore(dir, fullName, incrementalName string, slot uint64) {
 
 	var st state.MithrilState
 	snapshot.PopulateManifestSeed(&st, manifest)
-	ctx := bankAt(slot).Context
+	bank := c.bank(slot)
+	ctx := bank.Context
 	require.Equal(c.t, ctx.Bankhash, st.ManifestParentBankhash)
 	require.Equal(c.t, ctx.AcctsLtHash, st.ManifestAcctsLtHash)
 	require.Equal(c.t, ctx.RecentBlockhashes, st.ManifestRecentBlockhashes)
@@ -222,7 +286,26 @@ func (c *chainSim) restore(dir, fullName, incrementalName string, slot uint64) {
 	require.Equal(c.t, ctx.BlockHeight, st.ManifestBlockHeight)
 	require.Equal(c.t, ctx.Capitalization, st.ManifestCapitalization)
 	require.Equal(c.t, *ctx.TransactionCount, st.ManifestTransactionCount)
-	require.Len(c.t, st.ManifestEpochStakes, 1)
+	require.Equal(c.t, testChain().GenesisCreationTime, st.ManifestBankSettings.GenesisCreationTime)
+	require.Equal(c.t, testChain().HardForks, st.ManifestBankSettings.HardForks)
+
+	// What only other validators read.
+	m := manifest.Bank
+	require.Equal(c.t, testNode, m.CollectorId)
+	require.Equal(c.t, uint64(400_000_000), m.NsPerSlot.Lo)
+	require.Equal(c.t, ctx.AlpenglowBlockID, base58.Encode(manifest.BlockId[:]))
+	schedule := testChain().EpochSchedule
+	epoch := schedule.GetEpoch(slot)
+	var epochs []uint64
+	for _, pair := range manifest.VersionedEpochStakes {
+		epochs = append(epochs, pair.Epoch)
+		e := pair.Val
+		require.Len(c.t, e.Stakes.VoteAccounts, 2)
+		require.Equal(c.t, voteData(testNode), e.Stakes.VoteAccounts[0].Value.Data)
+		require.Equal(c.t, []snapshot.PubkeyPair{{Key: testVote, Val: solana.PublicKey{5, byte(pair.Epoch)}}}, e.EpochAuthorizedVoters)
+		require.Equal(c.t, []snapshot.NodeVoteAccountsPair{{Key: testNode, Val: snapshot.NodeVoteAccounts{VoteAccounts: []solana.PublicKey{testVote}, TotalStake: 9}}}, e.NodeIdToVoteAccounts)
+	}
+	require.Equal(c.t, []uint64{0, 1, 2}[:epoch+2], epochs)
 }
 
 // Random folds, closed accounts, compaction, a fork rewind and a restart, with
@@ -277,7 +360,7 @@ func testRestoreAtSlot(t *testing.T, seed int64) {
 	}
 	for step := range 60 {
 		c.fold(6)
-		if bank := bankAt(c.slot); b.Due(bank.Context) {
+		if bank := c.bank(c.slot); b.Due(bank.Context) {
 			b.Start(bank)
 			// Files change under a running build unless they are held.
 			c.db.CompactOnce(accountsdb.CompactionConfig{RewindHorizonBatches: 3, MinDeadFraction: 0.05})
@@ -397,7 +480,7 @@ func TestFullOnlyDoesNotHoldFolds(t *testing.T) {
 	defer b.Close()
 	for range 6 {
 		c.fold(3)
-		if bank := bankAt(c.slot); b.Due(bank.Context) {
+		if bank := c.bank(c.slot); b.Due(bank.Context) {
 			b.Start(bank)
 			waitIdle(t, b)
 			_, err := db.SnapshotFolds(c.slot, 1, c.slot)
@@ -424,7 +507,7 @@ func TestFailedBuildCleansUp(t *testing.T) {
 	require.NoError(t, err)
 	defer b.Close()
 	c.fold(3)
-	b.Start(bankAt(c.slot))
+	b.Start(c.bank(c.slot))
 	waitIdle(t, b)
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -435,8 +518,115 @@ func TestFailedBuildCleansUp(t *testing.T) {
 	b.cfg.MinFreeBytes = 0
 	c.fold(3)
 	c.fold(3)
-	require.True(t, b.Due(bankAt(c.slot).Context))
-	b.Start(bankAt(c.slot))
+	require.True(t, b.Due(c.bank(c.slot).Context))
+	b.Start(c.bank(c.slot))
 	waitIdle(t, b)
 	require.NotNil(t, b.base)
+}
+
+// rewrite copies an archive, with change applied to every account file. change
+// returns nil to leave the file out.
+func rewrite(t *testing.T, from, to string, change func(slot uint64, data []byte) []byte) {
+	in, err := os.Open(from)
+	require.NoError(t, err)
+	defer in.Close()
+	dec, err := zstd.NewReader(in)
+	require.NoError(t, err)
+	defer dec.Close()
+	out, err := os.Create(to)
+	require.NoError(t, err)
+	enc, err := zstd.NewWriter(out)
+	require.NoError(t, err)
+	tw := tar.NewWriter(enc)
+	for tr := tar.NewReader(dec); ; {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		data, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		var slot, id uint64
+		if n, _ := fmt.Sscanf(h.Name, "accounts/%d.%d", &slot, &id); n == 2 {
+			if data = change(slot, data); data == nil {
+				continue
+			}
+		}
+		h.Size = int64(len(data))
+		require.NoError(t, tw.WriteHeader(h))
+		_, err = tw.Write(data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, enc.Close())
+	require.NoError(t, out.Close())
+}
+
+func TestAChangedSnapshotIsRefused(t *testing.T) {
+	old := snapshot.SnapshotIndexShards
+	t.Cleanup(func() { snapshot.SnapshotIndexShards = old })
+	snapshot.SnapshotIndexShards = 4
+	db, _ := newStore(t)
+	defer db.CloseDb()
+	c := &chainSim{t: t, rng: rand.New(rand.NewSource(1)), db: db, slot: 200, latest: map[solana.PublicKey]*accounts.Account{}, at: map[uint64]map[solana.PublicKey]*accounts.Account{}}
+	b, err := Open(db, Config{Dir: t.TempDir(), FullInterval: 16, IncrementalInterval: 8}, testChain(), 200)
+	require.NoError(t, err)
+	defer b.Close()
+	var names []string
+	for range 2 { // a full snapshot, then an incremental one
+		c.fold(6)
+		b.Start(c.bank(c.slot))
+		waitIdle(t, b)
+		list, err := List(b.Dir())
+		require.NoError(t, err)
+		for _, a := range list {
+			if !slices.Contains(names, a.Name) {
+				names = append(names, a.Name)
+			}
+		}
+	}
+	require.Len(t, names, 2)
+	require.True(t, strings.HasPrefix(names[1], "incremental"))
+
+	changed := 0
+	once := func(f func([]byte) []byte) func(uint64, []byte) []byte {
+		done := false
+		return func(_ uint64, data []byte) []byte {
+			if done {
+				return data
+			}
+			done = true
+			changed++
+			return f(data)
+		}
+	}
+	same := func(_ uint64, data []byte) []byte { return data }
+	for _, tt := range []struct {
+		name        string
+		full, incr  func(uint64, []byte) []byte
+		wantRefused bool
+	}{
+		{"unchanged", same, same, false},
+		{"one bit of an owner", same, once(func(d []byte) []byte { d[64] ^= 1; return d }), true},
+		{"one more lamport", same, once(func(d []byte) []byte { d[48]++; return d }), true},
+		{"an account file left out", same, once(func([]byte) []byte { return nil }), true},
+		{"an account file left out of the full snapshot", once(func([]byte) []byte { return nil }), same, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, store := t.TempDir(), t.TempDir()
+			before := changed
+			rewrite(t, filepath.Join(b.Dir(), names[0]), filepath.Join(dir, names[0]), tt.full)
+			rewrite(t, filepath.Join(b.Dir(), names[1]), filepath.Join(dir, names[1]), tt.incr)
+			restored, _, err := snapshot.BuildAccountsDbPaths(context.Background(), filepath.Join(dir, names[0]), filepath.Join(dir, names[1]), []string{store}, nil)
+			if !tt.wantRefused {
+				require.NoError(t, err)
+				restored.CloseDb()
+				return
+			}
+			require.Equal(t, before+1, changed)
+			require.ErrorIs(t, err, snapshot.ErrWrongAccounts)
+			_, err = os.Stat(filepath.Join(store, "mithril_state.json"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
 }

@@ -2550,7 +2550,7 @@ func ReplayBlocks(
 				clearAlpenglowEvidence(mithrilState, slot)
 			}
 		}
-		startDueSnapshot(ctx, promotedThrough, rootedCtx, transactionStatuses, unrootedTailState)
+		startDueSnapshot(ctx, promotedThrough, rootedCtx, replayCtx.CurrentFeatures, transactionStatuses, unrootedTailState)
 	}
 
 	// applyFoldOutcome applies a completed async fold on the loop thread. A
@@ -2598,6 +2598,7 @@ func ReplayBlocks(
 				mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", boundary.epoch, err)
 			}
 		}
+		saveEpochVoteContents(acctsDbPath, boundary.scheduleEpoch)
 		// Alpenglow: install both the newly entered epoch and the future
 		// leader-schedule epoch prepared at this boundary.
 		if consensusEngine != nil {
@@ -4036,7 +4037,7 @@ func ReplayBlocks(
 			HasAlpenglowChainedMerkleRoot: block.HasAlpenglowLastChainedRoot,
 		}
 		tipRuntime := *replayCtx
-		tipRuntime.Capitalization -= lastSlotCtx.LamportsBurnt // replayCtx follows below
+		tipRuntime.Capitalization = lastSlotCtx.SupplyAfter(tipRuntime.Capitalization) // replayCtx follows below
 		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, block.Features, statuses, identity, ChainTipBankMetadata{BlockHeight: block.BlockHeight, EpochRewardPlan: RewardPlanForDistribution(partitionedRewardsInfo), Runtime: &tipRuntime}, unrootedTailState)
 		if block.HasAlpenglowBlockID {
 			global.SetAlpenglowBlockID(block.Slot, solana.Hash(block.AlpenglowBlockID))
@@ -4085,7 +4086,7 @@ func ReplayBlocks(
 			rpcServer.SetSlotCtx(lastSlotCtx)
 		}
 
-		replayCtx.Capitalization -= lastSlotCtx.LamportsBurnt
+		replayCtx.Capitalization = lastSlotCtx.SupplyAfter(replayCtx.Capitalization)
 
 		// Rooted-durable: capture this slot's end-of-slot resume context (deep-copied,
 		// no pointers into the global SysvarCache) and retain it in the tail until

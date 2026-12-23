@@ -26,10 +26,12 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/base58"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/snapshot"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	bin "github.com/gagliardetto/binary"
+	"github.com/gagliardetto/solana-go"
 )
 
 // Config selects what is built. An interval of zero turns that kind off.
@@ -62,6 +64,8 @@ type StatusCache interface {
 // Bank is what replay hands over at a fold. Nothing in it changes afterwards.
 type Bank struct {
 	Context     *state.ResumeContext // the bank at the slot the fold ended at
+	Leader      solana.PublicKey     // of that slot
+	Features    *features.Features   // active at that slot, or since
 	EpochStakes []epochstakes.Snapshot
 	Statuses    StatusCache
 	Capture     time.Duration // how long replay took to put this together
@@ -317,9 +321,15 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 	if what == full {
 		manifestBase = nil
 	}
-	manifest, err := buildManifest(b.chain, bank.Context, bank.EpochStakes, manifestBase)
+	contents := func(es epochstakes.Snapshot) epochstakes.VoteContents {
+		return voteContents(filepath.Dir(b.db.AcctsDir), es)
+	}
+	manifest, missing, err := buildManifest(b.chain, bank, contents, manifestBase)
 	if err != nil {
 		return res, err
+	}
+	if len(missing) > 0 || manifest.BlockId == nil {
+		mlog.Log.Infof("snapshot: only Mithril nodes can start from the one at slot %d: vote accounts not recorded for epochs %v, block ID known: %t", slot, missing, manifest.BlockId != nil)
 	}
 	hash := manifest.AccountsDb.BankHashInfo.SnapshotHash
 	name := Archive{Slot: slot, Hash: base58.Encode(hash[:])}
@@ -355,7 +365,7 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 		if files, foldSeq, err = b.db.SnapshotFiles(slot); err != nil {
 			return res, err
 		}
-		err = writeFull(a, p, files, &nextId)
+		err = writeFull(a, p, files)
 	} else {
 		// File IDs must not repeat between a full snapshot and an incremental
 		// one that is unpacked on top of it.
@@ -364,7 +374,7 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 		if folds, err = b.db.SnapshotFolds(base.Slot, base.FoldSeq, slot); err != nil {
 			return res, err
 		}
-		_, err = writeIncremental(a, p, b.db, folds, slot, &nextId)
+		_, err = writeIncremental(a, p, b.db, folds, base.Slot, slot, nextId)
 	}
 	if err != nil {
 		return res, err

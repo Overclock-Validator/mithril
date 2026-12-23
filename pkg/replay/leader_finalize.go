@@ -236,7 +236,27 @@ func finishLeaderSysvars(slotCtx *sealevel.SlotCtx, block *b.Block) error {
 	return nil
 }
 
+// ensureParentAccountsForModified loads the parent state of every modified
+// account. A block runs it once, when all its changes are made.
 func ensureParentAccountsForModified(slotCtx *sealevel.SlotCtx, modified []*accounts.Account) error {
+	if err := loadParentsOfModified(slotCtx, modified); err != nil {
+		return err
+	}
+	if slotCtx.ParentSlot == 0 {
+		// The first block after genesis creates SlotHashes. Later ones only
+		// replace its data.
+		if created, err := slotCtx.GetAccountShared(sealevel.SysvarSlotHashesAddr); err == nil {
+			before := uint64(0)
+			if parent, err := slotCtx.GetParentAccount(sealevel.SysvarSlotHashesAddr); err == nil {
+				before = parent.Lamports
+			}
+			slotCtx.SystemLamports += int64(created.Lamports) - int64(before)
+		}
+	}
+	return nil
+}
+
+func loadParentsOfModified(slotCtx *sealevel.SlotCtx, modified []*accounts.Account) error {
 	if slotCtx.Features == nil || !slotCtx.Features.IsActive(features.AccountsLtHash) {
 		return nil
 	}

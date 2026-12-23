@@ -80,7 +80,10 @@ func (m *SnapshotManifest) MarshalWithEncoder(encoder *bin.Encoder) error {
 			return err
 		}
 	}
-	return nil
+	if err := encoder.WriteBool(m.BlockId != nil); err != nil || m.BlockId == nil {
+		return err
+	}
+	return encoder.WriteBytes(m.BlockId[:], false)
 }
 
 func (bhv *BlockHashVec) MarshalWithEncoder(encoder *bin.Encoder) error {
@@ -314,40 +317,20 @@ func (rc *RentCollector) MarshalWithEncoder(encoder *bin.Encoder) error {
 }
 
 func (va *VoteAccount) MarshalWithEncoder(encoder *bin.Encoder) error {
+	data := va.Data
+	if data == nil {
+		var err error
+		if data, err = va.essentialVoteState(); err != nil {
+			return err
+		}
+	}
 	if err := encoder.WriteUint64(va.Lamports, bin.LE); err != nil {
 		return err
 	}
-
-	if va.BlockRevenueCollector == nil {
-		return fmt.Errorf("manifest encoder: missing historical BlockRevenueCollector for vote node %s", va.NodePubkey)
-	}
-	if va.InflationRewardsCommissionBps == nil {
-		return fmt.Errorf("manifest encoder: missing historical InflationRewardsCommissionBps for vote node %s", va.NodePubkey)
-	}
-	collector := *va.BlockRevenueCollector
-	comm := *va.InflationRewardsCommissionBps
-	vs := sealevel.VoteStateVersions{
-		Type: sealevel.VoteStateVersionV4,
-		V4: sealevel.VoteState4{
-			NodePubkey:                    va.NodePubkey,
-			BlockRevenueCollector:         collector,
-			InflationRewardsCommissionBps: comm,
-			BlsPubkeyCompressed:           va.BlsPubkeyCompressed,
-			LastTimestamp: sealevel.BlockTimestamp{
-				Slot:      va.LastTimestampSlot,
-				Timestamp: va.LastTimestampTs,
-			},
-		},
-	}
-	var vsBuf bytes.Buffer
-	if err := vs.MarshalWithEncoder(bin.NewBinEncoder(&vsBuf)); err != nil {
-		return fmt.Errorf("marshal synthetic vote state: %w", err)
-	}
-	vsBytes := vsBuf.Bytes()
-	if err := encoder.WriteUint64(uint64(len(vsBytes)), bin.LE); err != nil {
+	if err := encoder.WriteUint64(uint64(len(data)), bin.LE); err != nil {
 		return err
 	}
-	if err := encoder.WriteBytes(vsBytes, false); err != nil {
+	if err := encoder.WriteBytes(data, false); err != nil {
 		return err
 	}
 	if err := encoder.WriteBytes(va.Owner[:], false); err != nil {
@@ -357,6 +340,35 @@ func (va *VoteAccount) MarshalWithEncoder(encoder *bin.Encoder) error {
 		return err
 	}
 	return encoder.WriteUint64(va.RentEpoch, bin.LE)
+}
+
+// essentialVoteState returns a vote state with only the fields Mithril reads
+// from an epoch's stakes.
+func (va *VoteAccount) essentialVoteState() ([]byte, error) {
+	if va.BlockRevenueCollector == nil {
+		return nil, fmt.Errorf("manifest encoder: missing historical BlockRevenueCollector for vote node %s", va.NodePubkey)
+	}
+	if va.InflationRewardsCommissionBps == nil {
+		return nil, fmt.Errorf("manifest encoder: missing historical InflationRewardsCommissionBps for vote node %s", va.NodePubkey)
+	}
+	vs := sealevel.VoteStateVersions{
+		Type: sealevel.VoteStateVersionV4,
+		V4: sealevel.VoteState4{
+			NodePubkey:                    va.NodePubkey,
+			BlockRevenueCollector:         *va.BlockRevenueCollector,
+			InflationRewardsCommissionBps: *va.InflationRewardsCommissionBps,
+			BlsPubkeyCompressed:           va.BlsPubkeyCompressed,
+			LastTimestamp: sealevel.BlockTimestamp{
+				Slot:      va.LastTimestampSlot,
+				Timestamp: va.LastTimestampTs,
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := vs.MarshalWithEncoder(bin.NewBinEncoder(&buf)); err != nil {
+		return nil, fmt.Errorf("marshal synthetic vote state: %w", err)
+	}
+	return buf.Bytes(), nil
 }
 
 func (vap *VoteAccountsPair) MarshalWithEncoder(encoder *bin.Encoder) error {

@@ -115,7 +115,8 @@ func TestSnapshotManifestMarshalRoundTrip(t *testing.T) {
 				},
 			},
 		},
-		LtHash: lh,
+		LtHash:  lh,
+		BlockId: &[32]byte{0x66},
 	}
 
 	raw, err := in.MarshalBinary()
@@ -137,6 +138,7 @@ func TestSnapshotManifestMarshalRoundTrip(t *testing.T) {
 	require.Equal(t, in.EpochAccountHash, out.EpochAccountHash)
 	require.NotNil(t, out.LtHash)
 	require.Equal(t, in.LtHash.Hash(), out.LtHash.Hash())
+	require.Equal(t, in.BlockId, out.BlockId)
 	require.Len(t, out.AccountsDb.Storages, 1)
 	require.Len(t, out.VersionedEpochStakes, 1)
 	va := out.VersionedEpochStakes[0].Val.Stakes.VoteAccounts[0]
@@ -148,6 +150,12 @@ func TestSnapshotManifestMarshalRoundTrip(t *testing.T) {
 	require.Equal(t, revPK, *va.Value.BlockRevenueCollector)
 	require.NotNil(t, va.Value.InflationRewardsCommissionBps)
 	require.Equal(t, comm, *va.Value.InflationRewardsCommissionBps)
+
+	// A manifest that ends with the accounts hash is one from before block IDs.
+	var older SnapshotManifest
+	require.NoError(t, older.UnmarshalWithDecoder(bin.NewBinDecoder(raw[:len(raw)-33])))
+	require.Nil(t, older.BlockId)
+	require.Equal(t, in.LtHash.Hash(), older.LtHash.Hash())
 
 	s := state.NewReadyState(out.Bank.Slot, out.Bank.Epoch, "test", "mainnet", 0, 0)
 	PopulateManifestSeed(s, &out)

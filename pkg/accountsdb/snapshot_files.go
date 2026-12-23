@@ -68,6 +68,48 @@ type SnapshotFile struct {
 	Records func() ([]ManifestRecord, error)
 }
 
+// Each calls visit for every account in the file, in file order. readAt reads
+// the file.
+func (f *SnapshotFile) Each(readAt func(p []byte, off int64) error, visit func(key [32]byte, off, size int64)) error {
+	var head [hdrLen]byte
+	one := func(off int64) (int64, error) {
+		if off+hdrLen > f.Size {
+			return 0, fmt.Errorf("record at %d is truncated", off)
+		}
+		if err := readAt(head[:], off); err != nil {
+			return 0, err
+		}
+		length := binary.LittleEndian.Uint64(head[dataLenOffset : dataLenOffset+8])
+		if length > uint64(f.Size-off-hdrLen) {
+			return 0, fmt.Errorf("record at %d is damaged", off)
+		}
+		// The last record of a file may lack its padding.
+		size := min(hdrLen+int64((length+7)&^7), f.Size-off)
+		visit([32]byte(head[pubkeyOffset:pubkeyOffset+32]), off, size)
+		return size, nil
+	}
+	if f.Records == nil {
+		for off := int64(0); off < f.Size; {
+			size, err := one(off)
+			if err != nil {
+				return err
+			}
+			off += size
+		}
+		return nil
+	}
+	records, err := f.Records()
+	if err != nil {
+		return err
+	}
+	for i := range records {
+		if _, err := one(int64(records[i].Offset)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SnapshotFiles returns the files that hold the account state at slot
 // through, in slot order, and the sequence number of the fold that ended at
 // it. HoldSnapshotFiles(through) must be in effect.
@@ -398,12 +440,3 @@ func (r *FoldReader) Close() {
 func (db *AccountsDb) FoldDataPath(h ManifestHeader) string {
 	return db.appendVecPath(h.ThroughSlot, h.FileId)
 }
-
-// RecordLength returns the padded length of the account record that starts
-// with header, which must hold at least AccountHeaderSize bytes.
-func RecordLength(header []byte) int64 {
-	return hdrLen + int64((binary.LittleEndian.Uint64(header[dataLenOffset:dataLenOffset+8])+7)&^7)
-}
-
-// AccountHeaderSize is the size of the fixed part of an account record.
-const AccountHeaderSize = hdrLen

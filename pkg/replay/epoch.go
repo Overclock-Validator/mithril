@@ -487,6 +487,7 @@ func updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch uint64, b *block.B
 				Owner:                         meta.Owner,
 				Executable:                    executable,
 				RentEpoch:                     meta.RentEpoch,
+				Data:                          meta.Data,
 			}
 		}
 	}

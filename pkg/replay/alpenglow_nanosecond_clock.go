@@ -215,7 +215,9 @@ func updateAlpenglowNanosecondClockAccount(slotCtx *sealevel.SlotCtx, block *b.B
 	acct.Owner = a.SystemProgramAddr
 	acct.Executable = false
 	acct.RentEpoch = 0
-	acct.Lamports = defaultRent.MinimumBalance(nanosecondClockDataLen)
+	balance := defaultRent.MinimumBalance(nanosecondClockDataLen)
+	slotCtx.SystemLamports += int64(balance) - int64(acct.Lamports)
+	acct.Lamports = balance
 	acct.Data = encodeNanosecondClockData(nanos)
 
 	if err := slotCtx.SetAccount(addr, acct); err != nil {

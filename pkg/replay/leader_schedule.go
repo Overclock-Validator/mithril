@@ -171,6 +171,7 @@ type rebuiltVoteAccountMeta struct {
 	Owner      solana.PublicKey
 	Executable bool
 	RentEpoch  uint64
+	Data       []byte
 }
 
 func rebuildVoteCacheFromAccountsDBWithMetadata(
@@ -182,12 +183,14 @@ func rebuildVoteCacheFromAccountsDBWithMetadata(
 	metadata := make(map[solana.PublicKey]rebuiltVoteAccountMeta, len(voteAcctStakes))
 	var metadataMu sync.Mutex
 	err := rebuildVoteCacheFromAccountsDB(bank, slot, voteAcctStakes, maxConcurrency, func(pk solana.PublicKey, acct *accounts.Account) {
+		data := bytes.Clone(acct.Data)
 		metadataMu.Lock()
 		metadata[pk] = rebuiltVoteAccountMeta{
 			Lamports:   acct.Lamports,
 			Owner:      solana.PublicKey(acct.Owner),
 			Executable: acct.Executable,
 			RentEpoch:  acct.RentEpoch,
+			Data:       data,
 		}
 		metadataMu.Unlock()
 	})

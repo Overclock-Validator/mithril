@@ -347,10 +347,19 @@ func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.Snapshot
 		return nil, err
 	}
 	snapshot.PopulateManifestSeed(mithrilState, manifest)
+	saveEpochVotes(accountsPath, manifest)
 	if err := mithrilState.Save(accountsPath); err != nil {
 		return nil, fmt.Errorf("save ready state: %w", err)
 	}
 	return mithrilState, nil
+}
+
+// saveEpochVotes only logs a failure: the node runs without these files, and
+// the snapshots it makes say what is missing.
+func saveEpochVotes(accountsPath string, manifest *snapshot.SnapshotManifest) {
+	if err := snapshot.SaveEpochVotes(accountsPath, manifest); err != nil {
+		mlog.Log.Warnf("snapshot: %v", err)
+	}
 }
 
 func validateAccountsGenesisForBootstrap(hasValidState bool, storedGenesis, assertedLegacyGenesis, currentGenesis, buildMode string) (priorGenesis string, mismatch bool, err error) {
@@ -547,6 +556,9 @@ func refreshManifestSeedFromManifest(accountsPath string, s *state.MithrilState,
 
 	s.SnapshotEpoch = snapshotEpoch
 	snapshot.PopulateManifestSeed(s, manifest)
+	if !epochstakes.HasVoteContents(accountsPath) {
+		saveEpochVotes(accountsPath, manifest) // a store made before these were kept
+	}
 	if s.LastSlot > 0 {
 		s.LastEpoch = epochForStateSlot(s, s.LastSlot)
 	}

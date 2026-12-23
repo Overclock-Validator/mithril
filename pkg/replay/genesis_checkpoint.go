@@ -335,16 +335,7 @@ func (s *GenesisReplay) ReplayBlock(ctx context.Context, block *b.Block, workers
 		s.failed = err
 		return nil, err
 	}
-	s.runtime.Capitalization -= tip.LamportsBurnt
-	if s.tip == nil {
-		// SlotHashes is first created in the child of genesis.
-		stats, _, err := scanGenesisBank(ctx, s.db, s.tail, tip.Slot)
-		if err != nil {
-			s.failed = err
-			return nil, err
-		}
-		s.runtime.Capitalization = stats.cap
-	}
+	s.runtime.Capitalization = tip.SupplyAfter(s.runtime.Capitalization)
 	s.tip, s.parentHash, s.parentSlot, s.height = tip, block.ParentBankhash, block.ParentSlot, block.BlockHeight
 	s.transactionCount = global.TransactionCount()
 	s.identity = ChainTipIdentity{AlpenglowBlockID: solana.Hash(block.AlpenglowBlockID), HasAlpenglowBlockID: true,

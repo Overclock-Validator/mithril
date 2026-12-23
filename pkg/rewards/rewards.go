@@ -178,6 +178,12 @@ func inflationSlotsPerYearAtSlot(
 	return slotsPerYear
 }
 
+// SlotsPerYearAt returns the slot rate in force at slot. restored is the rate
+// the node started with; f holds the features active at slot or later.
+func SlotsPerYearAt(epochSchedule *sealevel.SysvarEpochSchedule, restored float64, slot uint64, f *features.Features) float64 {
+	return inflationSlotsPerYearAtSlot(epochSchedule, restored, epochSchedule.GetEpoch(slot), slot, f)
+}
+
 func SlotInYearForInflation(epochSchedule *sealevel.SysvarEpochSchedule, slotsPerYear float64, epoch uint64, f *features.Features) float64 {
 	inflationActivationSlot := GetInflationStartSlot(f)
 	inflationStartSlot := epochSchedule.FirstSlotInEpoch(safemath.SaturatingSubU64(epochSchedule.GetEpoch(inflationActivationSlot), 1))
