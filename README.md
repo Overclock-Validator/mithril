@@ -194,7 +194,7 @@ You can also specify a config file explicitly:
 **What happens:**
 1. Mithril queries the cluster to find reliable snapshot sources
 2. The full snapshot is streamed and processed (optionally saved to disk for faster restarts)
-3. An incremental snapshot is fetched to bring the state closer to the tip
+3. An incremental snapshot is fetched to bring the state closer to the tip. The accounts of both are hashed as they arrive, and Mithril does not start from a snapshot whose accounts hash or total supply differs from its manifest
 4. Replay catches up toward the tip with RPC `getBlock` calls, then hands off to live blocks reconstructed from native turbine shreds (which carry the Alpenglow block ids and footer certificates)
 5. Blocks execute the moment they are assembled; Alpenglow certificates drive fork choice and gate what is promoted to durable storage, and a trailing verifier cross-checks execution results against finalized RPC blocks
 

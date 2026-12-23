@@ -120,8 +120,9 @@ rpc = ["http://203.0.113.1:8899"]
 ```
 
 It takes the newest state on offer, then repairs the blocks since then. The other
-settings are the same as above. The snapshot is trusted as it is, so only name
-nodes you trust.
+settings are the same as above. The node checks that the accounts are the ones
+the snapshot's manifest was made for. It cannot tell whether the manifest is the
+network's own, so only name nodes you trust.
 
 A validator that was away too long returns the same way, with a new accounts
 directory. Keep its `shredstore`: that holds its record of past votes.
@@ -158,8 +159,10 @@ in. The node itself starts from a snapshot, as above, with `mode = "validator"`.
 - **Falling behind.** A node knows the leader schedule to the end of the epoch
   after its own. Once the network is past that, it needs a snapshot. Longer epochs
   give more time.
-- **Snapshots are for Mithril.** They leave out the list of stake delegations,
-  which Mithril reads from the accounts, so an Agave validator cannot use them.
+- **Other clients.** Snapshots have the format that Agave and Firedancer use, and
+  the loading code of Agave 4.5.0 and Firedancer 26.12.1 accepts them. Running
+  either client in such a network has not been tried. Firedancer takes epochs of
+  at most 432,000 slots.
 - **Transactions.** `sendTransaction` forwards a transaction once. One sent while
   the network has stopped is lost and has to be sent again.
 - **Old blocks.** A node that catches up repairs every block it missed, so its
