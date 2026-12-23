@@ -386,6 +386,16 @@ func (bs *BlockSource) connectedLiveRunwayLocked(waitingSlot uint64, anchorSlot 
 	if len(candidates) == 0 {
 		return nil, 0, 0, 0, false
 	}
+	// Blocks that went straight to the emitter connect the staged ones too.
+	// When catchup ends, those before and after them can still be staged; without
+	// them the runway would have a hole that nothing ever fills.
+	bs.reorderMu.Lock()
+	for slot, blk := range bs.reorderBuffer {
+		if blk != nil && blk.FromLiveStream && slot >= waitingSlot && bs.liveStagingBuffer[slot] == nil {
+			candidates = append(candidates, blk)
+		}
+	}
+	bs.reorderMu.Unlock()
 
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Slot == candidates[j].Slot {
