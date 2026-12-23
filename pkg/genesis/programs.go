@@ -87,15 +87,6 @@ func (c *Config) MissingCorePrograms() []string {
 	return out
 }
 
-func isCoreProgram(key solana.PublicKey) bool {
-	for _, p := range corePrograms {
-		if p.address == key {
-			return true
-		}
-	}
-	return false
-}
-
 func isLoader(key solana.PublicKey) bool {
 	return key == addresses.BpfLoaderDeprecatedAddr || key == addresses.BpfLoader2Addr || key == addresses.BpfLoaderUpgradeableAddr
 }
