@@ -83,7 +83,8 @@ type Builder struct {
 	cfg   Config
 	chain Chain
 
-	replaying atomic.Bool
+	opened    time.Time
+	idleSince atomic.Int64 // when replay went idle, after opened; 0 while a block executes
 
 	mu       sync.Mutex // never held during I/O
 	base     *baseSnapshot
@@ -105,7 +106,8 @@ func Open(db *accountsdb.AccountsDb, cfg Config, chain Chain, durable uint64) (*
 	if err := os.MkdirAll(cfg.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	b := &Builder{db: db, cfg: cfg, chain: chain}
+	b := &Builder{db: db, cfg: cfg, chain: chain, opened: time.Now()}
+	b.SetReplaying(false)
 	if err := b.adopt(durable); err != nil {
 		return nil, err
 	}
@@ -176,9 +178,23 @@ func (b *Builder) Dir() string { return b.cfg.Dir }
 
 // SetReplaying tells the builder whether a block is executing.
 func (b *Builder) SetReplaying(on bool) {
-	if b != nil {
-		b.replaying.Store(on)
+	switch {
+	case b == nil:
+	case on:
+		b.idleSince.Store(0)
+	default:
+		b.idleSince.Store(int64(max(time.Since(b.opened), 1)))
 	}
+}
+
+// busy returns 0 if replay has been idle for minIdle and no fold is being
+// written, and otherwise when to look again.
+func (b *Builder) busy() time.Duration {
+	since := b.idleSince.Load()
+	if since == 0 || b.db.FoldInProgress() {
+		return minIdle
+	}
+	return max(minIdle-(time.Since(b.opened)-time.Duration(since)), 0)
 }
 
 type kind uint8
@@ -313,7 +329,9 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 	res.name = name.fileName()
 	partial := filepath.Join(b.cfg.Dir, res.name+partialSuffix)
 
-	a, err := createArchive(partial, b.checkSpace)
+	p := &pacer{ctx: ctx, rate: newLimiter(b.cfg.BytesPerSecond, rateBurst), busy: b.busy}
+	defer func() { res.read, res.waited = p.read, p.waited }()
+	a, err := createArchive(partial, p, b.checkSpace)
 	if err != nil {
 		return res, err
 	}
@@ -330,10 +348,6 @@ func (b *Builder) build(ctx context.Context, what kind, base *baseSnapshot, bank
 		return res, err
 	}
 
-	p := &pacer{ctx: ctx, rate: newLimiter(b.cfg.BytesPerSecond, rateBurst), busy: func() bool {
-		return b.replaying.Load() || b.db.FoldInProgress()
-	}}
-	defer func() { res.read, res.waited = p.read, p.waited }()
 	var foldSeq uint64
 	nextId := b.db.LargestFileId.Load() + 1
 	if what == full {
@@ -386,7 +400,7 @@ func writeMetadata(a *archive, manifest *snapshot.SnapshotManifest, statuses Sta
 	if err := a.header("snapshots/status_cache", want); err != nil {
 		return err
 	}
-	counted := &countingWriter{w: a.tar}
+	counted := &countingWriter{w: a.paced}
 	if err := statuses.WriteStatusCache(counted); err != nil {
 		return err
 	}

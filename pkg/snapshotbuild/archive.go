@@ -23,8 +23,17 @@ const (
 	memberBytes = 16 << 20
 	// spaceCheckBytes is how much is written between checks of free disk space.
 	spaceCheckBytes = 64 << 20
-	// maxReplayWait bounds how long one piece of work waits for replay, so that
-	// a node that is always executing still finishes its snapshots.
+	// pieceBytes is how much is compressed between looks at replay. A piece that
+	// has begun is finished, so this is what can run into the next block: a few
+	// milliseconds of one thread.
+	pieceBytes = 1 << 20
+	// minIdle is how long replay must have been idle before a piece begins. At
+	// the tip a node is idle for most of a slot. While it catches up, one block
+	// follows another within a millisecond, and a piece begun there would run
+	// into the next block every time.
+	minIdle = 5 * time.Millisecond
+	// maxReplayWait bounds how long one piece waits for replay, so that a node
+	// that is always executing still finishes its snapshots.
 	maxReplayWait = 250 * time.Millisecond
 	// rateBurst lets the idle time between blocks be used in full while the
 	// average stays at the configured rate.
@@ -32,10 +41,10 @@ const (
 )
 
 // pacer keeps a build out of replay's way. Every read of at most one buffer
-// goes through wait first.
+// goes through wait first, and larger writes through yield.
 type pacer struct {
 	ctx  context.Context
-	busy func() bool // replay is executing a block, or a fold is being written
+	busy func() time.Duration // when to ask again; 0 if replay is idle
 	rate *rate.Limiter
 
 	read   int64
@@ -49,31 +58,73 @@ func newLimiter(bytesPerSecond, burst int64) *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(bytesPerSecond), int(burst))
 }
 
+// wait returns when the next n bytes may be read.
 func (p *pacer) wait(n int) error {
 	p.read += int64(n)
-	start := time.Now()
-	defer func() { p.waited += time.Since(start) }()
-	for p.busy() && time.Since(start) < maxReplayWait {
-		if err := p.ctx.Err(); err != nil {
-			return err
-		}
-		time.Sleep(time.Millisecond)
+	if err := p.yield(); err != nil {
+		return err
 	}
-	return p.rate.WaitN(p.ctx, n)
+	start := time.Now()
+	err := p.rate.WaitN(p.ctx, n)
+	p.waited += time.Since(start)
+	return err
+}
+
+// yield returns when replay is idle, or has kept this piece waiting for long
+// enough.
+func (p *pacer) yield() error {
+	again := p.busy()
+	if again == 0 {
+		return p.ctx.Err()
+	}
+	start := time.Now()
+	for again > 0 && time.Since(start) < maxReplayWait && p.ctx.Err() == nil {
+		time.Sleep(again)
+		again = p.busy()
+	}
+	p.waited += time.Since(start)
+	return p.ctx.Err()
+}
+
+// pacedWriter yields before every piece, for writers that produce more than
+// one piece at a time.
+type pacedWriter struct {
+	w     io.Writer
+	pacer *pacer
+	left  int // of the current piece
+}
+
+func (w *pacedWriter) Write(data []byte) (written int, err error) {
+	for len(data) > 0 {
+		if w.left == 0 {
+			if err := w.pacer.yield(); err != nil {
+				return written, err
+			}
+			w.left = pieceBytes
+		}
+		n, err := w.w.Write(data[:min(len(data), w.left)])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		data, w.left = data[n:], w.left-n
+	}
+	return written, nil
 }
 
 // archive writes a .tar.zst file. Everything runs on the caller's thread.
 type archive struct {
-	file *directio.Writer
-	zstd *zstd.Encoder
-	tar  *tar.Writer
+	file  *directio.Writer
+	zstd  *zstd.Encoder
+	tar   *tar.Writer
+	paced *pacedWriter // writes to tar
 
 	space     func() error // returns an error when the disk is too full to go on
 	unchecked int64
 	accounts  int64 // bytes of account files, before compression
 }
 
-func createArchive(path string, space func() error) (*archive, error) {
+func createArchive(path string, p *pacer, space func() error) (*archive, error) {
 	if err := space(); err != nil {
 		return nil, err
 	}
@@ -88,7 +139,8 @@ func createArchive(path string, space func() error) (*archive, error) {
 		file.Abort()
 		return nil, err
 	}
-	return &archive{file: file, zstd: enc, tar: tar.NewWriter(enc), space: space}, nil
+	w := tar.NewWriter(enc)
+	return &archive{file: file, zstd: enc, tar: w, paced: &pacedWriter{w: w, pacer: p}, space: space}, nil
 }
 
 func (a *archive) header(name string, size int64) error {
@@ -105,7 +157,7 @@ func (a *archive) bytes(name string, data []byte) error {
 	if err := a.header(name, int64(len(data))); err != nil {
 		return err
 	}
-	_, err := a.tar.Write(data)
+	_, err := a.paced.Write(data)
 	return err
 }
 
@@ -198,6 +250,7 @@ func copyFile(a *archive, r *directio.Reader, f *accountsdb.SnapshotFile) error 
 		if f.HasCRC {
 			sum = crc32.Update(sum, crc32.IEEETable, w)
 		}
+		// Not paced: reading this piece already waited for replay.
 		if _, err := a.tar.Write(w); err != nil {
 			return err
 		}

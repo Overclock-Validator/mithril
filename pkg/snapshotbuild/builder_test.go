@@ -323,11 +323,54 @@ func testRestoreAtSlot(t *testing.T, seed int64) {
 	check()
 	list, err := List(dir)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, checked, 15)
+	// The number varies: a snapshot that is due while another one is still being
+	// written is made at a later fold.
+	require.GreaterOrEqual(t, checked, 10)
 	require.GreaterOrEqual(t, restores, 2)
 	require.LessOrEqual(t, len(list), 3+4)
 	b.Close()
 	c.db.CloseDb()
+}
+
+func TestWorkWaitsForReplay(t *testing.T) {
+	b := &Builder{db: &accountsdb.AccountsDb{}, opened: time.Now()}
+	b.SetReplaying(true)
+	require.Equal(t, minIdle, b.busy())
+	b.SetReplaying(false)
+	require.Positive(t, b.busy(), "the gap between two blocks is not idle time")
+	time.Sleep(minIdle)
+	require.Zero(t, b.busy())
+
+	// Every piece of a large write looks at replay first.
+	var looks int
+	p := &pacer{ctx: context.Background(), rate: newLimiter(0, 0), busy: func() time.Duration { looks++; return 0 }}
+	var out bytes.Buffer
+	w := &pacedWriter{w: &out, pacer: p}
+	data := make([]byte, 5*pieceBytes/2)
+	rand.New(rand.NewSource(1)).Read(data)
+	for _, part := range [][]byte{data[:10], data[10:pieceBytes], data[pieceBytes:]} {
+		n, err := w.Write(part)
+		require.NoError(t, err)
+		require.Equal(t, len(part), n)
+	}
+	require.Equal(t, 3, looks)
+	require.True(t, bytes.Equal(data, out.Bytes()))
+	require.Zero(t, p.waited)
+
+	// A node that never stops executing still gets there.
+	p.busy = func() time.Duration { return minIdle }
+	start := time.Now()
+	require.NoError(t, p.wait(1))
+	require.GreaterOrEqual(t, time.Since(start), maxReplayWait)
+	require.GreaterOrEqual(t, p.waited, maxReplayWait)
+
+	// Shutdown does not wait for replay.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.ctx = ctx
+	_, err := w.Write(data)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, p.wait(1), context.Canceled)
 }
 
 func TestNothingRunsWhenOff(t *testing.T) {

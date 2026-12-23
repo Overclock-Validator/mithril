@@ -994,8 +994,8 @@ name = "mithril"
     #
     # A snapshot is taken where a storage fold ends (about every 128 slots), so
     # an interval is met at the first fold after it. The work runs on one
-    # low-priority thread, outside the page cache, and pauses while a block is
-    # executing or a fold is being written.
+    # low-priority thread, outside the page cache, in the idle time between
+    # blocks. A node that is catching up has none, so there it only trickles.
     #
     # These are read by Mithril. They keep no stake delegations, so an Agave
     # validator cannot start from them.
