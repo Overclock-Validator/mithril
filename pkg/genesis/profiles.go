@@ -35,11 +35,22 @@ type profileSpec struct {
 	// account or validator. Each call returns an independent value.
 	base     func() (*Genesis, error)
 	features func() []Feature
+	// builtins are the programs, with their names, that the first bank adds.
+	builtins map[solana.PublicKey]string
 }
 
 var profileSpecs = []profileSpec{
-	{name: Profile, source: AgaveRevision, base: fixedProfile, features: ProfileFeatures},
-	{name: MainnetProfile, source: MainnetProfileSource, base: mainnetProfile, features: mainnetProfileFeatures},
+	{name: Profile, source: AgaveRevision, base: fixedProfile, features: ProfileFeatures, builtins: builtinAccounts},
+	{name: MainnetProfile, source: MainnetProfileSource, base: mainnetProfile, features: mainnetProfileFeatures, builtins: mainnetBuiltins},
+}
+
+// mainnetBuiltins are the names Agave v4.5.0 writes. It no longer has the older
+// token proof program or the fourth loader.
+var mainnetBuiltins = map[solana.PublicKey]string{
+	solana.SystemProgramID: "solana_system_program", solana.VoteProgramID: "solana_vote_program",
+	addresses.BpfLoaderDeprecatedAddr: "solana_bpf_loader_program", addresses.BpfLoader2Addr: "solana_bpf_loader_program", addresses.BpfLoaderUpgradeableAddr: "solana_bpf_loader_upgradeable_program",
+	solana.ComputeBudget: "compute_budget_program", addresses.ZkElgamalProofProgramAddr: "zk_elgamal_proof_program",
+	addresses.Ed25519PrecompileAddr: "", addresses.Secp256kPrecompileAddr: "", addresses.Secp256r1PrecompileAddr: "",
 }
 
 func profileByName(name string) (profileSpec, error) {
@@ -124,6 +135,8 @@ func mainnetProfile() (*Genesis, error) {
 	kept = append(kept, entry(voteRewardAddr, solana.SystemProgramID, uint64(128+voteRewardLen)*6960, voteRewardState(g.EpochSchedule.SlotPerEpoch)))
 	g.Accounts = kept
 	sortAccounts(g.Accounts)
+	// Agave refuses a genesis in the older form, 3480 with threshold 2.
+	g.Rent.LamportsPerByteYear, g.Rent.ExemptionThreshold = 6960, 1
 	return g, nil
 }
 

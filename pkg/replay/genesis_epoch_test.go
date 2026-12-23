@@ -92,15 +92,30 @@ func receiveFastEpochBlock(t *testing.T, ingress *genesisIngressFixture, expecte
 }
 
 func TestGenesisFastEpochCheckpointAgave(t *testing.T) {
+	testGenesisFastEpochs(t, genesis.Profile, genesis.AgaveRevision, "genesis-fast-epochs.json.gz")
+}
+
+// Mainnet's features shorten slots from 400 to 200 ms at the first epoch
+// boundary, which changes the rewards of every later epoch.
+func TestGenesisFastEpochsMainnetFeaturesAgave(t *testing.T) {
+	testGenesisFastEpochs(t, genesis.MainnetProfile, agave450Revision, "genesis-fast-epochs-mainnet.json.gz")
+}
+
+// agave450Revision is v4.5.0. The revision that the first profile is pinned to
+// does not know the Alpenglow feature deployed on mainnet.
+const agave450Revision = "889c59a6add6f8f9ee10aa604d8efd93cd788353"
+
+func testGenesisFastEpochs(t *testing.T, profile, agaveRevision, fixture string) {
 	checkpointTestRuntime(t)
 	cfg := replayGenesisConfig()
+	cfg.Profile = profile
 	cfg.SlotsPerEpoch = 32
 	g, _, err := genesis.Build(t.Context(), cfg)
 	require.NoError(t, err)
 	seed, err := NewGenesisReplayBootstrap(t.Context(), g)
 	require.NoError(t, err)
 	requests := fastEpochRequests(t, g, seed)
-	oracle := nativeProducerOracleFixture(t, g, requests, "genesis-fast-epochs.json.gz")
+	oracle := nativeProducerOracleFixture(t, g, requests, agaveRevision, fixture)
 	require.Len(t, oracle.Blocks, len(requests))
 	root := filepath.Join(t.TempDir(), "db")
 	_, err = genesisinit.Initialize(t.Context(), g, root)
@@ -210,16 +225,17 @@ func TestGenesisFastEpochCheckpointAgave(t *testing.T) {
 		}
 	}
 	require.Equal(t, uint64(67), s.NextReplaySlot())
-	// This fixture deliberately funds only one admission ticket. The computed
-	// future epoch is empty after the vote balance falls below admission rent;
-	// a restart must never replace it with the funded genesis seed.
+	// The vote account starts with 2 SOL. A ticket costs 1.6 SOL with 400 ms slots
+	// and 0.8 SOL with 200 ms, so only the mainnet features fund the second one.
+	// Without it the future epoch is empty, and a restart must never replace that
+	// with the funded genesis seed.
+	funded := profile == genesis.MainnetProfile
 	future, err := s.epochs.stakes(3)
 	require.NoError(t, err)
-	require.Zero(t, future.TotalStake)
+	require.Equal(t, funded, future.TotalStake != 0)
 	_, hasLeader := s.LeaderForSlot(96)
-	require.False(t, hasLeader)
+	require.Equal(t, funded, hasLeader)
 	require.NoError(t, s.Close())
-
 }
 
 func preserveGenesisEpochGlobals(t *testing.T) {

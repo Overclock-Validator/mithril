@@ -138,8 +138,9 @@ both, is not active.
 
 The stake counts from the next epoch, and the validator votes and makes blocks
 from the epoch after that. Only 9% of the network's stake can be added per epoch;
-more waits its turn. The vote account also needs 1.6 SOL for every epoch it votes
-in. The node itself starts from a snapshot, as above, with `mode = "validator"`.
+more waits its turn. The vote account also needs 0.8 SOL for every epoch it votes
+in (1.6 SOL on a network with 400 ms slots). The node itself starts from a
+snapshot, as above, with `mode = "validator"`.
 
 ## Stopping and restarting
 

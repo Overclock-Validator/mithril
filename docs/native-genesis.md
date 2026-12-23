@@ -149,6 +149,17 @@ no bank behavior is changed. To deliberately refresh test fixtures, also set
 fixed profile bytes plus feature/reserved-address manifests for audit. None of
 these development tools is invoked by production genesis commands.
 
+That revision predates the Alpenglow feature deployed on mainnet. The profile
+`alpenglow-mainnet-v2` is compared with Agave v4.5.0 instead: 66 blocks over three
+32-slot epochs, including the change from 400 to 200 ms slots, with every account,
+the stakes and the bank hash compared after each block:
+
+```sh
+./scripts/genesis-oracle/run-4.5.0.sh /path/to/agave
+MITHRIL_AGAVE450_ORACLE=/absolute/path/printed/by/script \
+  go test ./pkg/replay -run TestGenesisFastEpochsMainnetFeaturesAgave -count=1 -v
+```
+
 Tests also cover canonical ordering, encoder errors, malformed configurations,
 profile tampering, cancellation, interruption at publication boundaries,
 destination conflicts, concurrent ownership, metadata corruption and reopening.

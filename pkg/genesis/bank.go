@@ -167,9 +167,11 @@ func ConstructInitialBank(ctx context.Context, g *Genesis) (*InitialBank, error)
 	}
 	hash := sha256.Sum256(raw)
 	rent := g.Rent
-	// SIMD-0194 doubles the rate while lowering the threshold, preserving balances.
-	rent.LamportsPerByteYear *= 2
-	rent.ExemptionThreshold = 1
+	if rent.ExemptionThreshold != 1 {
+		// SIMD-0194 doubles the rate while lowering the threshold, preserving balances.
+		rent.LamportsPerByteYear *= 2
+		rent.ExemptionThreshold = 1
+	}
 	m := BankMetadata{Version: 1, Profile: profile.name, AgaveRevision: profile.source, GenesisHash: solana.Hash(hash).String(), BankHash: solana.Hash{}.String(), ParentBankHash: solana.Hash{}.String(), NextReplaySlot: 1, MaxTickHeight: g.TicksPerSlot, LastBlockhash: solana.Hash(hash).String(), BlockhashQueueMaxAge: 300, CreationTime: g.CreationTime.Unix(), TicksPerSlot: g.TicksPerSlot, NanosecondsPerSlot: uint64(g.PohParams.TickDuration) * g.TicksPerSlot, SlotsPerYear: 365.242199 * 24 * 60 * 60 / g.PohParams.TickDuration.Seconds() / float64(g.TicksPerSlot), Poh: g.PohParams, Rent: rent, Fees: g.Fees, Inflation: g.Inflation, EpochSchedule: g.EpochSchedule, Features: profile.features(), RecentBlockhashes: []Blockhash{{Hash: solana.Hash(hash).String()}}}
 	var votes []EpochVote
 	var total, maxStake uint64
@@ -194,7 +196,7 @@ func ConstructInitialBank(ctx context.Context, g *Genesis) (*InitialBank, error)
 	for _, a := range cloneEntries(g.Accounts) {
 		rows[a.Pubkey] = a
 	}
-	for key, name := range builtinAccounts {
+	for key, name := range profile.builtins {
 		a := entry(key, addresses.NativeLoaderAddr, 1, []byte(name))
 		a.Executable = true
 		rows[key] = a

@@ -140,6 +140,9 @@ func calculateEpochInflationRewards(
 ) uint64 {
 	slotInYear := rewards.SlotInYearForInflation(epochSchedule, slotsPerYear, epoch, f)
 	validatorRate := inflation.Validator(slotInYear)
+	// slotsPerYear is the rate this node started with. The slot time may have
+	// changed since, or the node may have started after an earlier change.
+	slotsPerYear = rewards.SlotsPerYearAt(epochSchedule, slotsPerYear, epochSchedule.FirstSlotInEpoch(epoch), f)
 	epochDurationInYears := float64(epochSchedule.SlotsInEpoch(epoch)) / slotsPerYear
 	return uint64(validatorRate * float64(capitalization) * epochDurationInYears)
 }

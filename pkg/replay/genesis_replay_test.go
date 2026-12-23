@@ -27,12 +27,12 @@ import (
 )
 
 type replayOracleAccount struct {
-	Pubkey     string `json:"pubkey"`
-	Owner      string `json:"owner"`
-	Lamports   uint64 `json:"lamports"`
-	RentEpoch  uint64 `json:"rent_epoch"`
-	Executable bool   `json:"executable"`
-	Data       []byte `json:"data"`
+	Pubkey     string  `json:"pubkey"`
+	Owner      string  `json:"owner"`
+	Lamports   uint64  `json:"lamports"`
+	RentEpoch  *uint64 `json:"rent_epoch"`
+	Executable bool    `json:"executable"`
+	Data       []byte  `json:"data"`
 }
 type replayOracleBank struct {
 	genesis.BankMetadata
@@ -129,7 +129,10 @@ func compareReplayAccounts(t *testing.T, expected replayOracleBank, current map[
 		require.Equal(t, a.Lamports, got.Lamports, a.Pubkey)
 		require.Equal(t, a.Owner, solana.PublicKey(got.Owner).String(), a.Pubkey)
 		require.Equal(t, a.Executable, got.Executable, a.Pubkey)
-		require.Equal(t, a.RentEpoch, got.RentEpoch, a.Pubkey)
+		// No hash covers it, and programs always see the highest value.
+		if a.RentEpoch != nil {
+			require.Equal(t, *a.RentEpoch, got.RentEpoch, a.Pubkey)
+		}
 		require.Equal(t, len(a.Data), len(got.Data), a.Pubkey)
 		require.True(t, bytes.Equal(a.Data, got.Data), "account data differs: %s", a.Pubkey)
 	}

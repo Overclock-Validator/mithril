@@ -353,14 +353,18 @@ func runGenesisProducerFixture(t *testing.T, produce func(*testing.T, GenesisPro
 }
 
 func nativeProducerOracle(t *testing.T, g *genesis.Genesis, requests []replayOracleBlock) replayOracle {
-	return nativeProducerOracleFixture(t, g, requests, "genesis-native-producer.json.gz")
+	return nativeProducerOracleFixture(t, g, requests, genesis.AgaveRevision, "genesis-native-producer.json.gz")
 }
 
-func nativeProducerOracleFixture(t *testing.T, g *genesis.Genesis, requests []replayOracleBlock, name string) replayOracle {
+func nativeProducerOracleFixture(t *testing.T, g *genesis.Genesis, requests []replayOracleBlock, revision, name string) replayOracle {
 	t.Helper()
 	fixture := filepath.Join("testdata", name)
 	var data []byte
-	if helper := os.Getenv("MITHRIL_AGAVE_ORACLE"); helper != "" {
+	env := "MITHRIL_AGAVE_ORACLE"
+	if revision == agave450Revision {
+		env = "MITHRIL_AGAVE450_ORACLE"
+	}
+	if helper := os.Getenv(env); helper != "" {
 		dir := t.TempDir()
 		genPath, input, output := filepath.Join(dir, "genesis.bin"), filepath.Join(dir, "entries.json"), filepath.Join(dir, "banks.json")
 		raw, err := genesis.Encode(g)
@@ -400,7 +404,7 @@ func nativeProducerOracleFixture(t *testing.T, g *genesis.Genesis, requests []re
 	}
 	var result replayOracle
 	require.NoError(t, json.Unmarshal(data, &result))
-	require.Equal(t, genesis.AgaveRevision, result.Revision)
+	require.Equal(t, revision, result.Revision)
 	raw, err := genesis.Encode(g)
 	require.NoError(t, err)
 	require.Equal(t, solana.Hash(sha256.Sum256(raw)).String(), result.GenesisHash)
