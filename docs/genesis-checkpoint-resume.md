@@ -11,10 +11,10 @@ both boundaries against pinned Agave, and reopens checkpoints before and after
 reward distribution. Add this optional setting to a genesis TOML for faster tests:
 
 ```toml
-test_slots_per_epoch = 32
+slots_per_epoch = 32
 ```
 
-The default remains 8,192 slots. The override accepts 32 through 8,192, keeps the
+The default is 8,192 slots. The setting accepts 32 through 432,000, keeps the
 leader schedule offset equal to the epoch length, and preserves the fixed feature
 set, non-warmup schedule and slot duration. The genesis bytes/hash and resolved
 summary record the actual schedule; both implementations execute that same genesis.

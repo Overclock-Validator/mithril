@@ -21,9 +21,24 @@ profile = "alpenglow-mainnet-v2"
 creation_time = "2026-12-18T00:00:00Z"
 ```
 
-One validator must have more stake than every other; one lamport is enough. Keep
-the default of 8,192 slots per epoch, see Limits. Then create the genesis once and
-give the same file to every node:
+One validator must have more stake than every other; one lamport is enough.
+
+**Programs.** A new network has only the programs listed in its genesis, besides
+the few that are built in. Append
+[examples/genesis-programs.toml](../examples/genesis-programs.toml) and copy the
+files it names. Without the Stake program nobody can stake after launch, so the
+network can never add a validator.
+
+**Epoch length.** `slots_per_epoch` takes 32 to 432,000 slots, by default 8,192.
+It cannot change later.
+
+| Slots | Epoch at 0.2 to 0.4 s a block | For |
+|---|---|---|
+| 256 | 1 to 2 minutes | tests of epoch changes; a node away for that long needs a snapshot |
+| 8,192 | 30 to 55 minutes | development |
+| 432,000 | 1 to 2 days | the same as mainnet; new stake waits as long to count |
+
+Then create the genesis once and give the same file to every node:
 
 ```sh
 mithril genesis create --config genesis.toml --output genesis
@@ -111,6 +126,15 @@ nodes you trust.
 A validator that was away too long returns the same way, with a new accounts
 directory. Keep its `shredstore`: that holds its record of past votes.
 
+## 4. Validators that join later
+
+The network needs the Stake program from its genesis. Create a vote account for
+the new validator with its BLS key, then delegate stake to it. The stake counts
+from the next epoch, and the validator votes and makes blocks from the epoch after
+that. Only 9% of the network's stake can be added per epoch; more waits its turn.
+The vote account also needs 1.6 SOL for every epoch it votes in. The node itself
+starts from a snapshot, as above, with `mode = "validator"`.
+
 ## Stopping and restarting
 
 - Blocks stay final while validators holding at least 60% of the stake vote. With
@@ -128,7 +152,7 @@ directory. Keep its `shredstore`: that holds its record of past votes.
 
 - **Falling behind.** A node knows the leader schedule to the end of the epoch
   after its own. Once the network is past that, it needs a snapshot. Longer epochs
-  give more time: 8,192 slots take 30 to 55 minutes at 0.2 to 0.4 s a block.
+  give more time.
 - **Snapshots are for Mithril.** They leave out the list of stake delegations,
   which Mithril reads from the accounts, so an Agave validator cannot use them.
 - **Old blocks.** A node that catches up repairs every block it missed, so its

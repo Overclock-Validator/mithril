@@ -30,7 +30,7 @@ func ValidateProfile(ctx context.Context, g *Genesis) (Config, error) {
 		return c, err
 	}
 	if g.EpochSchedule.SlotPerEpoch != fixed.EpochSchedule.SlotPerEpoch {
-		c.TestSlotsPerEpoch = g.EpochSchedule.SlotPerEpoch
+		c.SlotsPerEpoch = g.EpochSchedule.SlotPerEpoch
 	}
 	reserved := map[solana.PublicKey]bool{}
 	for _, a := range fixed.Accounts {
@@ -91,6 +91,18 @@ func ValidateProfile(ctx context.Context, g *Genesis) (Config, error) {
 		used[identity.Pubkey] = true
 		used[a.Pubkey] = true
 		used[stake.Pubkey] = true
+	}
+	for _, a := range g.Accounts {
+		p, keys, err := programOf(a, rows)
+		if err != nil {
+			return c, err
+		}
+		if p != nil && !reserved[a.Pubkey] {
+			c.Programs = append(c.Programs, *p)
+			for _, key := range keys {
+				used[key] = true
+			}
+		}
 	}
 	for _, a := range g.Accounts {
 		if !used[a.Pubkey] && !reserved[a.Pubkey] {

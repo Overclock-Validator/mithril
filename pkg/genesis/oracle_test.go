@@ -66,7 +66,10 @@ func multiValidatorConfig() Config {
 // Committed oracle fixtures keep ordinary tests independent of Rust/Agave.
 // Set MITHRIL_AGAVE_ORACLE to the pinned helper to independently recheck them.
 func TestAgaveOracle(t *testing.T) {
-	for name, c := range map[string]Config{"single": testConfig(), "multiple": multiValidatorConfig()} {
+	programs := multiValidatorConfig()
+	programs.Programs = programsTestConfig(t).Programs
+	programs.SlotsPerEpoch = MaxSlotsPerEpoch
+	for name, c := range map[string]Config{"single": testConfig(), "multiple": multiValidatorConfig(), "programs": programs} {
 		t.Run(name, func(t *testing.T) {
 			g, _, err := Build(context.Background(), c)
 			require.NoError(t, err)

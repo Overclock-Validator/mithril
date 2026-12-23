@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/genesis"
@@ -31,6 +32,12 @@ func NewCommand() *cobra.Command {
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+		if err := c.LoadPrograms(filepath.Dir(config)); err != nil {
+			return err
+		}
+		for _, missing := range c.MissingCorePrograms() {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", missing)
 		}
 		g, err := genesis.CreateFiles(cmd.Context(), c, output)
 		if err != nil {

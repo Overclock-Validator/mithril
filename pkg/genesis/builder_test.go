@@ -63,9 +63,9 @@ func TestBankUsesCanonicalAccountIdentity(t *testing.T) {
 func TestFastEpochScheduleIsExplicitAndValidated(t *testing.T) {
 	defaultGenesis, _, err := Build(t.Context(), testConfig())
 	require.NoError(t, err)
-	for _, slots := range []uint64{0, 32, 64, defaultGenesis.EpochSchedule.SlotPerEpoch} {
+	for _, slots := range []uint64{0, 32, 64, defaultGenesis.EpochSchedule.SlotPerEpoch, MaxSlotsPerEpoch} {
 		c := testConfig()
-		c.TestSlotsPerEpoch = slots
+		c.SlotsPerEpoch = slots
 		g, _, err := Build(t.Context(), c)
 		require.NoError(t, err)
 		_, err = ValidateProfile(t.Context(), g)
@@ -85,10 +85,10 @@ func TestFastEpochScheduleIsExplicitAndValidated(t *testing.T) {
 		_, err = ValidateProfile(t.Context(), g)
 		require.Error(t, err)
 	}
-	for _, slots := range []uint64{1, 31, defaultGenesis.EpochSchedule.SlotPerEpoch + 1, ^uint64(0)} {
+	for _, slots := range []uint64{1, 31, MaxSlotsPerEpoch + 1, ^uint64(0)} {
 		c := testConfig()
-		c.TestSlotsPerEpoch = slots
+		c.SlotsPerEpoch = slots
 		_, _, err := Build(t.Context(), c)
-		require.ErrorContains(t, err, "test_slots_per_epoch")
+		require.ErrorContains(t, err, "slots_per_epoch")
 	}
 }

@@ -45,7 +45,7 @@ fences the session so it cannot retry with consumed pending entries.
   checkpoint at 2, reopen at 3, continued replay and checkpoint at 4 match.
   Cached independent Agave shred-codec results remain bound to the exact wire
   request. No live Agave validator cluster is involved.
-- Sixty-six slots with `test_slots_per_epoch = 32`, compared with the live pinned
+- Sixty-six slots with `slots_per_epoch = 32`, compared with the live pinned
   bank helper. Checkpoints at 31/33/63/65/66 survive reopen; stopping during active
   reward distribution at 32/64 replays from the pre-boundary checkpoint. The final
   checkpoint resumes at 67. Current/future stakes and historical vote states are

@@ -2,6 +2,8 @@
 # No private keys are generated or read by mithril genesis.
 profile = "agave-alpenglow-development-v1"
 creation_time = "2026-01-01T00:00:00Z"
+# slots_per_epoch = 8192      # 32 to 432000, the length on mainnet
+# Programs: see genesis-programs.toml
 
 [[accounts]]
 address = "GgBaCs3N6C7gWXmLDRTdmP5k4iVKaSbuY1hJP6uLrgD"

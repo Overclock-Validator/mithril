@@ -23,6 +23,9 @@ const Profile = "agave-alpenglow-development-v1"
 const AgaveRevision = "7e51da963aee49622a395f562386a6bd8ba0e717"
 const MinimumVAT = uint64(1_600_000_000)
 
+// MaxSlotsPerEpoch is the length of a mainnet epoch.
+const MaxSlotsPerEpoch = 432_000
+
 // The immutable profile contains only the fixed feature/config/certificate
 // accounts and runtime parameters. It contains no validator or private keys.
 // Regeneration requires an explicit interoperability-profile version change.
@@ -52,11 +55,12 @@ func ProfileFeatures() []Feature {
 type Config struct {
 	Profile      string `toml:"profile" json:"profile"`
 	CreationTime string `toml:"creation_time" json:"creation_time"`
-	// TestSlotsPerEpoch shortens the pinned non-warmup development schedule.
-	// Zero preserves the oracle's default; features and slot duration stay pinned.
-	TestSlotsPerEpoch uint64          `toml:"test_slots_per_epoch,omitempty" json:"test_slots_per_epoch,omitempty"`
-	Accounts          []FundedAccount `toml:"accounts" json:"accounts"`
-	Validators        []Validator     `toml:"validators" json:"validators"`
+	// SlotsPerEpoch is the length of every epoch, without shorter ones at the
+	// start. Zero means the profile's own length.
+	SlotsPerEpoch uint64          `toml:"slots_per_epoch,omitempty" json:"slots_per_epoch,omitempty"`
+	Accounts      []FundedAccount `toml:"accounts" json:"accounts"`
+	Programs      []Program       `toml:"programs" json:"programs,omitempty"`
+	Validators    []Validator     `toml:"validators" json:"validators"`
 }
 type FundedAccount struct {
 	Address  string `toml:"address" json:"address"`
@@ -122,6 +126,7 @@ func entry(key solana.PublicKey, owner solana.PublicKey, lamports uint64, data [
 func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 	c := in
 	c.Accounts = append([]FundedAccount(nil), in.Accounts...)
+	c.Programs = append([]Program(nil), in.Programs...)
 	c.Validators = append([]Validator(nil), in.Validators...)
 	if c.Profile == "" {
 		c.Profile = MainnetProfile
@@ -143,11 +148,11 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 		return nil, c, err
 	}
 	g.CreationTime = when.UTC()
-	if c.TestSlotsPerEpoch != 0 {
-		if c.TestSlotsPerEpoch < sealevel.MinimumSlotsPerEpoch || c.TestSlotsPerEpoch > g.EpochSchedule.SlotPerEpoch {
-			return nil, c, fmt.Errorf("test_slots_per_epoch must be between %d and %d", sealevel.MinimumSlotsPerEpoch, g.EpochSchedule.SlotPerEpoch)
+	if c.SlotsPerEpoch != 0 {
+		if c.SlotsPerEpoch < sealevel.MinimumSlotsPerEpoch || c.SlotsPerEpoch > MaxSlotsPerEpoch {
+			return nil, c, fmt.Errorf("slots_per_epoch must be between %d and %d", sealevel.MinimumSlotsPerEpoch, MaxSlotsPerEpoch)
 		}
-		setSlotsPerEpoch(g, c.TestSlotsPerEpoch)
+		setSlotsPerEpoch(g, c.SlotsPerEpoch)
 	}
 	seen := make(map[solana.PublicKey]bool)
 	for _, a := range g.Accounts {
@@ -178,6 +183,26 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 		if err = add(entry(key, solana.SystemProgramID, a.Lamports, nil)); err != nil {
 			return nil, c, err
 		}
+	}
+	for _, p := range corePrograms {
+		delete(seen, p.address) // only as programs
+	}
+	for i := range c.Programs {
+		if err := ctx.Err(); err != nil {
+			return nil, c, err
+		}
+		entries, err := c.Programs[i].resolve()
+		if err != nil {
+			return nil, c, err
+		}
+		for _, a := range entries {
+			if err = add(a); err != nil {
+				return nil, c, err
+			}
+		}
+	}
+	for _, p := range corePrograms {
+		seen[p.address] = true
 	}
 	blsSeen := map[[48]byte]bool{}
 	for i := range c.Validators {
@@ -256,6 +281,7 @@ func Build(ctx context.Context, in Config) (*Genesis, Config, error) {
 		total += a.Lamports
 	}
 	sort.Slice(c.Accounts, func(i, j int) bool { return c.Accounts[i].Address < c.Accounts[j].Address })
+	sort.Slice(c.Programs, func(i, j int) bool { return c.Programs[i].Address < c.Programs[j].Address })
 	sort.Slice(c.Validators, func(i, j int) bool { return c.Validators[i].Identity < c.Validators[j].Identity })
 	sortAccounts(g.Accounts)
 	return g, c, nil

@@ -35,19 +35,37 @@ V1 supports 1–2000 validators, one stake account per validator and a unique
 highest-staked validator. Agave selects the initial leader using a hash-map
 maximum without a stable tie-break, so tied highest stakes are rejected.
 
+`[[programs]]` adds on-chain programs, with the accounts Agave's `solana-genesis`
+writes for `--bpf-program` and `--upgradeable-program`:
+
+```toml
+[[programs]]
+address = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"   # or BPFLoader2..., BPFLoader1...
+file = "programs/spl_p_token-1.0.0.so"                   # relative to this file
+sha256 = "8190d3f7..."                                   # optional check of the file
+upgrade_authority = "..."                                # optional; final without it
+```
+
+The Stake, Address Lookup Table, Config and Feature Gate programs are no longer
+built into Agave or Mithril, and `create` warns about each one that is missing.
+[examples/genesis-programs.toml](../examples/genesis-programs.toml) lists these
+four and the token, associated token account and memo programs, with the versions
+in Agave v4.5.1. The whole genesis must stay below 10 MB.
+
 ## Fixed interoperability profile
 
 `agave-alpenglow-development-v1` is pinned to Agave
 `7e51da963aee49622a395f562386a6bd8ba0e717`. Its genesis defaults correspond to a
 development genesis with Alpenglow enabled, `--hashes-per-tick sleep`, no warmup
-epochs, no custom programs and no feature deactivations:
+epochs and no feature deactivations:
 
 - All feature accounts named in `pkg/genesis/profile/features.json`, active at 0.
 - 64 ticks per slot; target tick duration 6,250,000 ns; no hashes-per-tick or
   target-tick-count option; 400,000,000 ns per slot.
 - 8,192 slots per epoch and leader schedule offset by default; first normal epoch/slot 0.
-  Explicit `test_slots_per_epoch = 32` (range 32–8,192) shortens both for tests;
-  the resolved summary and genesis hash record the chosen schedule.
+  `slots_per_epoch`, from 32 to mainnet's 432,000, changes both. The summary and
+  the genesis hash record the chosen schedule.
 - Genesis rent: 3,480 lamports per byte-year, threshold 2, burn 50%. The bank
   applies SIMD-0194 to 6,960 and threshold 1, preserving minimum balances.
 - Fee governor: target 10,000 lamports/signature, 20,000 signatures/slot,
@@ -61,7 +79,7 @@ accounts are built natively in Go. Its exact features, reserved addresses and
 runtime parameters are checked into the repository. Updating Agave or Mithril's
 feature registry does not activate another feature in this profile. A profile
 feature-set change requires an explicit new version and new oracle verification.
-The bounded test epoch override is explicit and covered by the same pinned oracle.
+The epoch length and `[[programs]]` are explicit and covered by the same pinned oracle.
 
 `genesis create` requires a new output directory. It emits canonical
 `genesis.bin`, deterministic `genesis.tar.bz2` and `genesis-summary.json`.

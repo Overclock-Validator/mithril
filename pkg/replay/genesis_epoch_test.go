@@ -94,7 +94,7 @@ func receiveFastEpochBlock(t *testing.T, ingress *genesisIngressFixture, expecte
 func TestGenesisFastEpochCheckpointAgave(t *testing.T) {
 	checkpointTestRuntime(t)
 	cfg := replayGenesisConfig()
-	cfg.TestSlotsPerEpoch = 32
+	cfg.SlotsPerEpoch = 32
 	g, _, err := genesis.Build(t.Context(), cfg)
 	require.NoError(t, err)
 	seed, err := NewGenesisReplayBootstrap(t.Context(), g)

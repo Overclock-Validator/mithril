@@ -17,7 +17,7 @@ func mainnetTestConfig() Config {
 
 func TestMainnetProfileUsesDeployedAlpenglowAccounts(t *testing.T) {
 	c := mainnetTestConfig()
-	c.TestSlotsPerEpoch = 64
+	c.SlotsPerEpoch = 64
 	g, resolved, err := Build(t.Context(), c)
 	require.NoError(t, err)
 	require.Equal(t, MainnetProfile, resolved.Profile)
