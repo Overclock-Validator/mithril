@@ -85,7 +85,7 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, a Archive) {
 		case s.slots <- struct{}{}:
 			defer func() { <-s.slots }()
 		default:
-			w.Header().Set("Retry-After", "30")
+			w.Header().Set("Retry-After", "5")
 			http.Error(w, "too many snapshot downloads", http.StatusServiceUnavailable)
 			return
 		}

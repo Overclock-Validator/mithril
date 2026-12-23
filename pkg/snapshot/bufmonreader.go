@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 )
@@ -53,6 +55,43 @@ func NewBufMonReaderHTTP(ctx context.Context, url string) (*bufmonreader, error)
 // Once download completes successfully, the file is atomically renamed to remove this suffix.
 const PartialSuffix = ".partial"
 
+// busyLimit is how long a download waits for a source that is busy.
+const busyLimit = 10 * time.Minute
+
+// getWhenFree starts a download. A node serves only a few at a time and answers
+// 503 with Retry-After to the rest; those wait for their turn. Every other
+// answer than 200 is an error at once.
+func getWhenFree(ctx context.Context, url string) (*http.Response, error) {
+	deadline := time.Now().Add(busyLimit)
+	for waited := false; ; waited = true {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, fmt.Errorf("creating GET %s request: %w", url, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("GET %s: %v", url, err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			return resp, nil
+		}
+		resp.Body.Close()
+		seconds, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+		wait := time.Duration(seconds) * time.Second
+		if resp.StatusCode != http.StatusServiceUnavailable || err != nil || seconds < 1 || time.Now().Add(wait).After(deadline) {
+			return nil, fmt.Errorf("GET %s: had not-ok status: %s", url, resp.Status)
+		}
+		if !waited {
+			mlog.Log.Infof("The snapshot source is busy with other downloads; trying again every %s for up to %s", wait, busyLimit)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
 // NewBufMonReaderHTTPWithSave streams from HTTP URL and optionally saves to disk.
 // If savePath is non-empty, the data will be written to a .partial file while streaming.
 // Use FinalizePartialDownload after successful processing to rename to the final path.
@@ -68,16 +107,9 @@ func NewBufMonReaderHTTPWithSave(ctx context.Context, url string, savePath strin
 	totalSize := resp.ContentLength
 	resp.Body.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	resp, err = getWhenFree(ctx, url)
 	if err != nil {
-		return nil, fmt.Errorf("creating GET %s request: %w", url, err)
-	}
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: %v", url, err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: had not-ok status: %s", url, resp.Status)
+		return nil, err
 	}
 
 	var reader io.Reader = resp.Body

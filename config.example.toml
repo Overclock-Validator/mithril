@@ -1028,6 +1028,7 @@ name = "mithril"
         serve = false
 
         # Downloads at once, and most MB/s for all of them together (0 = no limit).
+        # A Mithril node that finds every place taken waits up to 10 minutes.
         serve_max_downloads = 4
         serve_max_mbs = 100
 
