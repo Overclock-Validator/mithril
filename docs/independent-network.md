@@ -129,11 +129,16 @@ directory. Keep its `shredstore`: that holds its record of past votes.
 ## 4. Validators that join later
 
 The network needs the Stake program from its genesis. Create a vote account for
-the new validator with its BLS key, then delegate stake to it. The stake counts
-from the next epoch, and the validator votes and makes blocks from the epoch after
-that. Only 9% of the network's stake can be added per epoch; more waits its turn.
-The vote account also needs 1.6 SOL for every epoch it votes in. The node itself
-starts from a snapshot, as above, with `mode = "validator"`.
+the new validator, add its BLS key, then delegate stake to it. Mithril has no
+command for these transactions yet. With mainnet's features the vote account is
+made with `InitializeAccount` and the key is added with `Authorize`
+(`VoterWithBLS`, with a proof of possession); `InitializeAccountV2`, which does
+both, is not active.
+
+The stake counts from the next epoch, and the validator votes and makes blocks
+from the epoch after that. Only 9% of the network's stake can be added per epoch;
+more waits its turn. The vote account also needs 1.6 SOL for every epoch it votes
+in. The node itself starts from a snapshot, as above, with `mode = "validator"`.
 
 ## Stopping and restarting
 
@@ -155,6 +160,8 @@ starts from a snapshot, as above, with `mode = "validator"`.
   give more time.
 - **Snapshots are for Mithril.** They leave out the list of stake delegations,
   which Mithril reads from the accounts, so an Agave validator cannot use them.
+- **Transactions.** `sendTransaction` forwards a transaction once. One sent while
+  the network has stopped is lost and has to be sent again.
 - **Old blocks.** A node that catches up repairs every block it missed, so its
   peers must still hold them: raise `turbine.serve_repair_history_gb` if needed.
 - **RPC balances.** `getAccountInfo` reads the last state written to disk, which
