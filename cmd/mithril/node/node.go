@@ -27,6 +27,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/arena"
+	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/blockprod"
 	"github.com/Overclock-Validator/mithril/pkg/blockprod/scheduler"
@@ -37,6 +38,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
+	"github.com/Overclock-Validator/mithril/pkg/history"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
 	"github.com/Overclock-Validator/mithril/pkg/lightbringer"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
@@ -44,6 +46,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/progress"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/rewardcerts"
+	"github.com/Overclock-Validator/mithril/pkg/rpcindex"
 	"github.com/Overclock-Validator/mithril/pkg/rpcserver"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -54,6 +57,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/statsd"
 	"github.com/Overclock-Validator/mithril/pkg/tpu"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
+	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/Overclock-Validator/mithril/pkg/version"
 	solana "github.com/gagliardetto/solana-go"
 	solrpc "github.com/gagliardetto/solana-go/rpc"
@@ -85,6 +89,7 @@ var (
 	snapshotAccountsDirMinFreeMB     int
 	scratchDirectory                 string
 	rpcEndpoints                     []string
+	transactionRPCEndpoints          []string
 	cluster                          string // canonical cluster name: "mainnet", "testnet", "devnet", or a custom name
 	clusterInfo                      config.Cluster
 	clusterGenesisHash               string // required for custom clusters; must match the built-in genesis otherwise
@@ -150,9 +155,23 @@ var (
 	paramArenaSizeMB         uint64
 	borrowedAccountArenaSize uint64
 
-	rpcPort         int
-	rpcBindAddress  string
-	metricsBindAddr string
+	rpcPort               int
+	rpcBindAddress        string
+	rpcTransactionHistory transactionHistoryConfig
+	rpcSignatureStatuses  bool
+	rpcBlockHistory       bool
+	rpcServeName          string
+	rpcWatchAddresses     []string
+	rpcWatch              *replay.TransactionWatchSet
+	rpcServe              rpcServePlan
+	rpcWalletIndexDir     string
+	rpcAccountSelectors   rpcindex.AccountSelectors
+	// Account history: past account versions recorded by folds, for account
+	// reads at a past slot.
+	rpcAccountHistory         bool
+	rpcAccountHistoryDir      string
+	rpcAccountHistorySegments int
+	metricsBindAddr           string
 
 	// Lightbringer sidecar config
 	lightbringerEnabled          bool
@@ -265,6 +284,13 @@ func alpenglowAddrForGossip(bindAddr string) string {
 	}
 	return bindAddr
 }
+
+// defaultBlockRetentionSlots is how many slots of raw shreds a node keeps
+// behind replay unless storage.block_retention_slots says otherwise: 64
+// folds of 128 slots, the span of the rewind horizon and of one account
+// history segment, about 55 minutes and roughly 4.5 GiB at ~0.55 MB of
+// shreds per mainnet slot.
+const defaultBlockRetentionSlots = 8192
 
 // catchupShredSpoolDir places the disposable verified-shred spool on the
 // shredstore disk, away from AccountsDB I/O.
@@ -551,6 +577,16 @@ func init() {
 	// [rpc] section flags (Mithril's RPC server)
 	Run.Flags().IntVar(&rpcPort, "rpc-port", 0, "RPC server port. Default off.")
 	Run.Flags().StringVar(&rpcBindAddress, "rpc-bind-address", "0.0.0.0", "RPC listener IP; use 127.0.0.1 for local access only")
+	Run.Flags().BoolVar(&rpcTransactionHistory.Enabled, "rpc-transaction-history", false, "Retain transaction history on an Alpenglow verifying node; the base RPC port accepts HTTP only")
+	Run.Flags().StringVar(&rpcServeName, "rpc-serve", "", "What the RPC answers: none, accounts (default with an RPC port), blocks, wallet (adds signature outcomes) or history (adds full transaction history). Each level includes the ones before it")
+	Run.Flags().StringSlice("rpc-watch", nil, "Index wallets and record transaction history only for transactions naming one of these addresses")
+	Run.Flags().StringSlice("rpc-index-wallets", nil, "Index wallets without filtering transaction history")
+	Run.Flags().BoolVar(&rpcBlockHistory, "rpc-block-history", false, "Retain two epochs of rooted block summaries for getBlock, getBlocks and getFirstAvailableBlock; implied by transaction history and signature statuses")
+	Run.Flags().BoolVar(&rpcSignatureStatuses, "rpc-signature-statuses", false, "Serve bounded recent signature outcomes on an Alpenglow verifying node; the base RPC port accepts HTTP only")
+	Run.Flags().Int64Var(&rpcTransactionHistory.RetentionSlots, "rpc-transaction-history-slots", 16384, "Maximum transaction history age in slots")
+	Run.Flags().Int64Var(&rpcTransactionHistory.MaxMiB, "rpc-transaction-history-max-mib", 1024, "Logical transaction history budget in MiB (not a physical disk quota)")
+	Run.Flags().Int64Var(&rpcTransactionHistory.ReserveMiB, "rpc-transaction-history-reserve-mib", 2048, "Minimum free disk space for transaction history writes in MiB")
+	Run.Flags().StringVar(&rpcWalletIndexDir, "rpc-wallet-index-dir", "", "Directory of the wallet index for address history and token accounts (default <accounts>/rpc-wallet-index)")
 
 	// [replay] section flags
 	Run.Flags().Int64Var(&txParallelism, "txpar", 0, "Transaction execution workers (>0 enables topsort parallelism; explicit 0 is sequential; unset validator mode defaults to 2x CPU cores)")
@@ -859,9 +895,44 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if blockstorePath == "" {
 		blockstorePath = getString("ledger-path", "ledger.path")
 	}
-
 	// Offline replay is read first: it changes what the network settings mean.
 	offlineReplay = getBool("offline", "network.offline")
+
+	// Kept blocks: the shred files of the last N slots replay has passed,
+	// for RPC queries about past slots.
+	keep := config.GetInt("storage.block_retention_slots")
+	if !config.IsSet("storage.block_retention_slots") && !offlineReplay && blockstorePath != "" {
+		// On unless set otherwise. Not for an offline replay, whose spool is
+		// the corpus it replays.
+		keep = defaultBlockRetentionSlots
+	}
+	if keep < 0 {
+		return fmt.Errorf("storage.block_retention_slots must be >= 0, got %d", keep)
+	} else if keep > 0 {
+		dir := config.GetString("storage.block_retention_dir")
+		if dir == "" {
+			if blockstorePath == "" {
+				return fmt.Errorf("storage.block_retention_slots needs storage.shredstore or storage.block_retention_dir")
+			}
+			dir = filepath.Join(blockstorePath, "blocks")
+		}
+		turbine.SetBlockRetention(dir, uint64(keep))
+		// Behind the raw window, a compact tier bounded by size.
+		if limit := config.GetInt("storage.block_archive_max_mb"); limit < 0 {
+			return fmt.Errorf("storage.block_archive_max_mb must be >= 0, got %d", limit)
+		} else if limit > 0 {
+			compact := config.GetString("storage.block_archive_dir")
+			if compact == "" {
+				if blockstorePath == "" {
+					return fmt.Errorf("storage.block_archive_max_mb needs storage.shredstore or storage.block_archive_dir")
+				}
+				compact = filepath.Join(blockstorePath, "blocks-compact")
+			}
+			turbine.SetBlockArchive(compact, int64(limit)<<20)
+		}
+	} else if config.GetInt("storage.block_archive_max_mb") != 0 {
+		return fmt.Errorf("storage.block_archive_max_mb needs storage.block_retention_slots: the compact tier takes the slots leaving the raw window")
+	}
 
 	// [network] section (with fallback to legacy [rpc] keys)
 	rpcEndpoints = getStringSlice("rpc", "network.rpc")
@@ -880,6 +951,8 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 		return err
 	}
 	cluster = clusterInfo.Name
+	// Only operator-configured endpoints can supply transaction routes.
+	transactionRPCEndpoints = rpcEndpoints
 	if offlineReplay {
 		// Offline replay makes no RPC calls: the genesis check uses the
 		// cluster setting, and nothing polls a tip or fetches blocks.
@@ -887,6 +960,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 			mlog.Log.Infof("offline replay: ignoring network.rpc")
 		}
 		rpcEndpoints = nil
+		transactionRPCEndpoints = nil
 	} else if len(rpcEndpoints) == 0 {
 		if clusterInfo.Custom {
 			return fmt.Errorf("custom network.cluster %q requires network.rpc", cluster)
@@ -941,6 +1015,50 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	default:
 		return fmt.Errorf("unknown consensus.mode %q (valid: \"verifying\", \"validator\")", consensusMode)
 	}
+	rpcTransactionHistory = transactionHistoryConfig{
+		Enabled:        getBool("rpc-transaction-history", "rpc.transaction_history"),
+		RetentionSlots: getInt64("rpc-transaction-history-slots", "rpc.transaction_history_slots"),
+		MaxMiB:         getInt64("rpc-transaction-history-max-mib", "rpc.transaction_history_max_mib"),
+		ReserveMiB:     getInt64("rpc-transaction-history-reserve-mib", "rpc.transaction_history_reserve_mib"),
+	}
+	rpcSignatureStatuses = getBool("rpc-signature-statuses", "rpc.signature_statuses")
+	rpcBlockHistory = getBool("rpc-block-history", "rpc.block_history")
+	rpcServeName = getString("rpc-serve", "rpc.serve")
+	var serveErr error
+	rpcServe, serveErr = resolveRPCServe(rpcServeName, rpcBlockHistory, rpcSignatureStatuses, rpcTransactionHistory.Enabled, config.GetBool("rpc.log_subscriptions"), consensusMode, rpcPort)
+	if serveErr != nil {
+		return serveErr
+	}
+	// From here the plan is the single source of what is enabled.
+	rpcBlockHistory, rpcSignatureStatuses, rpcTransactionHistory.Enabled = rpcServe.BlockHistory, rpcServe.SignatureStatuses, rpcServe.TransactionHistory
+	if rpcServe.Level == rpcServeNone {
+		rpcPort = 0
+	}
+	if err := rpcTransactionHistory.validate(consensusMode, rpcPort); err != nil {
+		return err
+	}
+	var watchErr error
+	rpcWatchAddresses, rpcWatch, watchErr = rpcServe.walletSelection(
+		getStringSlice("rpc-watch", "rpc.watch"), getStringSlice("rpc-index-wallets", "rpc.index_wallets"))
+	if watchErr != nil {
+		return watchErr
+	}
+	rpcServe.BlockSubscriptions = config.GetBool("rpc.block_subscriptions")
+	if err := rpcServe.checkBlockSubscriptions(rpcWatch != nil, rpcPort); err != nil {
+		return err
+	}
+	rpcWalletIndexDir = getString("rpc-wallet-index-dir", "rpc.wallet_index_dir")
+	if rpcAccountSelectors, watchErr = rpcindex.ParseAccountSelectors(config.GetStringSlice("rpc.account_index")); watchErr != nil {
+		return watchErr
+	}
+	rpcAccountHistory = config.GetBool("rpc.account_history")
+	// A node that keeps account history records replay hints with it, which
+	// is what lets a past transaction be answered by running only what it
+	// depends on. rpc.replay_hints = false turns that off; the environment
+	// (MITHRIL_REPLAY_HINTS=0 or 1) decides over both.
+	replay.DefaultReplayHints(rpcAccountHistory && (!config.IsSet("rpc.replay_hints") || config.GetBool("rpc.replay_hints")))
+	rpcAccountHistoryDir = config.GetString("rpc.account_history_dir")
+	rpcAccountHistorySegments = config.GetInt("rpc.account_history_segments")
 	resolvedTxParallelism := txParallelismForMode(consensusMode, txParallelism, txParallelismExplicit, runtime.NumCPU())
 	if resolvedTxParallelism != txParallelism {
 		txParallelism = resolvedTxParallelism
@@ -1408,6 +1526,15 @@ func buildSnapshotConfig(rpcEndpoints []string) snapshotdl.SnapshotConfig {
 }
 
 func runLive(c *cobra.Command, args []string) error {
+	if err := validateSignatureStatuses(rpcSignatureStatuses, consensusMode, rpcPort); err != nil {
+		return fmt.Errorf("invalid signature status configuration: %w", err)
+	}
+	if err := rpcTransactionHistory.validate(consensusMode, rpcPort); err != nil {
+		return fmt.Errorf("invalid transaction history configuration: %w", err)
+	}
+	if rpcAccountHistory && consensusMode != "verifying" {
+		return errors.New("invalid account history configuration: rpc.account_history requires verifying mode")
+	}
 	if pprofPort != -1 {
 		startPprofHandlers(int(pprofPort))
 	}
@@ -2391,11 +2518,12 @@ postBootstrap:
 	replay.TrailingVerifierCfg = vcfg
 
 	if foldBatch := config.GetInt("storage.fold_batch_slots"); foldBatch > 0 {
-		replay.FoldBatchSlots = min(max(foldBatch, 32), 512)
+		replay.FoldBatchSlots = min(max(foldBatch, 32), 1024)
 		if replay.FoldBatchSlots != foldBatch {
-			mlog.Log.Warnf("storage.fold_batch_slots=%d clamped to %d (allowed range 32..512)", foldBatch, replay.FoldBatchSlots)
+			mlog.Log.Warnf("storage.fold_batch_slots=%d clamped to %d (allowed range 32..1024)", foldBatch, replay.FoldBatchSlots)
 		}
 	}
+	replay.WorkingSetCompaction = config.GetBool("storage.working_set_compaction")
 
 	// [storage] rewind horizon + compaction. The horizon bounds how far back
 	// RewindToBatchBoundary can restore durable state AND pins the files the
@@ -2625,14 +2753,70 @@ postBootstrap:
 		}
 	}
 
+	resultCache, resultSession, resultErr := newNodeTransactionResults(rpcSignatureStatuses,
+		consensusMode, rpcPort, mithrilState, resumeState)
+	if resultErr != nil {
+		klog.Fatalf("unable to initialize signature statuses: %v", resultErr)
+	}
+	historyStore, historySession, historyErr := openNodeTransactionHistory(rpcTransactionHistory, rpcWatch,
+		consensusMode, rpcPort, accountsPath, networkGenesisHash)
+	if historyErr != nil {
+		klog.Fatalf("unable to open transaction history: %v", historyErr)
+	}
+	// Blocks at or before the snapshot slot can never be executed again on
+	// this node's state: shreds of them picked up while it bootstrapped are
+	// not worth compacting.
+	if mithrilState != nil {
+		turbine.SetBlockArchiveFloor(mithrilState.SnapshotSlot + 1)
+	}
 	var rpcServer *rpcserver.RpcServer
+	var stopSubscriptions func()
 	if rpcPort < 0 || rpcPort > 65535 {
 		klog.Fatalf("invalid port: %d", rpcPort)
-	} else if rpcPort != 0 {
+	}
+	// A crash may have left a prepared batch ahead of the account root.
+	if err := discardFutureRPCBatches(accountsPath, mithrilState.LastRootedSlot); err != nil {
+		klog.Fatalf("reconcile RPC history: %v", err)
+	}
+	if rpcPort != 0 {
 		schedule := epochScheduleFromState(mithrilState)
 		rpcServer, err = rpcserver.NewRpcServerWithBindAddress(accountsDb, rpcBindAddress, uint16(rpcPort), schedule, solana.MustHashFromBase58(networkGenesisHash))
 		if err != nil {
 			klog.Fatalf("unable to start RPC server: %v", err)
+		}
+		rpcServer.SetSnapshotSource(rpcSnapshotSource(snapshotDownloadPath, snapshotArchivePath, incrementalSnapshotFilename))
+		rpcServer.SetTransactionRPCEndpoints(transactionRPCEndpoints)
+		rpcServer.InitTransactionHistory(historyStore)
+		rpcServer.BankViews().AccountSelectors = rpcAccountSelectors
+		rpcServer.SetMultipleAccountsDataLimit(config.GetInt("rpc.multiple_accounts_max_mib"))
+		rpcServer.SetRequestLimits(config.GetInt("rpc.max_request_mb"), config.GetInt("rpc.max_batch_calls"))
+		if config.GetBool("rpc.warm_vote_accounts") {
+			rpcServer.EnableVoteWarmup()
+		}
+		if historyStore == nil && rpcAccountHistory {
+			// No stored transaction history: getTransaction executes the
+			// transaction again on account history, one query at a time on
+			// one thread. It covers folded blocks whose shreds are still in
+			// the spool or among the kept blocks
+			// (storage.block_retention_slots). Without recorded hints
+			// (rpc.replay_hints, on by default here, or a block recorded
+			// before they were on) a transaction lookup replays its fold,
+			// which takes seconds; block time, headers, whole blocks and
+			// simulation on a past slot need no hints. A whole-block
+			// query (getBlock with transactions or rewards) may use more
+			// threads when rpc.block_replay_workers says so.
+			// Each published bank lists its block's signatures, so a
+			// transaction of a finalized block is found before its fold.
+			replay.PublishViewSignatures(true)
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, BlockWorkers: min(max(config.GetInt("rpc.block_replay_workers"), 1), 64), ConcurrentReplays: min(max(config.GetInt("rpc.concurrent_replays"), 1), 64), NoHints: !replay.ReplayHintsEnabled(),
+				PrefixLogMB: config.GetInt("rpc.simulate_block_memory_mb"), NoPrefixNeighbors: config.IsSet("rpc.simulate_block_neighbors") && !config.GetBool("rpc.simulate_block_neighbors")})
+		}
+		if historySession != nil {
+			rpcServer.SetHistoryRecorderStatus(historySession.Status)
+			rpcServer.SetHistoryWatch(rpcWatch.Len())
+		}
+		if err := rpcServer.InitTransactionResults(resultCache); err != nil {
+			klog.Fatalf("configure signature statuses: %v", err)
 		}
 		if schedule == nil || schedule.SlotsPerEpoch == 0 || schedule.SlotsPerEpoch > math.MaxUint64/3 {
 			klog.Fatalf("Alpenglow RPC requires a valid epoch schedule")
@@ -2640,9 +2824,76 @@ postBootstrap:
 		if err := rpcServer.EnableEpochRewards(filepath.Join(accountsPath, "rpc-epoch-rewards"), 3*schedule.SlotsPerEpoch, mithrilState.LastRootedSlot); err != nil {
 			klog.Fatalf("unable to load RPC epoch rewards: %v", err)
 		}
-		rpcServer.SetRequestLimits(config.GetInt("rpc.max_request_mb"), config.GetInt("rpc.max_batch_calls"))
-		rpcServer.Start()
+		// Block history adds a synced file write to every fold and keeps its
+		// records in memory, so a node that serves no history does not carry it.
+		// Transaction history and signature statuses select their block by it.
+		if rpcServe.BlockHistory {
+			retentionSlots := schedule.SlotsPerEpoch * 2
+			if err := enableRPCBlockHistory(rpcServer, filepath.Join(accountsPath, "rpc-block-history"), retentionSlots, mithrilState.LastRootedSlot); err != nil {
+				klog.Fatalf("enable RPC block history: %v", err)
+			}
+		}
+		publishRPCBankState(rpcServer, mithrilState)
+		publishRPCExecutionBank(ctx, rpcServer, accountsDb, mithrilState, resumeState)
+		if rpcServe.Level >= rpcServeWallet {
+			rpcServer.EnablePrioritizationFees()
+		}
+		// Wallet indexing is independent of the block history filter.
+		if len(rpcWatchAddresses) != 0 {
+			wallets := make([]solana.PublicKey, 0, len(rpcWatchAddresses))
+			for _, s := range rpcWatchAddresses {
+				wallets = append(wallets, solana.MustPublicKeyFromBase58(s))
+			}
+			indexDir := rpcWalletIndexDir
+			if indexDir == "" {
+				indexDir = filepath.Join(accountsPath, "rpc-wallet-index")
+			}
+			if err := rpcServer.EnableHistory(indexDir, solana.MustHashFromBase58(networkGenesisHash), wallets, mithrilState.LastRootedSlot); err != nil {
+				klog.Fatalf("unable to open the RPC wallet index: %v", err)
+			}
+		}
+		rpcServer.SetIdentitySource(func() string { return validatorIdentity.PublicKey().String() })
+		if err := rpcServer.Start(); err != nil {
+			klog.Fatalf("start RPC server: %v", err)
+		}
 		mlog.Log.Infof("Started RPC server on %s", net.JoinHostPort(rpcBindAddress, strconv.Itoa(rpcPort)))
+		mlog.Log.Infof("%s", rpcServe.summary(rpcTransactionHistory, rpcWatch.Len()))
+		// Solana clients use the next port for subscriptions.
+		if rpcPort < 65535 {
+			wsAddr := net.JoinHostPort(rpcBindAddress, rpcserver.PubSubPort(uint16(rpcPort)))
+			if wsListener, err := net.Listen("tcp", wsAddr); err != nil {
+				mlog.Log.Warnf("RPC subscriptions disabled: listen on %s: %v", wsAddr, err)
+			} else {
+				if rpcServe.LogSubscriptions {
+					rpcServer.BankViews().Logs = new(bankview.LogWindow)
+					mlog.Log.Infof("RPC: capturing live transaction logs for subscriptions")
+				}
+				pubsub := rpcserver.NewPubSub(rpcServer)
+				if useTurbine && resultSession != nil {
+					pubsub.EnableSlotUpdates(resultSession)
+				}
+				if rpcServe.BlockSubscriptions {
+					pubsub.EnableBlockSubscriptions(historySession)
+				}
+				wsCtx, cancel := context.WithCancel(ctx)
+				done := make(chan struct{})
+				stopSubscriptions = func() {
+					cancel()
+					select {
+					case <-done:
+					case <-time.After(30 * time.Second):
+						klog.Fatal("RPC subscriptions did not stop; leaving databases open until process exit")
+					}
+				}
+				go func() {
+					defer close(done)
+					if err := pubsub.Serve(wsCtx, wsListener); err != nil && wsCtx.Err() == nil {
+						mlog.Log.Warnf("RPC subscriptions stopped: %v", err)
+					}
+				}()
+				mlog.Log.Infof("Started RPC subscriptions on %s", wsAddr)
+			}
+		}
 	}
 
 	// The Alpenglow observer is forkchoice authority in both consensus modes.
@@ -2693,11 +2944,22 @@ postBootstrap:
 	if err := consensusEngine.Start(ctx); err != nil {
 		klog.Fatalf("unable to start consensus engine %q: %v", consensusEngine.Name(), err)
 	}
-	defer func() {
+	var beforeDBClose []func()
+	var beforeDBCloseOnce sync.Once
+	closeBeforeDB := func() {
+		beforeDBCloseOnce.Do(func() {
+			cancelRun()
+			for i := len(beforeDBClose) - 1; i >= 0; i-- {
+				beforeDBClose[i]()
+			}
+		})
+	}
+	defer closeBeforeDB()
+	beforeDBClose = append(beforeDBClose, func() {
 		if err := consensusEngine.Close(); err != nil {
 			mlog.Log.Warnf("consensus engine close failed: %v", err)
 		}
-	}()
+	})
 	var turbineStakesForSlot func(slot uint64) map[solana.PublicKey]uint64
 	if alpenglowEpochSchedule != nil {
 		turbineStakesForSlot = func(slot uint64) map[solana.PublicKey]uint64 {
@@ -2714,6 +2976,10 @@ postBootstrap:
 	}
 
 	localBlocks := make(chan *block.Block, 16)
+	var bindPublicContacts func(*gossip.PublicContacts) func()
+	if rpcServer != nil {
+		bindPublicContacts = rpcServer.SetClusterContacts
+	}
 	var sharedGossip *gossip.Client
 	var validatorPrewarmBlocks []*block.Block
 	if consensusMode == "validator" {
@@ -2731,14 +2997,15 @@ postBootstrap:
 			advertisedIP = turbineAdvertisedIP
 		}
 		sharedGossip, err = gossip.NewClient(gossip.Config{
-			Entrypoint:    turbineGossipEntrypoint,
-			BindAddr:      turbineGossipBindAddr,
-			TVUAddr:       turbineBindAddr,
-			AlpenglowAddr: alpenglowAddrForGossip(alpenglowObserverBindAddr),
-			AdvertisedIP:  advertisedIP,
-			ShredVersion:  uint16(turbineShredVersion),
-			Identity:      validatorIdentity,
-			Name:          gossip.ClientName,
+			BindPublicContacts: bindPublicContacts,
+			Entrypoint:         turbineGossipEntrypoint,
+			BindAddr:           turbineGossipBindAddr,
+			TVUAddr:            turbineBindAddr,
+			AlpenglowAddr:      alpenglowAddrForGossip(alpenglowObserverBindAddr),
+			AdvertisedIP:       advertisedIP,
+			ShredVersion:       uint16(turbineShredVersion),
+			Identity:           validatorIdentity,
+			Name:               gossip.ClientName,
 		})
 		if err != nil {
 			klog.Fatalf("validator gossip client: %v", err)
@@ -2779,7 +3046,7 @@ postBootstrap:
 		if err != nil {
 			klog.Fatalf("validator turbine broadcaster: %v", err)
 		}
-		defer broadcaster.Close()
+		beforeDBClose = append(beforeDBClose, func() { _ = broadcaster.Close() })
 
 		controller := blockprod.NewController()
 		topicSink := scheduler.NewWithConfig(controller, scheduler.Config{
@@ -2787,7 +3054,7 @@ postBootstrap:
 			CleanupSource: replay.ChainTipBankSysvars,
 		})
 		topicSink.Start(ctx)
-		defer topicSink.Stop()
+		beforeDBClose = append(beforeDBClose, topicSink.Stop)
 		tpuCfg := tpu.DefaultConfig()
 		tpuCfg.Identity = validatorIdentity
 		tpuCfg.ListenAddr = validatorTPUQUICBind
@@ -2809,13 +3076,13 @@ postBootstrap:
 		if err != nil {
 			klog.Fatalf("start validator TPU: %v", err)
 		}
-		defer func() {
+		beforeDBClose = append(beforeDBClose, func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if err := tpuService.Stop(shutdownCtx); err != nil {
 				mlog.Log.Warnf("validator TPU shutdown: %v", err)
 			}
-		}()
+		})
 		tpuAdvertise, err := tpuService.AdvertisedQUICAddr()
 		if err != nil {
 			klog.Fatalf("validator TPU advertised address: %v", err)
@@ -2832,9 +3099,9 @@ postBootstrap:
 			if err != nil {
 				klog.Fatalf("start Harmonic: %v", err)
 			}
-			// Defers run in reverse: the leader loop, which calls the hooks,
+			// Registered in reverse shutdown order: the leader loop, which calls the hooks,
 			// stops first, then Harmonic, then the TPU it submits to.
-			defer stopHarmonic()
+			beforeDBClose = append(beforeDBClose, stopHarmonic)
 			leaderHooks = hooks
 		}
 
@@ -2892,7 +3159,7 @@ postBootstrap:
 		consensusEngine.SetRewardVoteHook(rewardBuilder.AddVerifiedVote)
 		rewardPreparer := replay.NewLeaderRewardCertPreparer(rewardBuilder, epochSchedule, uint16(turbineShredVersion))
 		rewardPipeline := rewardcerts.NewPipeline(rewardPreparer)
-		defer rewardPipeline.Close()
+		beforeDBClose = append(beforeDBClose, rewardPipeline.Close)
 		leaderStop := make(chan struct{})
 		leaderDone := make(chan struct{})
 		leaderLoop := blockprod.NewLeaderLoop(blockprod.LeaderLoopConfig{
@@ -2965,10 +3232,10 @@ postBootstrap:
 			defer close(leaderDone)
 			leaderLoop.Run(leaderStop)
 		}()
-		defer func() {
+		beforeDBClose = append(beforeDBClose, func() {
 			close(leaderStop)
 			<-leaderDone
-		}()
+		})
 		mlog.Log.Infof("Alpenglow validator production active: TPU=%s advertised=%s", tpuService.ListenAddr(), tpuAdvertise)
 	}
 
@@ -2990,6 +3257,7 @@ postBootstrap:
 		PrewarmBlocks:              validatorPrewarmBlocks,
 		ShredSpoolDir:              catchupShredSpoolDir(),
 		GossipClient:               sharedGossip,
+		BindPublicContacts:         bindPublicContacts,
 		TurbineStakesForSlot:       turbineStakesForSlot,
 		TurbineEpochForSlot: func(slot uint64) uint64 {
 			if alpenglowEpochSchedule == nil {
@@ -3010,7 +3278,7 @@ postBootstrap:
 		}
 	}
 
-	consensusOpts := &replay.ConsensusOpts{Engine: consensusEngine}
+	consensusOpts := &replay.ConsensusOpts{Engine: consensusEngine, TransactionHistory: historySession, TransactionResults: resultSession}
 	consensusOpts.TransactionStatusCheckpointAfterCommit = func(selected *state.TransactionStatusCheckpointRef) error {
 		run := transactionStatusCleanupTask.Start()
 		removed, err := cleanupRetainedTransactionStatusCheckpoints(
@@ -3036,7 +3304,7 @@ postBootstrap:
 	stopCompactor := func() {}
 	if compactEnabled {
 		stopCompactor = startAccountsCompactor(ctx, accountsDb, compactCfg, compactInterval)
-		defer stopCompactor()
+		beforeDBClose = append(beforeDBClose, stopCompactor)
 	}
 
 	startSigverifyReporter(ctx)
@@ -3044,7 +3312,7 @@ postBootstrap:
 	stopSpaceGuard := startStorageSpaceGuard(ctx, func() error {
 		return checkStorageSpace([]string{accountsPath, blockstorePath, mlog.GetLogDir()}, storageMinFreeBytes, accountsdb.AvailableDiskBytes)
 	}, cancelRun)
-	defer stopSpaceGuard()
+	beforeDBClose = append(beforeDBClose, stopSpaceGuard)
 
 	turbineAlpenglowAddr := ""
 	turbineAlpenglowAddr = alpenglowAddrForGossip(alpenglowObserverBindAddr)
@@ -3056,11 +3324,11 @@ postBootstrap:
 			mlog.Log.Warnf("admin RPC unavailable, set-identity is disabled: %v", err)
 		} else {
 			mlog.Log.Infof("admin RPC listening on %s", adminServer.Path())
-			defer func() {
+			beforeDBClose = append(beforeDBClose, func() {
 				if err := adminServer.Close(); err != nil {
 					mlog.Log.Warnf("admin RPC close: %v", err)
 				}
-			}()
+			})
 		}
 	}
 	result := runReplayWithRecovery(ctx, accountsDb, accountsPath, manifest, resumeState, uint64(startSlot), liveEndSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, uint16(turbineShredVersion), turbineAlpenglowAddr, validatorIdentity, blockstorePath, int(txParallelism), true, useLightbringer, useTurbine, dbgOpts, metricsWriter, slotCtxSetter, mithrilState, blockFetchOpts, consensusOpts, compactCfg.RewindHorizonBatches, replayStartTime)
@@ -3069,7 +3337,7 @@ postBootstrap:
 
 	if result.Error != nil {
 		if result.LastPersistedSlot == 0 {
-			mlog.Log.Errorf("Replay stopped before persisting the first post-start slot: %v", result.Error)
+			mlog.Log.Errorf("Replay stopped without a new slot to save: %v", result.Error)
 		} else {
 			mlog.Log.Errorf("Replay stopped with error after persisting slot %d: %v", result.LastPersistedSlot, result.Error)
 		}
@@ -3110,6 +3378,7 @@ postBootstrap:
 
 				// ReplayCtx fields
 				Capitalization:          result.LastCapitalization,
+				CapitalizationUnknown:   result.LastCapitalizationUnknown,
 				SlotsPerYear:            result.LastSlotsPerYear,
 				InflationInitial:        result.LastInflation.Initial,
 				InflationTerminal:       result.LastInflation.Terminal,
@@ -3152,7 +3421,20 @@ postBootstrap:
 	}
 
 	mlog.Log.Infof("Done replaying, closing DB")
+	cancelRun()
+	if stopSubscriptions != nil {
+		stopSubscriptions()
+	}
+	closeBeforeDB()
+	rpcJoined, rpcCloseErr := stopNodeOptionalRPC(rpcServer, historySession, historyStore, resultSession)
+	if !rpcJoined {
+		klog.Fatalf("optional RPC shutdown did not join all users; databases left open until process exit: %v", rpcCloseErr)
+	}
+	turbine.CloseBlockArchive()
 	accountsDb.CloseDb()
+	if rpcCloseErr != nil {
+		return fmt.Errorf("optional RPC shutdown failed: %w", rpcCloseErr)
+	}
 	return replayCommandError(result)
 }
 
@@ -3494,13 +3776,10 @@ func printStartupInfo(commandName string) {
 
 	// RPC endpoints - show auxiliary (network.rpc) endpoints
 	if len(rpcEndpoints) > 0 {
-		fmt.Printf("  RPC:          %s%s%s (primary)\n", gold, rpcEndpoints[0], reset)
-		for _, ep := range rpcEndpoints[1:] {
-			fmt.Printf("                %s%s%s (fallback)\n", gold, ep, reset)
-		}
+		fmt.Printf("  RPC:          %s%d configured%s\n", gold, len(rpcEndpoints), reset)
 	}
 	if blockSource == "lightbringer" && lightbringerEndpoint != "" {
-		fmt.Printf("  Lightbringer: %s%s%s\n", gold, lightbringerEndpoint, reset)
+		fmt.Printf("  Lightbringer: %sconfigured%s\n", gold, reset)
 	}
 	if blockSource == "turbine" && turbineBindAddr != "" {
 		fmt.Printf("  Turbine UDP:  %s%s%s\n", gold, turbineBindAddr, reset)
@@ -3530,6 +3809,60 @@ type snapshotInfo struct {
 	slot     uint64
 	baseSlot uint64 // For incrementals: the base (full) snapshot slot
 	isIncr   bool
+}
+
+// Mithril downloads archives during bootstrap. Discover them once, not on
+// every RPC, but stop reporting deleted files even if their bank is retained.
+func rpcSnapshotSource(dir string, paths ...string) func() *rpcserver.GetHighestSnapshotSlotResp {
+	if dir != "" {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.Type().IsRegular() {
+				paths = append(paths, filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	var archives []snapshotInfo
+	for _, path := range paths {
+		name := filepath.Base(path)
+		if ext := filepath.Ext(name); ext != ".zst" && ext != ".lz4" {
+			continue
+		}
+		hash, _, _ := strings.Cut(name[strings.LastIndexByte(name, '-')+1:], ".")
+		if _, err := solana.HashFromBase58(hash); err != nil {
+			continue
+		}
+		if m := fullSnapshotName.FindStringSubmatch(name); m != nil {
+			if slot, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+				archives = append(archives, snapshotInfo{filename: path, slot: slot})
+			}
+		} else if incrementalSnapshotName.MatchString(name) {
+			base, end := parseSlotsFromIncrementalName(name)
+			if end > base {
+				archives = append(archives, snapshotInfo{filename: path, slot: end, baseSlot: base, isIncr: true})
+			}
+		}
+	}
+	present := func(path string) bool {
+		fi, err := os.Lstat(path)
+		return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
+	}
+	return func() *rpcserver.GetHighestSnapshotSlotResp {
+		var best *rpcserver.GetHighestSnapshotSlotResp
+		for _, a := range archives {
+			if !a.isIncr && (best == nil || a.slot > best.Full) && present(a.filename) {
+				best = &rpcserver.GetHighestSnapshotSlotResp{Full: a.slot}
+			}
+		}
+		if best != nil {
+			for _, a := range archives {
+				if a.isIncr && a.baseSlot == best.Full && (best.Incremental == nil || a.slot > *best.Incremental) && present(a.filename) {
+					best.Incremental = &a.slot
+				}
+			}
+		}
+		return best
+	}
 }
 
 // detectExistingAccountsDB checks if a valid AccountsDB exists at the given path
@@ -4408,6 +4741,63 @@ func adoptRewindResult(accountsDbPath string, s *state.MithrilState, res account
 	return nil
 }
 
+// Discard batches from the abandoned chain even when no reader is attached.
+// Otherwise replay can pass their slots with RPC disabled and make them look
+// rooted again next time the operator enables history.
+func discardFutureRPCBatches(path string, through uint64) error {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range []string{"rpc-epoch-rewards", "rpc-block-history"} {
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected RPC directory at %s", name)
+		}
+		dir, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		entries, err := dir.ReadDir(-1)
+		if err != nil {
+			_ = dir.Close()
+			return err
+		}
+		for _, entry := range entries {
+			file := entry.Name()
+			if !strings.HasPrefix(file, "batch-") || !strings.HasSuffix(file, ".json") {
+				continue
+			}
+			slot, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(file, "batch-"), ".json"), 10, 64)
+			if err != nil {
+				continue
+			}
+			if file != fmt.Sprintf("batch-%020d.json", slot) || !entry.Type().IsRegular() {
+				_ = dir.Close()
+				return fmt.Errorf("unexpected RPC batch %s/%s", name, file)
+			}
+			if slot <= through {
+				continue
+			}
+			if err := root.Remove(filepath.Join(name, file)); err != nil {
+				_ = dir.Close()
+				return err
+			}
+		}
+		if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Persist a copy first so a failed save cannot publish a usable in-memory
 // checkpoint. The AccountsDB intent remains until this durable save succeeds.
 func persistRewindResult(path string, s *state.MithrilState, res accountsdb.RewindResult) error {
@@ -4415,10 +4805,19 @@ func persistRewindResult(path string, s *state.MithrilState, res accountsdb.Rewi
 	if err := adoptRewindResult(path, &next, res); err != nil {
 		return err
 	}
+	if err := discardFutureRPCBatches(path, res.NewThrough); err != nil {
+		return fmt.Errorf("reconcile rewound RPC history: %w", err)
+	}
 	if err := next.Save(path); err != nil {
 		return fmt.Errorf("persist rewound state: %w", err)
 	}
-	*s = next
+	// In-flight history reads still use the immutable manifest fields.
+	// Publish only the changes, under the same lock as a normal fold.
+	s.UpdateForQueries(func() {
+		s.LastSlot, s.LastRootedSlot = next.LastSlot, next.LastRootedSlot
+		s.LastRootedBankhash, s.LastRootedContext = next.LastRootedBankhash, next.LastRootedContext
+		s.RepairPeerHints = next.RepairPeerHints
+	})
 	return nil
 }
 
@@ -4504,23 +4903,35 @@ func rewindStoreBelowDivergence(accountsDbPath string, accountsDb *accountsdb.Ac
 				return fmt.Errorf("rewind RPC epoch rewards: %w", err)
 			}
 		}
+		if history, ok := rpcServer.(interface{ RewindBlockHistory(uint64) error }); ok {
+			if err := history.RewindBlockHistory(res.NewThrough); err != nil {
+				return fmt.Errorf("rewind RPC block history: %w", err)
+			}
+		}
 		return persistRewindResult(accountsDbPath, s, res)
 	})
 	if err != nil {
 		mlog.Log.Errorf("fork switch: rewind to boundary %d failed: %v; halting", target, err)
 		return false
 	}
-
 	mlog.Log.Warnf("fork switch: superseded slot %d was already folded (R=%d); rewound durable state to boundary %d (%d batches / %d keys undone)",
 		divSlot, oldRooted, res.NewThrough, res.UndoneBatches, res.UndoneKeys)
-	if hasHistoryGate {
-		historyGate.SetHistoryRecoveryPending(false)
-	}
 	return true
 }
 
 // maxForkSwitchRetries bounds fork-aware dump-then-repair re-replays per run.
 const maxForkSwitchRetries = 3
+
+// A rewind can fail even after saving the lower checkpoint. Keep the failure
+// and retry inputs, but never let shutdown save the discarded attempt's tip.
+func replayResultForRewind(r *replay.ReplayResult) *replay.ReplayResult {
+	return &replay.ReplayResult{
+		Error:               r.Error,
+		WasCancelled:        r.WasCancelled,
+		AlpenglowRecovery:   r.AlpenglowRecovery,
+		ComputedEpochStakes: r.ComputedEpochStakes,
+	}
+}
 
 // runReplayWithRecovery wraps replay.ReplayBlocks with panic recovery. Replay
 // only buffers slots in the unrooted tail; AccountsDB changes solely through
@@ -4566,6 +4977,11 @@ func runReplayWithRecovery(
 		defer fetchOpts.Reception.Close()
 		blockFetchOpts = &fetchOpts
 	}
+	var transactionResults *replay.TransactionResultSession
+	if consensusOpts != nil {
+		transactionResults = consensusOpts.TransactionResults
+	}
+	defer transactionResults.Invalidate()
 
 	// Create callback to write state immediately on cancellation
 	// This eliminates the timing window between bankhash persistence and state file update
@@ -4605,6 +5021,7 @@ func runReplayWithRecovery(
 
 				// ReplayCtx fields
 				Capitalization:          r.LastCapitalization,
+				CapitalizationUnknown:   r.LastCapitalizationUnknown,
 				SlotsPerYear:            r.LastSlotsPerYear,
 				InflationInitial:        r.LastInflation.Initial,
 				InflationTerminal:       r.LastInflation.Terminal,
@@ -4655,6 +5072,7 @@ func runReplayWithRecovery(
 		}
 	}()
 
+	openAccountHistory(accountsDb, accountsPath)
 	result = replay.ReplayBlocks(ctx, accountsDb, accountsDbPath, mithrilState, resumeState, startSlot, endSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, turbineShredVersion, turbineAlpenglowAddr, turbineIdentity, blockDir, txParallelism, isLive, useLightbringer, useTurbine, dbgOpts, metricsWriter, rpcServer, blockFetchOpts, consensusOpts, onCancelWriteState)
 	if consensusOpts == nil {
 		return result
@@ -4726,6 +5144,9 @@ func runReplayWithRecovery(
 		if key == "" { // neither retryable branch-switch/finality-mismatch type
 			break
 		}
+		if gate, ok := rpcServer.(interface{ SetHistoryRecoveryPending(bool) }); ok {
+			gate.SetHistoryRecoveryPending(true)
+		}
 		if seenDiv[key] {
 			if certSwitch != nil {
 				mlog.Log.Errorf("fork switch: repeated branch selection at slot %d after re-replay — recovery did not converge; halting", divSlot)
@@ -4745,8 +5166,17 @@ func runReplayWithRecovery(
 		// store to the newest retained fold boundary BELOW the divergence first
 		// (this is exactly why durable state deliberately lags and undo pointers
 		// are retained for a horizon). Beyond the horizon -> fail closed.
-		if divSlot <= mithrilState.LastRootedSlot {
+		rewound := divSlot <= mithrilState.LastRootedSlot
+		if rewound {
+			result = replayResultForRewind(result)
 			if !rewindStoreBelowDivergence(accountsDbPath, accountsDb, mithrilState, divSlot, rewindHorizon, rpcServer) {
+				break
+			}
+		}
+		if history, ok := rpcServer.(interface{ RewindBlockHistory(uint64) error }); ok {
+			if err := history.RewindBlockHistory(mithrilState.LastRootedSlot); err != nil {
+				result.Error = fmt.Errorf("fork switch: rewind RPC block history to slot %d: %w", mithrilState.LastRootedSlot, err)
+				mlog.Log.Errorf("%v; halting", result.Error)
 				break
 			}
 		}
@@ -4782,11 +5212,12 @@ func runReplayWithRecovery(
 				stakes[e] = string(b)
 			}
 		}
-		rs, err := replay.ResumeStateFromRootedContext(mithrilState.LastRootedContext, stakes)
+		rs, err := finishReplayRecovery(rpcServer, mithrilState, transactionResults, stakes, rewound)
 		if err != nil {
 			mlog.Log.Errorf("fork switch: cannot rebuild resume context: %v; halting", err)
 			break
 		}
+		publishRPCExecutionBank(ctx, rpcServer, accountsDb, mithrilState, rs)
 		mlog.Log.Warnf("fork switch: %s; re-replaying the selected chain from rooted slot %d (attempt %d/%d)",
 			recoveryReason, retryStart-1, attempt, maxForkSwitchRetries)
 		// Rebuilding account/vote/stake state must not forget the source's
@@ -4798,6 +5229,70 @@ func runReplayWithRecovery(
 	return result
 }
 
+// finishReplayRecovery reopens history after resume-state reconstruction and
+// RPC publication. Optional result-cache failures do not veto recovery.
+func finishReplayRecovery(rpcServer replay.SlotCtxSetter, s *state.MithrilState, results *replay.TransactionResultSession, stakes map[uint64]string, rewound bool) (*replay.ResumeState, error) {
+	if s == nil || s.LastRootedContext == nil || s.LastRootedContext.Slot != s.LastRootedSlot {
+		return nil, fmt.Errorf("rooted resume context does not match the durable root")
+	}
+	rs, err := replay.ResumeStateFromRootedContext(s.LastRootedContext, stakes)
+	if err != nil {
+		return nil, err
+	}
+	parent := txstatus.ResultBankID{Slot: rs.ParentSlot, Blockhash: rs.LastBlockhash}
+	if rewound {
+		err = results.Reset(parent)
+	} else {
+		err = results.Unwind(parent)
+	}
+	if err != nil {
+		mlog.Log.Debugf("transaction results unavailable after account recovery: %v", err)
+	}
+	publishRPCBankState(rpcServer, s)
+	if gate, ok := rpcServer.(interface{ SetHistoryRecoveryPending(bool) }); ok {
+		gate.SetHistoryRecoveryPending(false)
+	}
+	return rs, nil
+}
+
+type rpcBankStateSetter interface {
+	SetRootedBankState(slot, blockHeight, transactionCount uint64)
+}
+
+// publishRPCExecutionBank follows scalar-root publication. Reconstruction is
+// optional: unavailable execution metadata must not prevent ordinary replay.
+func publishRPCExecutionBank(ctx context.Context, server replay.SlotCtxSetter, db *accountsdb.AccountsDb, s *state.MithrilState, resume *replay.ResumeState) {
+	publisher, ok := server.(interface {
+		SetRootedExecutionBank(*replay.ChainTipSnapshot)
+	})
+	if !ok {
+		return
+	}
+	bank, err := replay.RootedRPCBankContext(ctx, db, s, resume)
+	if err != nil {
+		mlog.Log.Debugf("rooted RPC execution parameters unavailable: %v", err)
+		return
+	}
+	publisher.SetRootedExecutionBank(bank)
+}
+
+func publishRPCBankState(rpcServer rpcBankStateSetter, mithrilState *state.MithrilState) {
+	if rpcServer == nil || mithrilState == nil {
+		return
+	}
+	rootedSlot := mithrilState.ManifestParentSlot
+	rootedBlockHeight := mithrilState.ManifestBlockHeight
+	rootedTransactionCount := mithrilState.ManifestTransactionCount
+	if rootedCtx := mithrilState.LastRootedContext; rootedCtx != nil {
+		rootedSlot = rootedCtx.Slot
+		rootedBlockHeight = rootedCtx.BlockHeight
+		if rootedCtx.TransactionCount != nil {
+			rootedTransactionCount = *rootedCtx.TransactionCount
+		}
+	}
+	rpcServer.SetRootedBankState(rootedSlot, rootedBlockHeight, rootedTransactionCount)
+}
+
 func defaultVerifierConfigForBlockSource(source string, rpcFallback bool) replay.VerifierConfig {
 	cfg := replay.TrailingVerifierDefaults()
 	if source == "turbine" && !rpcFallback {
@@ -4805,4 +5300,46 @@ func defaultVerifierConfigForBlockSource(source string, rpcFallback bool) replay
 		cfg.ValidatorFooterHash = true
 	}
 	return cfg
+}
+
+// openAccountHistory attaches the account history store when
+// rpc.account_history is set, before replay folds anything. It records in
+// backtests too, where the RPC server is off.
+func openAccountHistory(accountsDb *accountsdb.AccountsDb, accountsPath string) {
+	if !rpcAccountHistory || accountsDb == nil || accountsDb.History() != nil {
+		return
+	}
+	dir := rpcAccountHistoryDir
+	if dir == "" {
+		dir = filepath.Join(accountsPath, "rpc-account-history")
+	}
+	anchor := history.SlotBank{Slot: accountsDb.DurableThrough()}
+	if anchor.Slot != 0 {
+		hash, err := accountsDb.GetBankHashForSlot(anchor.Slot)
+		if err != nil || len(hash) != len(anchor.Bankhash) {
+			mlog.Log.Errorf("account history disabled: missing durable bank hash at slot %d", anchor.Slot)
+			return
+		}
+		anchor.Bankhash = [32]byte(hash)
+	}
+	opts := history.Options{KeepSegments: rpcAccountHistorySegments, Anchor: &anchor}
+	hs, err := history.Open(dir, opts)
+	if err == nil {
+		err = accountsDb.SetHistory(hs)
+	}
+	if err != nil {
+		if hs != nil {
+			hs.Close()
+		}
+		mlog.Log.Errorf("account history disabled: cannot use %s: %v", dir, err)
+		return
+	}
+	if note := hs.Repaired(); note != "" {
+		mlog.Log.Warnf("account history: %s", note)
+	}
+	if first, through, ok := hs.Range(); ok {
+		mlog.Log.Infof("account history: %s holds slots %d to %d", dir, first, through)
+	} else {
+		mlog.Log.Infof("account history: recording into %s from the next fold", dir)
+	}
 }

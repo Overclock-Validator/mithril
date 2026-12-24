@@ -8,6 +8,8 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/blockstream"
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
@@ -78,6 +80,36 @@ func TestRewindPersistsLowerStateBeforeForwardReplay(t *testing.T) {
 			require.Equal(t, uint64(3), persisted.LastRootedSlot)
 		})
 	}
+}
+
+func TestRewindAbortDiscardsSupersededShutdownState(t *testing.T) {
+	dir, db, s, server := resultRecoveryFixture(t)
+	s.StateSchemaVersion = state.CurrentStateSchemaVersion
+	switchErr := &replay.CertifiedSwitch{Slot: 3}
+	branch := new(blockstream.AlpenglowRecoveryState)
+	stakes := map[uint64][]byte{1: []byte("{}")}
+	result := replayResultForRewind(&replay.ReplayResult{
+		LastPersistedSlot: 4, LastPersistedBankhash: []byte{4}, Error: switchErr,
+		AlpenglowRecovery: branch, ComputedEpochStakes: stakes,
+	})
+	// A history query may still be reading the previous bank during rewind.
+	observed := make(chan uint64, 1)
+	go func() {
+		s.ReadForQueries(func() { observed <- s.LastRootedContext.Slot })
+	}()
+	require.True(t, rewindStoreBelowDivergence(dir, db, s, switchErr.Slot, 100, server))
+	require.Contains(t, []uint64{4, 2}, <-observed)
+	s.LastRootedContext.Clock = "!" // Abort after the lower checkpoint was saved.
+	_, err := finishReplayRecovery(server, s, nil, nil, true)
+	require.ErrorContains(t, err, "decode rooted clock")
+	require.Zero(t, result.LastPersistedSlot, "shutdown must not overwrite the rewind")
+	require.Empty(t, result.LastPersistedBankhash)
+	require.ErrorIs(t, result.Error, switchErr)
+	require.Same(t, branch, result.AlpenglowRecovery)
+	require.Equal(t, stakes, result.ComputedEpochStakes)
+	saved, err := state.LoadState(dir)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), saved.LastSlot)
 }
 
 func TestPersistRewindRejectsInvalidStatusCheckpoint(t *testing.T) {

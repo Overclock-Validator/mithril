@@ -21,8 +21,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRPCRecoveryRejectsAmbiguousLayout(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, discardFutureRPCBatches(dir, 0))
+	require.NoDirExists(t, filepath.Join(dir, "rpc-block-history"))
+	epochs := filepath.Join(dir, "rpc-epoch-rewards")
+	require.NoError(t, os.Mkdir(epochs, 0o700))
+	alias := filepath.Join(epochs, "batch-4.json")
+	require.NoError(t, os.WriteFile(alias, nil, 0o600))
+	require.Error(t, discardFutureRPCBatches(dir, 4))
+	require.NoError(t, os.Remove(alias))
+	require.NoError(t, os.Symlink(".", filepath.Join(dir, "rpc-block-history")))
+	require.Error(t, discardFutureRPCBatches(dir, 0))
+}
+
 func TestEpochRewardHTTPAfterDurableRewind(t *testing.T) {
-	for _, name := range []string{"rewind", "prune failure", "accounts cleanup failure", "accounts precommit failure"} {
+	for _, name := range []string{"rewind", "RPC disabled", "prune failure", "accounts cleanup failure", "accounts precommit failure"} {
 		t.Run(name, func(t *testing.T) {
 			failPrune := name == "prune failure"
 			dir := t.TempDir()
@@ -65,7 +79,7 @@ func TestEpochRewardHTTPAfterDurableRewind(t *testing.T) {
 				require.NoError(t, json.Unmarshal(payload, &result))
 				return result
 			}
-			want := `[{"epoch":0,"effectiveSlot":4,"amount":2,"postBalance":4,"commission":null}]`
+			want := `[{"epoch":0,"effectiveSlot":4,"amount":2,"postBalance":4,"commission":null,"blockRewardAmount":null}]`
 			unavailable := `{"code":-32004,"message":"Epoch reward history is unavailable for epoch 0","data":{"epoch":0,"contextSlot":2}}`
 			require.JSONEq(t, want, string(call(4)["result"]))
 			// An in-memory fork switch above the durable root must retain its rewards.
@@ -73,6 +87,22 @@ func TestEpochRewardHTTPAfterDurableRewind(t *testing.T) {
 			require.JSONEq(t, want, string(call(4)["result"]))
 
 			s := &state.MithrilState{LastRootedSlot: 4, LastRootedContext: tip, LastSlot: 4}
+			if name == "RPC disabled" {
+				blocks := filepath.Join(dir, "rpc-block-history")
+				require.NoError(t, server.EnableBlockHistory(blocks, 100, 0))
+				for _, slot := range []uint64{2, 4} {
+					require.NoError(t, server.RecordBlockHistory(&block.Block{Slot: slot, Blockhash: solana.Hash{byte(slot)}}))
+					require.NoError(t, server.PrepareBlockHistory(slot))
+					require.NoError(t, server.SetRootedBlockHistorySlot(slot))
+				}
+				require.True(t, rewindStoreBelowDivergence(dir, db, s, 3, 100, nil))
+				// Restart RPC after a replacement chain has passed the old slot.
+				require.NoError(t, server.EnableEpochRewards(filepath.Join(dir, "rpc-epoch-rewards"), 100, 4))
+				require.Contains(t, string(call(4)["error"]), "Epoch reward history is unavailable")
+				require.FileExists(t, filepath.Join(blocks, "batch-00000000000000000002.json"))
+				require.NoFileExists(t, filepath.Join(blocks, "batch-00000000000000000004.json"))
+				return
+			}
 			if failPrune {
 				batchPath := filepath.Join(dir, "rpc-epoch-rewards", "batch-00000000000000000004.json")
 				require.NoError(t, os.Remove(batchPath))
@@ -121,6 +151,8 @@ func TestEpochRewardHTTPAfterDurableRewind(t *testing.T) {
 				require.True(t, rewindStoreBelowDivergence(dir, db, s, 3, 100, server))
 			}
 			require.Equal(t, uint64(2), s.LastRootedSlot)
+			_, err = finishReplayRecovery(server, s, nil, nil, true)
+			require.NoError(t, err)
 			// Replay's startup hook must not restore the discarded durable reward.
 			require.NoError(t, server.RewindEpochRewards(s.GetResumeSlot()))
 			require.JSONEq(t, `{"code":-32016,"message":"Minimum context slot has not been reached","data":{"contextSlot":2}}`, string(call(4)["error"]))
@@ -132,7 +164,7 @@ func TestEpochRewardHTTPAfterDurableRewind(t *testing.T) {
 			require.NoError(t, server.PrepareEpochRewards(4))
 			require.JSONEq(t, unavailable, string(call(2)["error"]))
 			require.NoError(t, server.SetRootedEpochRewardsSlot(4))
-			require.JSONEq(t, `[{"epoch":0,"effectiveSlot":4,"amount":3,"postBalance":5,"commission":null}]`, string(call(4)["result"]))
+			require.JSONEq(t, `[{"epoch":0,"effectiveSlot":4,"amount":3,"postBalance":5,"commission":null,"blockRewardAmount":null}]`, string(call(4)["result"]))
 		})
 	}
 }
