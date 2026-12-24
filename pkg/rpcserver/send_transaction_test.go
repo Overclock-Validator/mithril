@@ -9,11 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/leaderschedule"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
-	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 	solanarpc "github.com/gagliardetto/solana-go/rpc"
@@ -22,7 +20,8 @@ import (
 )
 
 func TestParseSendTransactionConfig_Defaults(t *testing.T) {
-	conf := parseSendTransactionConfig([]interface{}{"tx"})
+	conf, err := parseSendTransactionConfig([]json.RawMessage{json.RawMessage(`"tx"`)})
+	require.NoError(t, err)
 	assert.Equal(t, "base58", conf.encoding)
 	assert.False(t, conf.skipPreflight)
 	assert.Nil(t, conf.maxRetries)
@@ -118,12 +117,13 @@ func TestSendTransaction_RejectsSanitizeFailure(t *testing.T) {
 }
 
 func TestSendTransaction_PreflightSignatureFailure(t *testing.T) {
-	rpcServer := &RpcServer{
-		slotCtx: &sealevel.SlotCtx{
-			Slot:     123,
-			Features: features.NewFeaturesDefault(),
-		},
+	rpcServer := transactionOptionsServer(t)
+	forwarded := 0
+	rpcServer.transactionSender = func(context.Context, []byte, tpuEndpoint) error {
+		forwarded++
+		return nil
 	}
+	t.Cleanup(func() { assert.Zero(t, forwarded, "signature failures must never reach TPU forwarding") })
 
 	tx, wire := testLegacyTransaction(t)
 	_, err := rpcServer.SendTransaction(
@@ -167,7 +167,33 @@ func TestFailureLoadedAccountsDataSizeUsesLoaderSelectedSemantics(t *testing.T) 
 	assert.Zero(t, failureLoadedAccountsDataSize(output), "only fee-only load failures publish the selected size")
 }
 
+func TestOfflineTransactionForwarding(t *testing.T) {
+	server := &RpcServer{clusterRPCEndpoints: []string{"https://example.invalid"}}
+	server.SetTransactionRPCEndpoints(nil)
+	select {
+	case <-server.startClusterNodesRefreshLoop(t.Context()):
+	default:
+		t.Fatal("offline server started a leader refresh worker")
+	}
+	require.ErrorContains(t, server.forwardTransactionToUpcomingLeaders(t.Context(), nil, 0), "no leader source")
+}
+
+func TestSendTransactionRejectsRecoveryDuringRouteLookup(t *testing.T) {
+	server := transactionOptionsServer(t)
+	server.clusterNodesFetcher = func(context.Context) ([]*solanarpc.GetClusterNodesResult, error) {
+		server.SetHistoryRecoveryPending(true)
+		server.SetHistoryRecoveryPending(false)
+		return nil, nil
+	}
+	_, wire := testLegacyTransaction(t)
+	_, err := server.SendTransaction(t.Context(), mustRawParams(t, []any{
+		base64.StdEncoding.EncodeToString(wire), map[string]any{"encoding": "base64", "skipPreflight": true},
+	}))
+	require.ErrorIs(t, err, errHistoryRecovering)
+}
+
 func TestSendTransaction_SkipPreflight_FansOutToUpcomingLeaders(t *testing.T) {
+	rpcServer := transactionOptionsServer(t)
 	listenerA := mustListenUDP(t)
 	defer listenerA.Close()
 	listenerB := mustListenUDP(t)
@@ -205,21 +231,19 @@ func TestSendTransaction_SkipPreflight_FansOutToUpcomingLeaders(t *testing.T) {
 
 	tx, wire := testLegacyTransaction(t)
 	fetchCount := 0
-	rpcServer := &RpcServer{
-		transactionSender:                 defaultTransactionSender,
-		clusterNodesRefreshEvery:          sendTransactionClusterNodesRefreshEvery,
-		sendTransactionLeaderForwardCount: sendTransactionLeaderForwardCount,
-		clusterNodesFetcher: func(context.Context) ([]*solanarpc.GetClusterNodesResult, error) {
-			fetchCount++
-			return []*solanarpc.GetClusterNodesResult{
-				{Pubkey: leaderA, TPU: stringPtr(listenerA.LocalAddr().String())},
-				{Pubkey: leaderB, TPU: stringPtr(listenerB.LocalAddr().String())},
-				{Pubkey: leaderC, TPU: stringPtr(listenerC.LocalAddr().String())},
-				{Pubkey: leaderD, TPU: stringPtr(listenerD.LocalAddr().String())},
-				{Pubkey: leaderE, TPU: stringPtr(listenerE.LocalAddr().String())},
-				{Pubkey: leaderF, TPU: stringPtr(listenerF.LocalAddr().String())},
-			}, nil
-		},
+	rpcServer.transactionSender = defaultTransactionSender
+	rpcServer.clusterNodesRefreshEvery = sendTransactionClusterNodesRefreshEvery
+	rpcServer.sendTransactionLeaderForwardCount = sendTransactionLeaderForwardCount
+	rpcServer.clusterNodesFetcher = func(context.Context) ([]*solanarpc.GetClusterNodesResult, error) {
+		fetchCount++
+		return []*solanarpc.GetClusterNodesResult{
+			{Pubkey: leaderA, TPU: stringPtr(listenerA.LocalAddr().String())},
+			{Pubkey: leaderB, TPU: stringPtr(listenerB.LocalAddr().String())},
+			{Pubkey: leaderC, TPU: stringPtr(listenerC.LocalAddr().String())},
+			{Pubkey: leaderD, TPU: stringPtr(listenerD.LocalAddr().String())},
+			{Pubkey: leaderE, TPU: stringPtr(listenerE.LocalAddr().String())},
+			{Pubkey: leaderF, TPU: stringPtr(listenerF.LocalAddr().String())},
+		}, nil
 	}
 
 	gotSig, err := rpcServer.SendTransaction(
@@ -282,7 +306,8 @@ func TestResolveUpcomingLeaderTPUEndpoints_UsesFreshCacheWithoutRefetch(t *testi
 	}
 
 	require.NoError(t, rpcServer.refreshLeaderTPUCache(context.Background()))
-	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(context.Background(), 6)
+	// All six scheduled leaders are cached, even though the fanout cap is higher.
+	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(t.Context(), sendTransactionTargetCount)
 	require.NoError(t, err)
 	require.Len(t, targets, 6)
 	assert.Equal(t, 1, fetchCount, "fresh cache should satisfy resolution without another RPC poll")
@@ -357,8 +382,9 @@ func TestRefreshLeaderTPUCache_PrefersQUICEndpoints(t *testing.T) {
 					TPUQUIC: stringPtr("127.0.0.1:10002"),
 				},
 				{
-					Pubkey: leaderC,
-					TPU:    stringPtr("127.0.0.1:9003"),
+					Pubkey:  leaderC,
+					TPUQUIC: stringPtr("0.0.0.0:0"),
+					TPU:     stringPtr("127.0.0.1:9003"),
 				},
 			}, nil
 		},

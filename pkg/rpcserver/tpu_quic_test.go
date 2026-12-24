@@ -55,6 +55,17 @@ func TestTPUQUICSenderSendsOneTransactionPerUniStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	require.NoError(t, newTPUQUICSender().Send(ctx, payload, addr))
+	sender := newTPUQUICSender()
+	sender.dialing = tpuQUICMaxConnections
+	_, err = sender.connection(ctx, addr)
+	require.ErrorContains(t, err, "connection limit")
+	sender.dialing = 0
+	require.NoError(t, sender.Send(ctx, payload, addr))
 	assert.Equal(t, payload, <-received)
+	conn := sender.conns[addr]
+	defer sender.dropConnection(addr, conn)
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	require.ErrorIs(t, sender.Send(canceled, payload, addr), context.Canceled)
+	require.NoError(t, conn.Context().Err(), "one canceled caller must not tear down a shared connection")
 }

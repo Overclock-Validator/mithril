@@ -13,6 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInflationRewardSnapshotBeforeFirstFold(t *testing.T) {
+	server := &RpcServer{epochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 128}}
+	require.NoError(t, server.EnableEpochRewards(t.TempDir(), 512, 0))
+	server.SetRootedBankState(300, 274, 0)
+	server.ResetEpochRewardView()
+	params := rawParams(t, []any{[]string{solana.PublicKey{1}.String()}, map[string]any{"minContextSlot": 300}})
+	_, err := server.GetInflationReward(t.Context(), params)
+	require.Equal(t, &EpochRewardHistoryUnavailableError{Epoch: 1, ContextSlot: 300}, err)
+	require.Zero(t, server.epochRewards.RootedSlot())
+}
+
 func TestInflationRewardVerifiedPublicationBeforeDurableFold(t *testing.T) {
 	server := &RpcServer{epochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 128}}
 	require.NoError(t, server.EnableEpochRewards(t.TempDir(), 512, 255))

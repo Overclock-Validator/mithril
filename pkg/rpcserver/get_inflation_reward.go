@@ -21,40 +21,39 @@ type inflationRewardConfig struct {
 
 // InflationRewardResp is one getInflationReward result entry.
 type InflationRewardResp struct {
-	Epoch         uint64 `json:"epoch"`
-	EffectiveSlot uint64 `json:"effectiveSlot"`
-	Amount        uint64 `json:"amount"`
-	PostBalance   uint64 `json:"postBalance"`
-	Commission    *uint8 `json:"commission"`
+	Epoch             uint64  `json:"epoch"`
+	EffectiveSlot     uint64  `json:"effectiveSlot"`
+	Amount            uint64  `json:"amount"`
+	BlockRewardAmount *uint64 `json:"blockRewardAmount"`
+	PostBalance       uint64  `json:"postBalance"`
+	Commission        *uint8  `json:"commission"`
 }
 
 // GetInflationReward reads verified canonical rewards. On Alpenglow, confirmed
 // and finalized share this view, which may precede the durable checkpoint.
 // The recovery lock pins its slot, epoch, coverage and records for this request.
 func (rpcServer *RpcServer) GetInflationReward(ctx context.Context, p jsonrpc.RawParams) ([]*InflationRewardResp, error) {
-	rpcServer.historyRecoveryMu.RLock()
-	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
-		return nil, fmt.Errorf("RPC history is unavailable during account recovery")
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var params []json.RawMessage
-	if err := json.Unmarshal(p, &params); err != nil || len(params) < 1 || len(params) > 2 {
+	params, err := decodeBoundedParams(p, maxStandardRPCParamsBytes, maxStandardRPCParamElements)
+	if err != nil || len(params) < 1 || len(params) > 2 {
 		return nil, &InvalidParamsError{Message: "getInflationReward requires addresses and optional config"}
 	}
-	var addresses []string
-	if err := json.Unmarshal(params[0], &addresses); err != nil || addresses == nil {
-		return nil, &InvalidParamsError{Message: "invalid getInflationReward addresses"}
-	}
-	if len(addresses) > maxInflationRewardAddresses {
+	addresses, over, err := decodeBoundedStringArray(params[0], maxInflationRewardAddresses)
+	if over {
 		return nil, &InvalidParamsError{Message: fmt.Sprintf("Too many inputs provided; max %d", maxInflationRewardAddresses)}
 	}
-	for _, address := range addresses {
-		if _, err := solana.PublicKeyFromBase58(address); err != nil {
-			return nil, &InvalidParamsError{Message: fmt.Sprintf("invalid address %q", address)}
+	if err != nil || addresses == nil {
+		return nil, &InvalidParamsError{Message: "invalid getInflationReward addresses"}
+	}
+	pubkeys := make([]solana.PublicKey, len(addresses))
+	for i, address := range addresses {
+		pk, err := parseRPCPubkey(address)
+		if err != nil {
+			return nil, &InvalidParamsError{Message: "invalid address"}
 		}
+		pubkeys[i] = pk
 	}
 
 	config := inflationRewardConfig{Commitment: "finalized"}
@@ -69,6 +68,12 @@ func (rpcServer *RpcServer) GetInflationReward(ctx context.Context, p jsonrpc.Ra
 	if config.Commitment != "confirmed" && config.Commitment != "finalized" {
 		return nil, &InvalidParamsError{Message: "getInflationReward requires confirmed or finalized commitment"}
 	}
+
+	rpcServer.historyRecoveryMu.RLock()
+	defer rpcServer.historyRecoveryMu.RUnlock()
+	if rpcServer.historyRecoveryPending {
+		return nil, fmt.Errorf("RPC history is unavailable during account recovery")
+	}
 	if rpcServer.epochRewards == nil {
 		return nil, fmt.Errorf("node has no retained epoch reward history")
 	}
@@ -77,6 +82,13 @@ func (rpcServer *RpcServer) GetInflationReward(ctx context.Context, p jsonrpc.Ra
 	}
 
 	contextSlot := rpcServer.epochRewards.PublishedSlot()
+	// A snapshot supplies the bank context before the first fold, but no
+	// reward history. Never advance the store's watermark from the bank.
+	if contextSlot == 0 {
+		if bank, ok := rpcServer.getRootedBankState(); ok {
+			contextSlot = bank.Slot
+		}
+	}
 	if config.MinContextSlot != nil && contextSlot < *config.MinContextSlot {
 		return nil, &MinContextSlotNotReachedError{ContextSlot: contextSlot}
 	}
@@ -105,7 +117,7 @@ func (rpcServer *RpcServer) GetInflationReward(ctx context.Context, p jsonrpc.Ra
 				if !distributing {
 					return nil, unavailable
 				}
-				partition := rewards.CalculateRewardPartitionForPubkey(solana.MustPublicKeyFromBase58(address), distribution.ParentBlockhash, distribution.NumPartitions)
+				partition := rewards.CalculateRewardPartitionForPubkey(pubkeys[index], distribution.ParentBlockhash, distribution.NumPartitions)
 				partitionHeight := safemath.SaturatingAddU64(distribution.StartingBlockHeight, partition)
 				if distribution.BlockHeight < partitionHeight {
 					return nil, &EpochRewardsPeriodActiveError{

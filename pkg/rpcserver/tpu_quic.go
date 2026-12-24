@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/netip"
 	"strconv"
@@ -21,7 +22,7 @@ import (
 const (
 	tpuQUICALPN             = "solana-tpu"
 	tpuQUICMaxIdleTimeout   = 30 * time.Second
-	tpuQUICKeepAlive        = time.Second
+	tpuQUICMaxConnections   = 128
 	tpuQUICHandshakeTimeout = 3 * time.Second
 )
 
@@ -30,6 +31,7 @@ var defaultTPUQUICSender = newTPUQUICSender()
 type tpuQUICSender struct {
 	mu       sync.Mutex
 	conns    map[netip.AddrPort]*quic.Conn
+	dialing  int
 	tlsConf  *tls.Config
 	quicConf *quic.Config
 }
@@ -52,7 +54,6 @@ func newTPUQUICSender() *tpuQUICSender {
 		quicConf: &quic.Config{
 			HandshakeIdleTimeout: tpuQUICHandshakeTimeout,
 			MaxIdleTimeout:       tpuQUICMaxIdleTimeout,
-			KeepAlivePeriod:      tpuQUICKeepAlive,
 			TokenStore:           quic.NewLRUTokenStore(128, 4),
 		},
 	}
@@ -61,6 +62,9 @@ func newTPUQUICSender() *tpuQUICSender {
 func (sender *tpuQUICSender) Send(ctx context.Context, payload []byte, addr netip.AddrPort) error {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		conn, err := sender.connection(ctx, addr)
 		if err != nil {
 			lastErr = err
@@ -68,6 +72,10 @@ func (sender *tpuQUICSender) Send(ctx context.Context, payload []byte, addr neti
 		}
 
 		if err := sender.sendOnConnection(ctx, conn, payload); err != nil {
+			// A caller's deadline does not invalidate other callers' streams.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			lastErr = err
 			sender.dropConnection(addr, conn)
 			continue
@@ -86,15 +94,28 @@ func (sender *tpuQUICSender) connection(ctx context.Context, addr netip.AddrPort
 		}
 		delete(sender.conns, addr)
 	}
+	// Let old leaders time out instead of keeping every past connection
+	// alive. Reserve a slot before dialing, including concurrent requests.
+	if len(sender.conns)+sender.dialing >= tpuQUICMaxConnections {
+		maps.DeleteFunc(sender.conns, func(_ netip.AddrPort, c *quic.Conn) bool {
+			return c.Context().Err() != nil
+		})
+		if len(sender.conns)+sender.dialing >= tpuQUICMaxConnections {
+			sender.mu.Unlock()
+			return nil, fmt.Errorf("TPU connection limit reached")
+		}
+	}
+	sender.dialing++
 	sender.mu.Unlock()
 
 	conn, err := quic.DialAddr(ctx, addr.String(), sender.tlsConfigFor(addr), sender.quicConf)
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	sender.dialing--
 	if err != nil {
 		return nil, err
 	}
 
-	sender.mu.Lock()
-	defer sender.mu.Unlock()
 	if existing := sender.conns[addr]; existing != nil && existing.Context().Err() == nil {
 		_ = conn.CloseWithError(0, "superseded")
 		return existing, nil
@@ -121,6 +142,10 @@ func (sender *tpuQUICSender) sendOnConnection(ctx context.Context, conn *quic.Co
 
 	remaining := payload
 	for len(remaining) > 0 {
+		if err := ctx.Err(); err != nil {
+			stream.CancelWrite(0)
+			return err
+		}
 		written, err := stream.Write(remaining)
 		if err != nil {
 			stream.CancelWrite(0)

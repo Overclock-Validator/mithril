@@ -3,10 +3,12 @@ package rpcserver
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,94 +75,137 @@ var errInvalidSanitizedTransaction = &InvalidParamsError{
 }
 
 func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawParams) (string, error) {
-	params, err := jsonrpc.DecodeParams[[]interface{}](p)
+	params, err := decodeBoundedParams(p, maxStandardRPCParamsBytes, maxStandardRPCParamElements)
 	if err != nil {
-		return "", &InvalidParamsError{Message: fmt.Sprintf("decoding params: %v", err)}
+		return "", &InvalidParamsError{Message: fmt.Sprintf("decoding params: %s", boundedErrorText(err.Error(), 128))}
 	}
-	if len(params) < 1 {
+	if len(params) < 1 || len(params) > 2 {
 		return "", &InvalidParamsError{Message: "sendTransaction requires a transaction string as first parameter"}
 	}
 
-	txStr, ok := params[0].(string)
-	if !ok {
+	var txStr *string
+	if err := json.Unmarshal(params[0], &txStr); err != nil || txStr == nil {
 		return "", &InvalidParamsError{Message: "sendTransaction requires a transaction string as first parameter"}
 	}
 
-	conf := parseSendTransactionConfig(params)
-
-	tx, wire, err := decodeSendTransaction(txStr, conf.encoding)
+	conf, err := parseSendTransactionConfig(params)
 	if err != nil {
 		return "", err
 	}
 
-	if err := validateSendTransactionSanitize(tx, featuresForSendValidation(rpcServer.getSlotCtx())); err != nil {
+	tx, wire, err := decodeSendTransaction(*txStr, conf.encoding)
+	if err != nil {
 		return "", err
 	}
 
-	if conf.minContextSlot != nil && global.Slot() < *conf.minContextSlot {
-		return "", &MinContextSlotNotReachedError{ContextSlot: *conf.minContextSlot}
+	if err := validateSendTransactionSanitize(tx, nil); err != nil {
+		return "", err
+	}
+	// Only a preflight executes the transaction. Forwarding without one reads
+	// its address tables and takes no execution slot.
+	var releaseSim func()
+	if !conf.skipPreflight {
+		release, err := rpcServer.acquireSimulation(ctx)
+		if err != nil {
+			return "", err
+		}
+		releaseSim = sync.OnceFunc(release)
+		defer releaseSim()
+	}
+	// Without preflight, resolve lookup tables and minContextSlot on
+	// the processed bank. Still validate the supplied configuration.
+	if conf.skipPreflight {
+		conf.preflightCommitment = "processed"
+	}
+	pending, recovery := rpcServer.recoveryState()
+	if pending {
+		return "", errHistoryRecovering
+	}
+	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.preflightCommitment, conf.minContextSlot, nil, !conf.skipPreflight, !conf.skipPreflight, nil)
+	if err != nil {
+		return "", simulationViewError(err)
+	}
+	if lookupErr != nil {
+		return "", &InvalidParamsError{Message: fmt.Sprintf("invalid transaction: %s", sendTransactionErrorMessage(lookupErr))}
+	}
+	tx = resolved
+	if err := validateSendTransactionSanitize(tx, slotCtx.Features); err != nil {
+		return "", err
 	}
 
 	if !conf.skipPreflight {
-		slotCtx := rpcServer.getSlotCtx()
-		if slotCtx == nil {
-			return "", fmt.Errorf("node is not ready for transaction preflight")
-		}
-		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx); err != nil {
+		if err := rpcServer.preflightSendTransaction(ctx, tx, slotCtx, view); err != nil {
+			if view.err != nil {
+				return "", simulationViewError(view.err)
+			}
 			return "", err
 		}
+	}
+	if view.err != nil {
+		return "", simulationViewError(view.err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	signature, err := firstSignature(tx)
 	if err != nil {
-		return "", err
+		return "", simulationViewError(err)
 	}
 
-	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire); err != nil {
-		return "", err
+	// Preflight execution is complete; release the simulation slot before
+	// leader cluster-node refreshes or TPU network I/O.
+	if releaseSim != nil {
+		releaseSim()
 	}
 
+	if err := rpcServer.forwardTransactionToUpcomingLeaders(ctx, wire, recovery); err != nil {
+		return "", err
+	}
+	rpcServer.queueTransactionRetry(tx, wire, conf, view.bank, recovery)
 	return signature.String(), nil
 }
 
-func parseSendTransactionConfig(params []interface{}) sendTransactionConfig {
+func parseSendTransactionConfig(params []json.RawMessage) (sendTransactionConfig, error) {
 	conf := sendTransactionConfig{
 		encoding: "base58",
 	}
 	if len(params) < 2 {
-		return conf
+		return conf, nil
 	}
 
-	confMap, ok := params[1].(map[string]interface{})
-	if !ok {
-		return conf
+	var options struct {
+		Encoding            *string `json:"encoding"`
+		SkipPreflight       *bool   `json:"skipPreflight"`
+		PreflightCommitment *string `json:"preflightCommitment"`
+		MaxRetries          *uint   `json:"maxRetries"`
+		MinContextSlot      *uint64 `json:"minContextSlot"`
+	}
+	if err := json.Unmarshal(params[1], &options); err != nil {
+		return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid sendTransaction config: %s", boundedErrorText(err.Error(), 128))}
 	}
 
-	if encoding, ok := confMap["encoding"].(string); ok {
-		conf.encoding = encoding
+	if options.Encoding != nil {
+		conf.encoding = *options.Encoding
 	}
-	if skipPreflight, ok := confMap["skipPreflight"].(bool); ok {
-		conf.skipPreflight = skipPreflight
+	if options.SkipPreflight != nil {
+		conf.skipPreflight = *options.SkipPreflight
 	}
-	if preflightCommitment, ok := confMap["preflightCommitment"].(string); ok {
-		conf.preflightCommitment = preflightCommitment
+	if options.PreflightCommitment != nil {
+		if err := validateTransactionCommitment(*options.PreflightCommitment); err != nil {
+			return conf, err
+		}
+		conf.preflightCommitment = *options.PreflightCommitment
 	}
-	if maxRetries, ok := confMap["maxRetries"].(float64); ok && maxRetries >= 0 {
-		v := uint(maxRetries)
-		conf.maxRetries = &v
-	}
-	if minContextSlot, ok := confMap["minContextSlot"].(float64); ok && minContextSlot >= 0 {
-		v := uint64(minContextSlot)
-		conf.minContextSlot = &v
-	}
-
-	return conf
+	conf.maxRetries = options.MaxRetries
+	conf.minContextSlot = options.MinContextSlot
+	return conf, nil
 }
 
 func decodeSendTransaction(txStr string, encoding string) (*solana.Transaction, []byte, error) {
 	if encoding != "base58" && encoding != "base64" {
 		return nil, nil, &InvalidParamsError{
-			Message: fmt.Sprintf("unsupported encoding: %s. Supported encodings: base58, base64", encoding),
+			Message: fmt.Sprintf("unsupported encoding: %s. Supported encodings: base58, base64", boundedErrorText(encoding, 64)),
 		}
 	}
 
@@ -210,7 +255,7 @@ func decodeSendTransaction(txStr string, encoding string) (*solana.Transaction, 
 // decodeTransactionExact keeps parsing separate from semantic sanitization,
 // but unlike the legacy/v0 SDK convenience decoder it requires EOF. This
 // prevents RPC forwarding from signing off on a valid prefix while preserving
-// Agave's parse-then-sanitize error ordering.
+// parse-then-sanitize error ordering.
 func decodeTransactionExact(wire []byte) (*solana.Transaction, error) {
 	decoder := bin.NewBinDecoder(wire)
 	tx, err := solana.TransactionFromDecoder(decoder)
@@ -223,7 +268,7 @@ func decodeTransactionExact(wire []byte) (*solana.Transaction, error) {
 	return tx, nil
 }
 
-// base64TransactionSizeLimits mirrors Agave's pre-decode discriminator. V1+
+// base64TransactionSizeLimits applies a pre-decode size discriminator. V1+
 // starts at 0x81, whose first two base64 characters are lexicographically at
 // least "gQ". Base58 remains deprecated and capped at the legacy packet size.
 func base64TransactionSizeLimits(encoded string) (maxEncoded int, maxRaw int) {
@@ -231,13 +276,6 @@ func base64TransactionSizeLimits(encoded string) (maxEncoded int, maxRaw int) {
 		return maxBase64TxSize, v1TransactionSize
 	}
 	return maxBase64LegacyTxSize, legacyTransactionSize
-}
-
-func featuresForSendValidation(slotCtx *sealevel.SlotCtx) *features.Features {
-	if slotCtx != nil && slotCtx.Features != nil {
-		return slotCtx.Features
-	}
-	return nil
 }
 
 func validateSendTransactionSanitize(tx *solana.Transaction, feats *features.Features) error {
@@ -261,8 +299,10 @@ func firstSignature(tx *solana.Transaction) (solana.Signature, error) {
 	return tx.Signatures[0], nil
 }
 
-func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *solana.Transaction, slotCtx *sealevel.SlotCtx) error {
-	if err := rpcServer.resolveAddressTablesForPreflight(ctx, tx, slotCtx); err != nil {
+// preflightSendTransaction runs the transaction on slotCtx. The signatures were
+// checked when view was captured, before the transaction's accounts were read.
+func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *solana.Transaction, slotCtx *sealevel.SlotCtx, view *simulationAccounts) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -270,7 +310,7 @@ func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *so
 		return err
 	}
 
-	if err := txverify.VerifyTransaction(tx); err != nil {
+	if view.signatureFailed {
 		return signaturePreflightFailure()
 	}
 
@@ -281,6 +321,9 @@ func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *so
 		IsSimulation:            true,
 		RecordInnerInstructions: false,
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if output.ProcessingResult.TransactionError == nil {
 		return nil
@@ -294,19 +337,6 @@ func (rpcServer *RpcServer) preflightSendTransaction(ctx context.Context, tx *so
 		Message: fmt.Sprintf("Transaction simulation failed: %s", sendTransactionErrorMessage(txErr)),
 		Result:  sendTransactionFailureResultFromOutput(output),
 	}
-}
-
-func (rpcServer *RpcServer) resolveAddressTablesForPreflight(ctx context.Context, tx *solana.Transaction, slotCtx *sealevel.SlotCtx) error {
-	if tx.Message.GetVersion() != solana.MessageVersionV0 || tx.Message.AddressTableLookups.NumLookups() == 0 {
-		return nil
-	}
-	if rpcServer.acctsDb == nil {
-		return &InvalidParamsError{Message: "invalid transaction: address lookup table resolution unavailable"}
-	}
-	if err := replay.ResolveAddrTableLookupsForTx(ctx, rpcServer.acctsDb, slotCtx.Slot, tx); err != nil {
-		return &InvalidParamsError{Message: fmt.Sprintf("invalid transaction: %s", err.Error())}
-	}
-	return nil
 }
 
 func signaturePreflightFailure() *SendTransactionPreflightFailureError {
@@ -422,14 +452,35 @@ func normalizeSendTransactionErrorName(name string) string {
 	}
 }
 
-func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte) error {
+func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Context, wire []byte, recovery uint64) error {
+	if !rpcServer.hasLeaderSource() {
+		return errors.New("no leader source configured for transaction forwarding")
+	}
+	targets, err := rpcServer.currentLeaderTargets(ctx)
+	if err != nil {
+		if _, after := rpcServer.recoveryState(); after != recovery {
+			return errHistoryRecovering
+		}
+		return err
+	}
+	return rpcServer.sendToLeaders(ctx, wire, targets, recovery)
+}
+
+func (rpcServer *RpcServer) currentLeaderTargets(ctx context.Context) ([]tpuEndpoint, error) {
 	targetCount := int(rpcServer.sendTransactionLeaderForwardCount) + 1
 	if targetCount <= 1 {
 		targetCount = sendTransactionTargetCount
 	}
 
-	targets, err := rpcServer.resolveUpcomingLeaderTPUEndpoints(ctx, targetCount)
-	if err != nil {
+	return rpcServer.resolveUpcomingLeaderTPUEndpoints(ctx, targetCount)
+}
+
+func (rpcServer *RpcServer) sendToLeaders(ctx context.Context, wire []byte, targets []tpuEndpoint, recovery uint64) error {
+	// Recheck after route resolution, before any irreversible network send.
+	if pending, after := rpcServer.recoveryState(); pending || after != recovery {
+		return errHistoryRecovering
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -456,7 +507,13 @@ func (rpcServer *RpcServer) forwardTransactionToUpcomingLeaders(ctx context.Cont
 			sendCtx, cancel := context.WithTimeout(ctx, sendTransactionTPUSendTimeout)
 			defer cancel()
 
-			err := send(sendCtx, wire, target)
+			err := sendCtx.Err()
+			if pending, after := rpcServer.recoveryState(); pending || after != recovery {
+				err = errHistoryRecovering
+			}
+			if err == nil {
+				err = send(sendCtx, wire, target)
+			}
 			sendMu.Lock()
 			defer sendMu.Unlock()
 			if err != nil {
@@ -482,9 +539,10 @@ func (rpcServer *RpcServer) resolveUpcomingLeaderTPUEndpoints(ctx context.Contex
 		want = 1
 	}
 
-	targets, updatedAt := rpcServer.collectUpcomingLeaderTPUEndpointsFromCache(want)
+	targets, updatedAt, missing := rpcServer.collectUpcomingLeaderTPUEndpointsFromCache(want)
 	cacheStale := updatedAt.IsZero() || time.Since(updatedAt) >= rpcServer.clusterNodesRefreshInterval()
-	if cacheStale || len(targets) < want {
+	// The schedule may have fewer distinct destinations than the fanout cap.
+	if cacheStale || len(targets) == 0 || (missing && len(targets) < want) {
 		if err := rpcServer.refreshLeaderTPUCache(ctx); err != nil {
 			if len(targets) == 0 {
 				return nil, err
@@ -492,7 +550,7 @@ func (rpcServer *RpcServer) resolveUpcomingLeaderTPUEndpoints(ctx context.Contex
 			mlog.Log.Warnf("sendTransaction: using partial cached TPU target set after refresh failure: %v", err)
 			return targets, nil
 		}
-		targets, _ = rpcServer.collectUpcomingLeaderTPUEndpointsFromCache(want)
+		targets, _, _ = rpcServer.collectUpcomingLeaderTPUEndpointsFromCache(want)
 	}
 
 	if len(targets) == 0 {
@@ -501,38 +559,76 @@ func (rpcServer *RpcServer) resolveUpcomingLeaderTPUEndpoints(ctx context.Contex
 	return targets, nil
 }
 
+// SetTransactionRPCEndpoints supplies the node's resolved endpoints before
+// Start. An empty list disables leader refresh and forwarding for offline replay.
+func (rpcServer *RpcServer) SetTransactionRPCEndpoints(endpoints []string) {
+	rpcServer.clusterRPCEndpoints = slices.Clone(endpoints)
+}
+
+func (rpcServer *RpcServer) hasLeaderSource() bool {
+	return len(rpcServer.clusterRPCEndpoints) != 0 || rpcServer.clusterNodesFetcher != nil
+}
+
 func (rpcServer *RpcServer) fetchClusterNodes(ctx context.Context) ([]*solanarpc.GetClusterNodesResult, error) {
-	if rpcServer.clusterNodesFetcher != nil {
-		return rpcServer.clusterNodesFetcher(ctx)
-	}
-
 	endpoints := rpcServer.clusterRPCEndpoints
-	if len(endpoints) == 0 {
-		endpoints = configuredSendTransactionRPCEndpoints()
-	}
-	if len(endpoints) == 0 {
-		return nil, fmt.Errorf("no cluster RPC endpoints configured for sendTransaction leader resolution")
-	}
-
-	var lastErr error
-	for _, endpoint := range endpoints {
-		client := solanarpc.New(endpoint)
-		nodes, err := client.GetClusterNodes(ctx)
-		if err == nil {
+	if rpcServer.clusterNodesFetcher != nil {
+		if nodes, err := rpcServer.clusterNodesFetcher(ctx); err == nil {
 			return nodes, nil
 		}
-		lastErr = err
+	} else if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no cluster RPC endpoints configured for sendTransaction leader resolution")
+	} else {
+		for _, endpoint := range endpoints {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			client := solanarpc.NewWithTimeout(endpoint, sendTransactionTPUSendTimeout)
+			nodes, err := client.GetClusterNodes(ctx)
+			_ = client.Close()
+			if err == nil {
+				return nodes, nil
+			}
+		}
 	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("unable to fetch cluster nodes")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return nil, lastErr
+	// Transport errors may contain the provider URL, including credentials.
+	return nil, errors.New("unable to fetch cluster nodes")
 }
 
 func (rpcServer *RpcServer) refreshLeaderTPUCache(ctx context.Context) error {
+	rpcServer.leaderTPURefreshMu.Lock()
+	defer rpcServer.leaderTPURefreshMu.Unlock()
+
+	refreshEvery := rpcServer.clusterNodesRefreshInterval()
+	cooldown := min(15*time.Second, refreshEvery)
+	rpcServer.leaderTPUCacheMu.RLock()
+	updatedAt := rpcServer.leaderTPUCacheUpdatedAt
+	haveCache := len(rpcServer.leaderTPUByIdentity) > 0
+	rpcServer.leaderTPUCacheMu.RUnlock()
+
+	// Deduplicate concurrent callers and suppress tight refresh loops when a
+	// fresh cache has fewer distinct leaders than requested or after a recent
+	// upstream failure.
+	if haveCache && !updatedAt.IsZero() && time.Since(updatedAt) < cooldown {
+		return nil
+	}
+	if !rpcServer.leaderTPUFailedAt.IsZero() && time.Since(rpcServer.leaderTPUFailedAt) < cooldown {
+		if haveCache && !updatedAt.IsZero() && time.Since(updatedAt) < refreshEvery {
+			return nil
+		}
+		return errors.New("cluster nodes refresh cooling down")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	nodes, err := rpcServer.fetchClusterNodes(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			rpcServer.leaderTPUFailedAt = time.Now()
+		}
 		return err
 	}
 
@@ -550,9 +646,11 @@ func (rpcServer *RpcServer) refreshLeaderTPUCache(ctx context.Context) error {
 	}
 
 	if len(leaderTPUs) == 0 {
+		rpcServer.leaderTPUFailedAt = time.Now()
 		return fmt.Errorf("cluster did not advertise any TPU endpoints")
 	}
 
+	rpcServer.leaderTPUFailedAt = time.Time{}
 	rpcServer.leaderTPUCacheMu.Lock()
 	rpcServer.leaderTPUByIdentity = leaderTPUs
 	rpcServer.leaderTPUCacheUpdatedAt = time.Now()
@@ -572,48 +670,40 @@ func parseLeaderTPUEndpoint(raw *string, transport tpuTransport) (tpuEndpoint, b
 		return tpuEndpoint{}, false
 	}
 	addr, err := netip.ParseAddrPort(*raw)
-	if err != nil {
+	if err != nil || addr.Port() == 0 || (!addr.Addr().IsGlobalUnicast() && !addr.Addr().IsLoopback()) {
 		return tpuEndpoint{}, false
 	}
 	return tpuEndpoint{Addr: addr, Transport: transport}, true
 }
 
-func (rpcServer *RpcServer) collectUpcomingLeaderTPUEndpointsFromCache(want int) ([]tpuEndpoint, time.Time) {
+func (rpcServer *RpcServer) collectUpcomingLeaderTPUEndpointsFromCache(want int) ([]tpuEndpoint, time.Time, bool) {
 	rpcServer.leaderTPUCacheMu.RLock()
-	nodeTPUs := make(map[solana.PublicKey]tpuEndpoint, len(rpcServer.leaderTPUByIdentity))
-	for leader, endpoint := range rpcServer.leaderTPUByIdentity {
-		nodeTPUs[leader] = endpoint
-	}
+	// Refresh replaces the whole map. Published maps are never mutated.
+	nodeTPUs := rpcServer.leaderTPUByIdentity
 	updatedAt := rpcServer.leaderTPUCacheUpdatedAt
 	rpcServer.leaderTPUCacheMu.RUnlock()
 
 	currentSlot := global.Slot()
 	targets := make([]tpuEndpoint, 0, want)
-	seenLeaders := make(map[solana.PublicKey]struct{}, want)
-	seenTargets := make(map[tpuEndpoint]struct{}, want)
+	missing := false
 
 	for offset := uint64(0); offset < sendTransactionLeaderLookahead && len(targets) < want; offset++ {
 		leader, ok := global.LeaderForSlot(currentSlot + offset)
 		if !ok {
 			continue
 		}
-		if _, exists := seenLeaders[leader]; exists {
-			continue
-		}
-		seenLeaders[leader] = struct{}{}
-
 		target, ok := nodeTPUs[leader]
 		if !ok {
+			missing = true
 			continue
 		}
-		if _, exists := seenTargets[target]; exists {
+		if slices.Contains(targets, target) {
 			continue
 		}
-		seenTargets[target] = struct{}{}
 		targets = append(targets, target)
 	}
 
-	return targets, updatedAt
+	return targets, updatedAt, missing
 }
 
 func configuredSendTransactionRPCEndpoints() []string {
@@ -632,19 +722,26 @@ func defaultTransactionSender(ctx context.Context, payload []byte, target tpuEnd
 		if len(payload) > legacyTransactionSize {
 			return fmt.Errorf("transaction is %d bytes; UDP TPU supports at most %d bytes", len(payload), legacyTransactionSize)
 		}
-		return defaultUDPPacketSender(payload, target.Addr)
+		return defaultUDPPacketSender(ctx, payload, target.Addr)
 	default:
 		return fmt.Errorf("unsupported TPU transport %q", target.Transport)
 	}
 }
 
-func defaultUDPPacketSender(payload []byte, target netip.AddrPort) error {
+func defaultUDPPacketSender(ctx context.Context, payload []byte, target netip.AddrPort) error {
 	conn, err := net.ListenUDP("udp", nil)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	written, err := conn.WriteToUDPAddrPort(payload, target)
 	if err != nil {
 		return err

@@ -30,14 +30,18 @@ func TestRPCBindAddressLoopbackServesHTTPAndWebSocket(t *testing.T) {
 		require.ErrorIs(t, <-done, http.ErrServerClosed)
 	})
 	url := "http://" + addr.String()
-	call := `{"jsonrpc":"2.0","id":7,"method":"getGenesisHash","params":[]}`
+	call := `{"jsonrpc":"2.0","id":9007199254740993,"method":"getGenesisHash","params":[]}`
 	client := &http.Client{Timeout: 5 * time.Second}
 	response, err := client.Post(url, "application/json", strings.NewReader(call))
 	require.NoError(t, err)
-	var body struct{ Result string }
+	var body struct {
+		Result string
+		ID     uint64
+	}
 	require.NoError(t, json.NewDecoder(response.Body).Decode(&body))
 	require.NoError(t, response.Body.Close())
 	require.Equal(t, hash.String(), body.Result)
+	require.EqualValues(t, 9007199254740993, body.ID)
 
 	conn, err := net.DialTimeout("tcp", addr.String(), 5*time.Second)
 	require.NoError(t, err)
@@ -64,7 +68,9 @@ func TestRPCBindAddressLoopbackServesHTTPAndWebSocket(t *testing.T) {
 	payload := make([]byte, int(header[1]))
 	_, err = io.ReadFull(reader, payload)
 	require.NoError(t, err)
+	body.ID = 0
 	require.NoError(t, json.Unmarshal(payload, &body))
+	require.EqualValues(t, 9007199254740993, body.ID)
 	require.Equal(t, hash.String(), body.Result)
 }
 
@@ -76,6 +82,13 @@ func TestRPCBindAddressRejectsAmbiguousValues(t *testing.T) {
 			require.Nil(t, server)
 		})
 	}
+}
+
+func TestRPCBindAddressRequiresEpochScheduleBeforeListen(t *testing.T) {
+	db := newRPCAccountsDB(t)
+	server, err := NewRpcServerWithBindAddress(db, "127.0.0.1", 0, nil, solana.Hash{1})
+	require.ErrorContains(t, err, "epoch schedule")
+	require.Nil(t, server)
 }
 
 func TestRPCDefaultConstructorKeepsWildcardBinding(t *testing.T) {

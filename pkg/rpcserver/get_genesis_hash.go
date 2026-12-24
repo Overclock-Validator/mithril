@@ -2,7 +2,6 @@ package rpcserver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 
 	"github.com/filecoin-project/go-jsonrpc"
@@ -14,7 +13,7 @@ func (rpcServer *RpcServer) GetGenesisHash(ctx context.Context, p jsonrpc.RawPar
 		return "", err
 	}
 	if len(p) != 0 {
-		params, err := jsonrpc.DecodeParams[[]json.RawMessage](p)
+		params, err := decodeBoundedParams(p, maxNoParamsBytes, 0)
 		if err != nil || len(params) != 0 {
 			return "", &InvalidParamsError{Message: "getGenesisHash does not accept parameters"}
 		}

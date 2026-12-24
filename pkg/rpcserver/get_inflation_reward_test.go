@@ -142,7 +142,7 @@ func TestGetInflationRewardAfterSnapshotBeforeReplay(t *testing.T) {
 func TestInflationRewardNullCommissionJSON(t *testing.T) {
 	encoded, err := json.Marshal(InflationRewardResp{Epoch: 1, EffectiveSlot: 256, Amount: 0, PostBalance: 1_000})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"epoch":1,"effectiveSlot":256,"amount":0,"postBalance":1000,"commission":null}`, string(encoded))
+	require.JSONEq(t, `{"epoch":1,"effectiveSlot":256,"amount":0,"postBalance":1000,"commission":null,"blockRewardAmount":null}`, string(encoded))
 }
 
 func TestGetInflationRewardAddressLimitCompatibility(t *testing.T) {
