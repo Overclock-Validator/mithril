@@ -36,11 +36,13 @@ func unsafePointer(b *byte) unsafe.Pointer { return unsafe.Pointer(b) }
 // newestDataShredSlot is the highest slot of any data shred a receiver in this
 // process has parsed from the network (not from the spool).
 var newestDataShredSlot atomic.Uint64
+var maxShredInsertSlot atomic.Uint64
+var maxRetransmitSlot atomic.Uint64
 
-func noteNewestDataShredSlot(slot uint64) {
+func noteMaxSlot(counter *atomic.Uint64, slot uint64) {
 	for {
-		cur := newestDataShredSlot.Load()
-		if slot <= cur || newestDataShredSlot.CompareAndSwap(cur, slot) {
+		cur := counter.Load()
+		if slot <= cur || counter.CompareAndSwap(cur, slot) {
 			return
 		}
 	}
@@ -49,3 +51,9 @@ func noteNewestDataShredSlot(slot uint64) {
 // NewestDataShredSlot returns the highest data shred slot received from the
 // network by this process, zero before any.
 func NewestDataShredSlot() uint64 { return newestDataShredSlot.Load() }
+
+// MaxShredInsertSlot tracks verified shreds admitted to the assembler or spool.
+func MaxShredInsertSlot() uint64 { return maxShredInsertSlot.Load() }
+
+// MaxRetransmitSlot tracks shreds handled by a retransmit worker, even at a leaf.
+func MaxRetransmitSlot() uint64 { return maxRetransmitSlot.Load() }

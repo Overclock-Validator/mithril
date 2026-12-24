@@ -321,14 +321,15 @@ func (bs *BlockSource) runTurbineStream() {
 			gossipClient = bs.gossipClient
 		} else if bs.turbineGossipEntrypoint != "" {
 			gossipCfg := gossipclient.Config{
-				Entrypoint:    bs.turbineGossipEntrypoint,
-				BindAddr:      bs.turbineGossipBindAddr,
-				TVUAddr:       bs.turbineBindAddr,
-				AlpenglowAddr: bs.turbineAlpenglowAddr,
-				AdvertisedIP:  bs.turbineAdvertisedIP,
-				ShredVersion:  bs.turbineShredVersion,
-				Identity:      bs.turbineIdentity,
-				Name:          gossipclient.ClientName,
+				BindPublicContacts: bs.bindPublicContacts,
+				Entrypoint:         bs.turbineGossipEntrypoint,
+				BindAddr:           bs.turbineGossipBindAddr,
+				TVUAddr:            bs.turbineBindAddr,
+				AlpenglowAddr:      bs.turbineAlpenglowAddr,
+				AdvertisedIP:       bs.turbineAdvertisedIP,
+				ShredVersion:       bs.turbineShredVersion,
+				Identity:           bs.turbineIdentity,
+				Name:               gossipclient.ClientName,
 			}
 			client, err := gossipclient.NewClient(gossipCfg)
 			if err != nil {
@@ -352,6 +353,7 @@ func (bs *BlockSource) runTurbineStream() {
 		receiver.SetShredVersion(bs.turbineShredVersion)
 		receiver.SetShredFeatures(bs.shredFeaturesAt)
 		receiver.SetFirstShredSink(bs.alpenglowFirstShredSink)
+		receiver.SetReceiptSink(bs.turbineReceiptSink)
 		if bs.shredSpoolDir != "" {
 			if spool, serr := turbine.OpenShredSpool(bs.shredSpoolDir, shredSpoolMaxBytes); serr != nil {
 				mlog.Log.Warnf("shred spool disabled (%s): %v", bs.shredSpoolDir, serr)
@@ -489,6 +491,9 @@ func (bs *BlockSource) runTurbineStream() {
 					streamErr = <-streamDone
 					streamDoneConsumed = true
 					break streamLoop
+				}
+				if bs.turbineCompletedSink != nil && blk.ShredFullNanos > 0 {
+					bs.turbineCompletedSink(blk.Slot, blk.ShredFullNanos)
 				}
 				keepRunning := bs.ingestLiveShredBlock(blk)
 				receiver.AcknowledgeBlockDelivery(blk.Slot)

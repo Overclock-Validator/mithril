@@ -247,7 +247,6 @@ func TestShredSpoolCloseFlushesBufferedTailsForNextOpener(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	first.Append(700, []byte("buffered-tail"))
-	first.MarkComplete(700, 3, 4)
 
 	// Premise: the record is still in the bufio buffer — the on-disk file
 	// exists but is empty, which is exactly what a second opener would
@@ -260,6 +259,7 @@ func TestShredSpoolCloseFlushesBufferedTailsForNextOpener(t *testing.T) {
 		t.Fatalf("premise broken: tail already flushed (size %d)", info.Size())
 	}
 
+	first.MarkComplete(700, 3, 4)
 	first.Close()
 	first.Append(700, []byte("after-close"))
 

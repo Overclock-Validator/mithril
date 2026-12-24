@@ -86,6 +86,7 @@ type UDPReceiver struct {
 
 	firstShredMu    sync.Mutex
 	firstShredSink  func(slot uint64)
+	receiptSink     func(*block.Block)
 	firstShredSeen  map[uint64]struct{}
 	firstShredOrder []uint64
 }
@@ -186,6 +187,12 @@ func (r *UDPReceiver) SetRetransmit(cfg RetransmitConfig) error {
 
 func (r *UDPReceiver) SetLeaderForSlot(fn LeaderForSlotFunc) {
 	r.leaderForSlot = fn
+}
+
+// SetReceiptSink observes network completions, including repair, before
+// delivery to replay. Set it before Run. The block is borrowed, not retained.
+func (r *UDPReceiver) SetReceiptSink(fn func(*block.Block)) {
+	r.receiptSink = fn
 }
 
 // SetFirstShredSink registers the Votor early-crashed-leader signal. The sink
@@ -905,7 +912,7 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 				break
 			}
 		}
-		noteNewestDataShredSlot(shred.Slot)
+		noteMaxSlot(&newestDataShredSlot, shred.Slot)
 	case ShredTypeCode:
 		r.codingShreds.Add(1)
 	}
@@ -968,6 +975,9 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 		// included — a later slot reset re-hydrates from disk instead of
 		// re-fetching over the wire.
 		spooled := r.spool.AppendShred(shred, packet)
+		if spooled && authenticatedRoot != nil {
+			noteMaxSlot(&maxShredInsertSlot, shred.Slot)
+		}
 		if r.skipAssemblyForSpool(shred.Slot) {
 			r.slotResetMu.RUnlock()
 			// Far-future slot during catchup: on disk is enough. The
@@ -1063,6 +1073,8 @@ func (r *UDPReceiver) handleCompletionResult(ctx context.Context, result slotCom
 	}
 	if result.hydrated {
 		r.hydratedFromDisk.Add(1)
+	} else if r.receiptSink != nil {
+		r.receiptSink(result.block)
 	}
 	var emitted bool
 	if result.pending {

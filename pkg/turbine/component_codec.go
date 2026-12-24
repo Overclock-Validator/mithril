@@ -230,7 +230,7 @@ func unmarshalBlockMarkerV1(data []byte) (*BlockMarker, error) {
 		}
 		return &BlockMarker{Kind: kind, UpdateParent: update}, nil
 	case MarkerGenesisCertificate:
-		cert, err := unmarshalGenesisCert(inner)
+		cert, err := UnmarshalGenesisCert(inner)
 		if err != nil {
 			return nil, err
 		}
@@ -347,7 +347,9 @@ func marshalGenesisCert(cert GenesisCertMarker) ([]byte, error) {
 	return out, nil
 }
 
-func unmarshalGenesisCert(data []byte) (*GenesisCertMarker, error) {
+// UnmarshalGenesisCert decodes the untagged certificate stored in a migration
+// marker or the genesis certificate account.
+func UnmarshalGenesisCert(data []byte) (*GenesisCertMarker, error) {
 	if len(data) < 8+32+192+8 {
 		return nil, fmt.Errorf("%w: short genesis cert", ErrInvalidBlockComponent)
 	}

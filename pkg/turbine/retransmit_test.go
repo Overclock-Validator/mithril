@@ -164,6 +164,8 @@ func TestRetransmitTreeCoversClusterAndParentsAgree(t *testing.T) {
 }
 
 func TestRetransmitterVerifiesParentResignsAndDeduplicates(t *testing.T) {
+	previous := maxRetransmitSlot.Swap(0)
+	t.Cleanup(func() { maxRetransmitSlot.Store(previous) })
 	leaderPub, leaderKey := testIdentity(t)
 	const identityCount = dataPlaneFanout + 5
 	identities := make(map[solana.PublicKey]ed25519.PrivateKey)
@@ -242,6 +244,7 @@ func TestRetransmitterVerifiesParentResignsAndDeduplicates(t *testing.T) {
 		t.Fatal("timed out waiting for retransmit")
 	}
 	sent := sender.packets()
+	require.Equal(t, shred.Slot, MaxRetransmitSlot())
 	require.Len(t, sent, 1)
 	require.NotEmpty(t, sent[0].peers)
 	forwarded, err := ParseShred(sent[0].packet)
@@ -440,6 +443,9 @@ func TestReceiverRejectsWrongShredVersion(t *testing.T) {
 }
 
 func TestReceiverNeverRetransmitsDedicatedRepairSocketPackets(t *testing.T) {
+	previous := maxShredInsertSlot.Swap(0)
+	t.Cleanup(func() { maxShredInsertSlot.Store(previous) })
+	before := MaxRetransmitSlot()
 	leaderPub, leaderKey := testIdentity(t)
 	gen := ShredGenerator{Slot: 93, ParentSlot: 92, Version: 7}
 	packets, _, _, _, err := gen.MakeShredsFromData(solana.PrivateKey(leaderKey), []byte("repair payload"), false, solana.Hash{4}, 0, 0)
@@ -458,6 +464,16 @@ func TestReceiverNeverRetransmitsDedicatedRepairSocketPackets(t *testing.T) {
 	require.Equal(t, uint64(1), stats.Retransmit.RepairShreds)
 	require.Equal(t, uint64(0), stats.Retransmit.Submitted)
 	require.Equal(t, uint64(0), stats.Retransmit.QueueDrops)
+	require.Equal(t, gen.Slot, MaxShredInsertSlot())
+	require.Equal(t, before, MaxRetransmitSlot())
+
+	// A newer packet with the wrong leader signature is not an insertion.
+	bad := append([]byte(nil), packets[0]...)
+	bad[shredSlotOffset]++
+	require.True(t, receiver.processPacket(t.Context(), nil, bad, nil, false))
+	require.EqualValues(t, 1, receiver.signatureErrors.Load())
+	require.Equal(t, gen.Slot, MaxShredInsertSlot())
+	require.Equal(t, before, MaxRetransmitSlot())
 }
 
 func TestRetransmitterSignatureOffsetForDataAndCodingShreds(t *testing.T) {

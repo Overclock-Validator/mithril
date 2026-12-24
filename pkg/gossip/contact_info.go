@@ -29,6 +29,8 @@ const (
 
 	socketTagGossip          = 0
 	socketTagServeRepairQuic = 1
+	socketTagRPC             = 2
+	socketTagPubSub          = 3
 	socketTagServeRepair     = 4
 	socketTagTPU             = 5
 	socketTagTPUForwards     = 6
@@ -104,7 +106,9 @@ type contactEndpoint struct {
 type contactRecord struct {
 	Pubkey          Pubkey
 	Wallclock       uint64
+	Outset          uint64
 	ShredVer        uint16
+	Version         Version
 	GossipAddr      contactEndpoint
 	ServeRepairAddr contactEndpoint
 	TVUAddr         contactEndpoint
@@ -519,13 +523,13 @@ func decodeContactRecord(d *decoder) (contactRecord, error) {
 	if record.Wallclock, err = d.varint(10); err != nil {
 		return contactRecord{}, err
 	}
-	if _, err := d.u64(); err != nil {
+	if record.Outset, err = d.u64(); err != nil {
 		return contactRecord{}, err
 	}
 	if record.ShredVer, err = d.u16(); err != nil {
 		return contactRecord{}, err
 	}
-	if _, err = decodeVersion(d); err != nil {
+	if record.Version, err = decodeVersion(d); err != nil {
 		return contactRecord{}, err
 	}
 

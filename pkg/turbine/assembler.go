@@ -369,6 +369,9 @@ func (a *SlotAssembler) addShredFromWithRoot(shred *Shred, fromRepair bool, root
 		state.noteError(err)
 		return nil, err
 	}
+	if root != nil {
+		noteMaxSlot(&maxShredInsertSlot, shred.Slot)
+	}
 	source := entryShredSource{Path: "non_repair", FEC: shred.FECSetIndex, TriggerIndex: shred.Index, TriggerCoding: shred.Type == ShredTypeCode, TriggerRepair: fromRepair, AdmissionEntered: admissionEntered}
 	if fromRepair {
 		source.Path = "repair"

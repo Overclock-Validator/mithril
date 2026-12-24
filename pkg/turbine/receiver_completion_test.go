@@ -12,6 +12,8 @@ import (
 func TestReceiverFinalShredReturnsBeforeCompletionWorkFinishes(t *testing.T) {
 	packets := fixtures.DataShreds(t, "mainnet", 102815960)
 	receiver := NewUDPReceiver("127.0.0.1:0")
+	var receipts []uint64
+	receiver.SetReceiptSink(func(b *block.Block) { receipts = append(receipts, b.Slot) })
 	started := make(chan struct{})
 	release := make(chan struct{})
 	receiver.assembler.verifyTransactions = func(context.Context, *block.Block) error {
@@ -72,6 +74,16 @@ func TestReceiverFinalShredReturnsBeforeCompletionWorkFinishes(t *testing.T) {
 			t.Fatalf("emitted block = %+v", blk)
 		}
 		receiver.AcknowledgeBlockDelivery(blk.Slot)
+		if len(receipts) != 1 || receipts[0] != blk.Slot {
+			t.Fatalf("expected a single network receipt, got %v", receipts)
+		}
+		if !receiver.handleCompletionResult(ctx, slotCompletionResult{block: blk, hydrated: true}) {
+			t.Fatal("disk hydration stopped the receiver")
+		}
+		receiver.AcknowledgeBlockDelivery((<-receiver.Blocks()).Slot)
+		if len(receipts) != 1 {
+			t.Fatal("disk hydration emitted a network receipt")
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("verified block was not emitted")
 	}

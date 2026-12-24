@@ -491,6 +491,7 @@ func (r *Retransmitter) verifyParentSignature(shred *Shred, leader solana.Public
 
 func (r *Retransmitter) send(work retransmitWork, sender packetBatchSender, scratch []*net.UDPAddr) {
 	defer r.releasePacket(work.storage)
+	noteMaxSlot(&maxRetransmitSlot, work.shred.Slot)
 	// Clear even the unused tail after selection: worker scratch must not pin
 	// old snapshot addresses after a topology refresh or a no-peer/error path.
 	defer clear(scratch[:cap(scratch)])

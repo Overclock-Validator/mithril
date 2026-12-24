@@ -3,6 +3,7 @@ package turbine
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -53,6 +54,14 @@ type ShredSpool struct {
 	// archiveDir, when set, receives slot files the retention floor drops
 	// instead of their being deleted (SetArchive).
 	archiveDir string
+	// archiveKeep, when non-zero, bounds the archive: a slot file is deleted
+	// once a slot more than archiveKeep slots above it is archived
+	// (SetArchiveRetention). archived holds the archived slots, ascending.
+	archiveKeep uint64
+	archived    []uint64
+	// compactor, when set, takes the slots leaving the bounded archive
+	// instead of their being deleted (SetArchiveCompactor).
+	compactor *BlockCompactor
 }
 
 // SpoolSlotMeta records a slot proven FULLY assembled: every data shred
@@ -205,6 +214,11 @@ func (s *ShredSpool) MarkComplete(slot uint64, lastIndex uint32, shreds uint32) 
 	if s.closed || slot < s.floor || shreds == 0 {
 		return
 	}
+	// RPC queries read the slot's file while this spool still holds it open.
+	// Flushed on its own goroutine: the caller is about to deliver the block.
+	if sf := s.open[slot]; sf != nil && sf.w.Buffered() > 0 {
+		go s.flushSlot(slot)
+	}
 	if _, done := s.complete[slot]; done {
 		return
 	}
@@ -212,6 +226,14 @@ func (s *ShredSpool) MarkComplete(slot uint64, lastIndex uint32, shreds uint32) 
 	s.complete[slot] = meta
 	if s.journal != nil && !s.journal.tryComplete(slot, meta) {
 		s.journalOverflow = true
+	}
+}
+
+func (s *ShredSpool) flushSlot(slot uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sf := s.open[slot]; sf != nil {
+		_ = sf.w.Flush()
 	}
 }
 
@@ -327,6 +349,13 @@ func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
 			}
 		}
 	}
+	// Records reach the file whole, so a reader of the open file never meets
+	// one the buffer split.
+	if sf.w.Buffered() > 0 && sf.w.Available() < spoolRecordHeaderSize+len(packet) {
+		if err := sf.w.Flush(); err != nil {
+			return false
+		}
+	}
 	var hdr [spoolRecordHeaderSize]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(packet)))
 	binary.LittleEndian.PutUint32(hdr[4:], crc32.ChecksumIEEE(packet))
@@ -412,6 +441,8 @@ func (s *ShredSpool) removeSlotLocked(slot uint64, archive bool) bool {
 		if err := moveFile(s.pathFor(slot), filepath.Join(s.archiveDir, SpoolFileName(slot))); err != nil {
 			mlog.Log.Warnf("shred spool: archiving slot %d failed, deleting it: %v", slot, err)
 			_ = os.Remove(s.pathFor(slot))
+		} else if s.archiveKeep > 0 {
+			s.pruneArchiveLocked(slot)
 		}
 	} else {
 		_ = os.Remove(s.pathFor(slot))
@@ -597,6 +628,10 @@ func ReadSpoolFile(path string) ([][]byte, error) {
 	return packets, nil
 }
 
+// ErrCorruptSpool reports an incomplete, unflushed, or malformed spool/compact
+// block file that cannot supply a replayable block.
+var ErrCorruptSpool = errors.New("corrupt shred spool")
+
 // ReadSpoolFileIntact reads one spooled slot file without opening the spool,
 // keeping every intact record. A torn or corrupt tail, as a node stopped
 // mid-append leaves, is skipped and reported by torn.
@@ -606,7 +641,7 @@ func ReadSpoolFileIntact(path string) (packets [][]byte, torn bool, err error) {
 		return nil, false, err
 	}
 	if len(data) < len(spoolFileMagic) || string(data[:len(spoolFileMagic)]) != string(spoolFileMagic[:]) {
-		return nil, false, fmt.Errorf("%s: not a shred spool file", path)
+		return nil, false, fmt.Errorf("%s: %w: not a shred spool file", path, ErrCorruptSpool)
 	}
 	packets, validEnd := parseSpoolRecords(data)
 	return packets, validEnd != len(data), nil
@@ -731,18 +766,178 @@ func (s *ShredSpool) SetArchive(dir string) error {
 	return nil
 }
 
+// SetArchiveRetention is SetArchive with a bound: the archive keeps the slots
+// within keep slots of the newest one archived and deletes older files, those
+// left by an earlier run included. It is the node's store of recent blocks
+// for RPC queries about past slots (storage.block_retention_slots).
+func (s *ShredSpool) SetArchiveRetention(dir string, keep uint64) error {
+	if keep == 0 {
+		return fmt.Errorf("block retention of 0 slots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var held []uint64
+	for _, entry := range entries {
+		if slot, ok := spoolSlotFromName(entry.Name()); ok {
+			held = append(held, slot)
+		}
+	}
+	sort.Slice(held, func(i, j int) bool { return held[i] < held[j] })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.archiveDir, s.archiveKeep, s.archived = dir, keep, held
+	return nil
+}
+
+// pruneArchiveLocked records slot as archived and deletes the archived files
+// more than archiveKeep slots below the newest.
+func (s *ShredSpool) pruneArchiveLocked(slot uint64) {
+	at := sort.Search(len(s.archived), func(i int) bool { return s.archived[i] >= slot })
+	if at == len(s.archived) || s.archived[at] != slot {
+		s.archived = append(s.archived, 0)
+		copy(s.archived[at+1:], s.archived[at:])
+		s.archived[at] = slot
+	}
+	newest := s.archived[len(s.archived)-1]
+	drop := 0
+	for drop < len(s.archived) && newest-s.archived[drop] > s.archiveKeep {
+		if !s.compactor.Offer(s.archived[drop]) {
+			_ = os.Remove(filepath.Join(s.archiveDir, SpoolFileName(s.archived[drop])))
+		}
+		drop++
+	}
+	s.archived = s.archived[drop:]
+}
+
+// SetArchiveCompactor makes the slots leaving the bounded archive go to c
+// rather than be deleted.
+func (s *ShredSpool) SetArchiveCompactor(c *BlockCompactor) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.compactor = c
+}
+
+var blockRetention struct {
+	mu   sync.Mutex
+	dir  string
+	keep uint64
+
+	compactDir string
+	compactMax int64
+	compactor  *BlockCompactor
+	compactErr error
+	started    bool
+}
+
+// SetBlockArchive adds a compact tier behind the kept raw blocks of
+// SetBlockRetention: slots leaving the raw window are kept in dir as data
+// shreds only, compressed, up to maxBytes in all. Call it before block
+// streaming starts.
+func SetBlockArchive(dir string, maxBytes int64) {
+	blockRetention.mu.Lock()
+	blockRetention.compactDir, blockRetention.compactMax = dir, maxBytes
+	blockRetention.compactErr = nil
+	blockRetention.mu.Unlock()
+}
+
+// BlockArchiveDir is the compact block directory of this process, or empty.
+// With ShredArchiveEnv set nothing is compacted.
+func BlockArchiveDir() string {
+	blockRetention.mu.Lock()
+	dir, keep, compactDir, compactMax := blockRetention.dir, blockRetention.keep, blockRetention.compactDir, blockRetention.compactMax
+	blockRetention.mu.Unlock()
+	if os.Getenv(ShredArchiveEnv) != "" || dir == "" || keep == 0 || compactMax <= 0 {
+		return ""
+	}
+	return compactDir
+}
+
+// blockCompactor returns the process's one compactor, started on first use.
+func blockCompactor() (*BlockCompactor, error) {
+	if os.Getenv(ShredArchiveEnv) != "" {
+		return nil, nil
+	}
+	blockRetention.mu.Lock()
+	defer blockRetention.mu.Unlock()
+	if blockRetention.dir == "" || blockRetention.keep == 0 || blockRetention.compactMax <= 0 || blockRetention.compactDir == "" {
+		return nil, nil
+	}
+	if !blockRetention.started {
+		blockRetention.started = true
+		blockRetention.compactor, blockRetention.compactErr = StartBlockCompactor(blockRetention.dir, blockRetention.compactDir, blockRetention.compactMax)
+	}
+	return blockRetention.compactor, blockRetention.compactErr
+}
+
+// CloseBlockArchive stops the process-wide block compactor and waits for any
+// in-flight slot to finish.
+func CloseBlockArchive() {
+	blockRetention.mu.Lock()
+	c := blockRetention.compactor
+	blockRetention.compactor = nil
+	blockRetention.compactErr = nil
+	blockRetention.started = false
+	blockRetention.mu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+}
+
+// SetBlockRetention makes every shred spool this process opens afterwards
+// keep the last keep slots it drops in dir (SetArchiveRetention). Call it
+// before block streaming starts. ShredArchiveEnv, when set, wins: it keeps
+// everything.
+func SetBlockRetention(dir string, keep uint64) {
+	blockRetention.mu.Lock()
+	blockRetention.dir, blockRetention.keep = dir, keep
+	blockRetention.compactErr = nil
+	blockRetention.mu.Unlock()
+}
+
+// BlockRetentionDir is the directory past blocks are kept in for this
+// process: the one ShredArchiveEnv names, else the one SetBlockRetention set,
+// else empty.
+func BlockRetentionDir() string {
+	if dir := os.Getenv(ShredArchiveEnv); dir != "" {
+		return dir
+	}
+	blockRetention.mu.Lock()
+	dir := blockRetention.dir
+	blockRetention.mu.Unlock()
+	return dir
+}
+
 // ShredArchiveEnv names the environment variable that turns on SetArchive for
 // a node's shred spool.
 const ShredArchiveEnv = "MITHRIL_SHRED_ARCHIVE_DIR"
 
 // ArchiveFromEnv calls SetArchive with the directory ShredArchiveEnv names,
-// if any, and reports the directory it set.
+// or failing that SetArchiveRetention with what SetBlockRetention set, and
+// reports the directory it set, if any.
 func ArchiveFromEnv(s *ShredSpool) (string, error) {
-	dir := os.Getenv(ShredArchiveEnv)
-	if dir == "" || s == nil {
+	if s == nil {
 		return "", nil
 	}
-	return dir, s.SetArchive(dir)
+	if dir := os.Getenv(ShredArchiveEnv); dir != "" {
+		return dir, s.SetArchive(dir)
+	}
+	blockRetention.mu.Lock()
+	dir, keep, compactDir := blockRetention.dir, blockRetention.keep, blockRetention.compactDir
+	blockRetention.mu.Unlock()
+	if dir != "" && keep > 0 {
+		compactor, err := blockCompactor()
+		if err != nil {
+			return compactDir, err
+		}
+		s.SetArchiveCompactor(compactor)
+		return dir, s.SetArchiveRetention(dir, keep)
+	}
+	return "", nil
 }
 
 // moveFile renames src to dst, copying across filesystems. An existing dst

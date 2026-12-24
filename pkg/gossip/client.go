@@ -39,6 +39,9 @@ type Config struct {
 	PingInterval      time.Duration
 	EntrypointTimeout time.Duration
 	Name              string
+	// BindPublicContacts optionally exposes signed public peers for one Run.
+	// Its return value detaches that view when the receive loop stops.
+	BindPublicContacts func(*PublicContacts) func()
 }
 
 type Client struct {
@@ -302,9 +305,14 @@ func (c *Client) Run(ctx context.Context) error {
 		_ = conn.Close()
 	}()
 
+	var contacts *PublicContacts
+	if bind := c.cfg.BindPublicContacts; bind != nil {
+		contacts = new(PublicContacts)
+		defer bind(contacts)()
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- c.recvLoop(ctx, conn)
+		errCh <- c.recvLoop(ctx, conn, contacts)
 	}()
 
 	if err := c.pushContact(conn); err != nil {
@@ -695,7 +703,7 @@ func (c *Client) sendPong(conn *net.UDPConn, ping Ping, addr *net.UDPAddr) error
 	return nil
 }
 
-func (c *Client) recvLoop(ctx context.Context, conn *net.UDPConn) error {
+func (c *Client) recvLoop(ctx context.Context, conn *net.UDPConn, contacts *PublicContacts) error {
 	buf := make([]byte, packetDataSize)
 	for {
 		n, addr, err := conn.ReadFromUDP(buf)
@@ -707,17 +715,20 @@ func (c *Client) recvLoop(ctx context.Context, conn *net.UDPConn) error {
 		}
 		c.rxPackets.Add(1)
 		c.lastRxUnix.Store(time.Now().Unix())
-		if err := c.handlePacket(conn, buf[:n], addr); err != nil {
+		if err := c.handlePacket(conn, buf[:n], addr, contacts); err != nil {
 			c.rxDecodeErrors.Add(1)
 			continue
 		}
 	}
 }
 
-func (c *Client) handlePacket(conn *net.UDPConn, packet []byte, from *net.UDPAddr) error {
+func (c *Client) handlePacket(conn *net.UDPConn, packet []byte, from *net.UDPAddr, contacts *PublicContacts) error {
 	shredVersion := c.ShredVersion()
 	decoded, err := decodePacketWithContactHandler(packet, func(record contactRecord) {
 		c.handleContactRecord(record, shredVersion)
+		if contacts != nil && record.ShredVer == shredVersion && record.Pubkey != c.Pubkey() {
+			contacts.observe(record, time.Now())
+		}
 	})
 	if err != nil {
 		return err

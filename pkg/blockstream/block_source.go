@@ -63,6 +63,7 @@ type BlockSourceOpts struct {
 	TurbineShredReceivers       []*net.UDPAddr
 	LocalLeaderForSlot          func(slot uint64) bool
 	GossipClient                *gossip.Client
+	BindPublicContacts          func(*gossip.PublicContacts) func()
 	AlpenglowDecisionSource     func(anchorSlot uint64) (alpenglow.ChainDecision, bool)
 	AlpenglowCandidateBlockSink func(alpenglow.ReplayBlockObservation)
 	AlpenglowInvalidBlockSink   func(alpenglow.BlockID, string) error
@@ -71,6 +72,8 @@ type BlockSourceOpts struct {
 	// again at the consensus boundary before observing or executing the block.
 	AlpenglowCandidateValidator func(*b.Block) error
 	AlpenglowFirstShredSink     func(slot uint64)
+	TurbineCompletedSink        func(slot uint64, fullNanos int64)
+	TurbineReceiptSink          func(*b.Block)
 	// Cert-driven repair feed: certified-but-unobserved blocks the repair loop
 	// steers turbine toward, and the skip oracle that cancels shred state for
 	// certificate-skipped slots.
@@ -343,16 +346,18 @@ type BlockSource struct {
 	maxInflight int
 
 	// Tip tracking
-	confirmedTip      atomic.Uint64
-	processedTip      atomic.Uint64 // Processed commitment tip (super tip)
-	tipAtSlot         atomic.Uint64 // What slot we had executed when tip was measured
-	durableSpoolRoot  uint64        // guarded by alpenglowMu
-	lastExecutedSlot  atomic.Uint64 // Replay's consumed frontier, including skips (set by SetLastExecutedSlot)
-	tipSafetyMargin   uint64
-	tipPollInterval   time.Duration
-	lastTipUpdate     atomic.Int64  // Unix timestamp of last successful tip poll
-	tipPollFailures   atomic.Uint64 // Consecutive tip poll failures
-	totalTipPollFails atomic.Uint64 // Total tip poll failures (for stats)
+	confirmedTip          atomic.Uint64
+	observedConfirmedTip  atomic.Uint64 // Latest confirmed slot returned by a configured RPC
+	processedTip          atomic.Uint64 // Processed commitment tip (super tip)
+	tipAtSlot             atomic.Uint64 // What slot we had executed when tip was measured
+	durableSpoolRoot      uint64        // guarded by alpenglowMu
+	lastExecutedSlot      atomic.Uint64 // Replay's consumed frontier, including skips (set by SetLastExecutedSlot)
+	tipSafetyMargin       uint64
+	tipPollInterval       time.Duration
+	lastTipUpdate         atomic.Int64  // Unix timestamp of last tip update (poll or fetched block)
+	lastObservedTipUpdate atomic.Int64  // Unix timestamp of last successful confirmed-tip RPC poll
+	tipPollFailures       atomic.Uint64 // Consecutive tip poll failures
+	totalTipPollFails     atomic.Uint64 // Total tip poll failures (for stats)
 
 	// Reorder buffer
 	reorderMu     sync.Mutex
@@ -453,6 +458,7 @@ type BlockSource struct {
 	localLeaderForSlot           func(slot uint64) bool
 	localBlocks                  <-chan *b.Block
 	gossipClient                 *gossip.Client
+	bindPublicContacts           func(*gossip.PublicContacts) func()
 	liveStreamStarted            atomic.Bool
 	liveStreamConnected          atomic.Bool
 	liveLastStreamSlot           atomic.Uint64
@@ -522,6 +528,8 @@ type BlockSource struct {
 	alpenglowCandidateValidator func(*b.Block) error
 	alpenglowInvalidBlockSink   func(alpenglow.BlockID, string) error
 	alpenglowFirstShredSink     func(slot uint64)
+	turbineCompletedSink        func(slot uint64, fullNanos int64)
+	turbineReceiptSink          func(*b.Block)
 	alpenglowWantedBlocksFn     func(afterSlot uint64, max int) []alpenglow.WantedBlock
 	alpenglowSkipCertifiedFn    func(slot uint64) bool
 	alpenglowFooterCertSink     func(raw []byte)
@@ -824,11 +832,14 @@ func NewBlockSource(opts *BlockSourceOpts) *BlockSource {
 		localLeaderForSlot:             opts.LocalLeaderForSlot,
 		localBlocks:                    opts.LocalBlocks,
 		gossipClient:                   opts.GossipClient,
+		bindPublicContacts:             opts.BindPublicContacts,
 		alpenglowDecisionSource:        opts.AlpenglowDecisionSource,
 		alpenglowCandidateBlockSink:    opts.AlpenglowCandidateBlockSink,
 		alpenglowCandidateValidator:    opts.AlpenglowCandidateValidator,
 		alpenglowInvalidBlockSink:      opts.AlpenglowInvalidBlockSink,
 		alpenglowFirstShredSink:        opts.AlpenglowFirstShredSink,
+		turbineCompletedSink:           opts.TurbineCompletedSink,
+		turbineReceiptSink:             opts.TurbineReceiptSink,
 		alpenglowFooterCertSink:        opts.AlpenglowFooterCertSink,
 		alpenglowWantedBlocksFn:        opts.AlpenglowWantedBlocks,
 		alpenglowSkipCertifiedFn:       opts.AlpenglowSkipCertified,
@@ -2537,10 +2548,19 @@ func (bs *BlockSource) NotifyBlockStart(slot uint64) {
 // This allows accurate distance calculation: tip - tipAtSlot is precise at measurement time.
 func (bs *BlockSource) updateTipSnapshot(confirmedTip uint64) {
 	slotAtTip := bs.lastExecutedSlot.Load()
+	now := time.Now().Unix()
 
 	bs.confirmedTip.Store(confirmedTip)
 	bs.tipAtSlot.Store(slotAtTip)
-	bs.lastTipUpdate.Store(time.Now().Unix())
+	bs.lastTipUpdate.Store(now)
+	bs.observedConfirmedTip.Store(confirmedTip)
+	bs.lastObservedTipUpdate.Store(now)
+}
+
+// HealthSlot returns a recently observed network tip, not a replay-derived estimate.
+func (bs *BlockSource) HealthSlot() (uint64, bool) {
+	updated := bs.lastObservedTipUpdate.Load()
+	return bs.observedConfirmedTip.Load(), updated > 0 && time.Since(time.Unix(updated, 0)) <= max(30*time.Second, 2*bs.tipPollInterval)
 }
 
 // RefreshTipsForSummary triggers an async refresh of both confirmed and processed tips.
@@ -2587,9 +2607,12 @@ func (bs *BlockSource) RefreshTipsForSummary() {
 
 		// Store results
 		if maxConfirmed > 0 {
+			now := time.Now().Unix()
 			bs.confirmedTip.Store(maxConfirmed)
 			bs.tipAtSlot.Store(slotAtTip)
-			bs.lastTipUpdate.Store(time.Now().Unix())
+			bs.lastTipUpdate.Store(now)
+			bs.observedConfirmedTip.Store(maxConfirmed)
+			bs.lastObservedTipUpdate.Store(now)
 			bs.tipPollFailures.Store(0)
 		}
 		if maxProcessed > 0 {
