@@ -47,7 +47,7 @@ func TestEpochRewardsCountsUnpayableCommissionWithoutCapitalizingIt(t *testing.T
 			require.Equal(t, uint64(18), capitalizingEpochRewards(deposited, calculated.TotalStakerRewards),
 				"unpaid commissions must not inflate the next epoch's capitalization")
 
-			require.NoError(t, replaceInflationRewardRecords(block, updated, parents, rpc.RewardTypeVoting, nil))
+			require.NoError(t, replaceInflationRewardRecords(block, updated, parents, rpc.RewardTypeVoting, nil, nil))
 			require.Len(t, block.Rewards, 1, "unpaid commissions must not produce a payment record")
 			require.Equal(t, paidKey, block.Rewards[0].Pubkey)
 			require.Equal(t, int64(7), block.Rewards[0].Lamports)

@@ -565,7 +565,7 @@ func tryApplyPrecomputedVoteAccountUpdates(
 	fuseLtHash bool,
 	updateVoteAccount func(solana.PublicKey, *uint64, int, *lthash.AccountHasher, *lthash.LtHash) (*creditedVoteAccount, error),
 ) (uint64, int, bool, error, bool) {
-	if !slotCtx.Replay || !voteRewardPrecomputeEnabled || u.versions == nil {
+	if !slotCtx.Replay || slotCtx.PrivateReplay || !voteRewardPrecomputeEnabled || u.versions == nil {
 		return 0, 0, false, nil, false
 	}
 	tail, ok := slotCtx.UnrootedRead.(*unrootedTail)

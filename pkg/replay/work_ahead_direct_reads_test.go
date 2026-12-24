@@ -53,8 +53,9 @@ var directStateReads = map[string]string{
 	"sealevel/blockhash_nonce.go MaybeAdvanceNonceAccountForFailedTx GetAccountFromAccountsDb":       "1 commit",
 	"sealevel/bpf_loader.go BpfLoaderProgramExecute GetAccountFromAccountsDb":                        "1 parent",
 	"sealevel/bpf_loader.go BpfLoaderProgramExecute getProgramAccountSource":                         "2 parent",
-	"sealevel/bpf_loader.go UpgradeableLoaderClose AccountsDb.RemoveProgramFromCache":                "1 publish",
+	"sealevel/bpf_loader.go removeProgramFromCache AccountsDb.RemoveProgramFromCache":                "1 publish",
 	"sealevel/bpf_loader.go addProgramToCache AccountsDb.AddProgramToCache":                          "1 publish",
+	"sealevel/bpf_loader.go addProgramToCache AccountsDb.AddProgramToCacheIfAbsent":                  "1 publish",
 	"sealevel/bpf_loader.go executeProgramFromSource AccountsDb.MaybeGetProgramFromCache":            "1 cache",
 	"sealevel/execution_ctx.go GetAccountDataLenFromAccountsDb GetAccountFromAccountsDb":             "1 parent",
 	"sealevel/execution_ctx.go GetAccountFromAccountsDb AccountsDb.GetAccount":                       "1 parent",
@@ -65,8 +66,6 @@ var directStateReads = map[string]string{
 	"sealevel/execution_ctx.go getAccountFromAccountsDbReadOnly getProgramAccountSource":             "1 parent",
 	"sealevel/execution_ctx.go getProgramAccountSource GetAccountFromAccountsDb":                     "1 parent",
 	"sealevel/loader_v4.go LoaderV4Execute GetAccountFromAccountsDb":                                 "1 parent",
-	"sealevel/loader_v4.go LoaderV4ProcessDeploy AccountsDb.AddProgramToCache":                       "1 publish",
-	"sealevel/loader_v4.go LoaderV4ProcessRetract AccountsDb.RemoveProgramFromCache":                 "1 publish",
 	"sealevel/vote_migration.go voteAlpenglowMigrationSucceeded GetParentAccount":                    "1 parent",
 }
 

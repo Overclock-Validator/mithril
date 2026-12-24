@@ -82,6 +82,7 @@ func (w *workAhead) race(idx int, e *workAheadEntry, cancel *atomic.Bool) (*Load
 		}
 	}
 	input := transactionExecutionInput(w.slotCtx, w.txs[idx], w.txMeta(idx), raceArena, false, false)
+	input.subscriptionLogs = w.subscriptionLogs
 	input.Speculative = true
 	input.SpeculativeCancel = cancel
 	out, panicked, _ := workAheadExecute(input)

@@ -10,7 +10,6 @@ import (
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
-	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/wincode"
 )
@@ -225,11 +224,7 @@ func stageEpochInflationAccount(
 		Executable: false,
 		RentEpoch:  0,
 	}
-	if updated.Lamports >= parent.Lamports {
-		replayCtx.Capitalization = safemath.SaturatingAddU64(replayCtx.Capitalization, updated.Lamports-parent.Lamports)
-	} else {
-		replayCtx.Capitalization = safemath.SaturatingSubU64(replayCtx.Capitalization, parent.Lamports-updated.Lamports)
-	}
+	replayCtx.adjustEpochAccountCapitalization(parent.Lamports, updated.Lamports)
 	return updated.Clone(), parent, nil
 }
 

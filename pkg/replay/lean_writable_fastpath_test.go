@@ -409,6 +409,13 @@ func TestCanonicalModifiedJournalDoesNotResurrectBurnedEpochVAT(t *testing.T) {
 	require.Equal(t, solana.PublicKey(addresses.IncineratorAddr), modified[0].Key)
 	require.Zero(t, modified[0].Lamports, "bank hash/store input must contain the post-burn account")
 	require.Equal(t, uint64(math.MaxUint64), modified[0].RentEpoch)
+	require.False(t, slotCtx.RPCSupplyUncertain)
+
+	slotCtx.LamportsBurnt = math.MaxUint64
+	require.NoError(t, slotCtx.SetAccount(addresses.IncineratorAddr, stagedVAT))
+	runIncinerator(slotCtx)
+	require.True(t, slotCtx.RPCSupplyUncertain, "the combined fee and incinerator burn wrapped")
+	require.Equal(t, stagedVAT.Lamports-1, slotCtx.LamportsBurnt)
 }
 
 func TestCompileWritableAndModifiedAcctsGatesWritableListOnADH(t *testing.T) {

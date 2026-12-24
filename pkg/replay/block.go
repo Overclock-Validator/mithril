@@ -27,6 +27,7 @@ import (
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/alpenglow"
 	"github.com/Overclock-Validator/mithril/pkg/arena"
+	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/base58"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/blockstream"
@@ -41,18 +42,31 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
+	"github.com/Overclock-Validator/mithril/pkg/rpcindex"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/statsd"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
+	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
 )
 
-// SlotCtxSetter is implemented by types that accept a SlotCtx update (e.g. RpcServer).
+// SlotCtxSetter is implemented by the RPC server so replay can publish both
+// its live execution bank and the latest bank durably folded into AccountsDB.
 type SlotCtxSetter interface {
 	SetSlotCtx(slotCtx *sealevel.SlotCtx)
+	SetRootedBankState(slot, blockHeight, transactionCount uint64)
+}
+
+// inflationSetter receives the inflation settings replay uses.
+type inflationSetter interface {
+	SetInflation(inflation rewards.Inflation, slotsPerYear float64)
+}
+
+type rootedExecutionBankSetter interface {
+	SetRootedExecutionBank(*ChainTipSnapshot)
 }
 
 type epochRewardPublisher interface {
@@ -65,6 +79,60 @@ type epochRewardPublisher interface {
 type epochRewardReadPublisher interface {
 	PublishEpochRewards(slot uint64)
 	ResetEpochRewardView()
+}
+
+type blockHistoryPublisher interface {
+	RecordBlockHistory(block *b.Block) error
+	RecordSkippedBlockHistory(slot uint64) error
+	PrepareBlockHistory(through uint64) error
+	SetRootedBlockHistorySlot(slot uint64) error
+	DiscardUnrootedBlockHistory(from uint64) error
+}
+
+type rpcHealthInvalidator interface {
+	InvalidateHealth()
+}
+
+// bankViewSource is implemented by an RPC server that serves bank views.
+type bankViewSource interface {
+	BankViews() *bankview.Publisher
+}
+
+// rpcIndexSource is implemented by an RPC server with history enabled.
+type rpcIndexSource interface {
+	RPCIndexer() *rpcindex.Indexer
+}
+
+// prioritizationFeeRecorder is implemented by an RPC server that serves
+// recent prioritization fees.
+type prioritizationFeeRecorder interface {
+	PrioritizationFeesEnabled() bool
+	RecordPrioritizationFees(slot uint64, f *features.Features, txs []*solana.Transaction)
+}
+
+type alpenglowCertifiedTip interface {
+	AlpenglowCertifiedTip() (slot uint64, at time.Time, ok bool)
+}
+
+// healthTipMaxAge is how old the latest certificate may be and still count as
+// the network tip, matching the block source's RPC tip freshness.
+const healthTipMaxAge = 30 * time.Second
+
+// networkHealthSlot is the highest recently observed network tip: the latest
+// verified Votor certificate and the configured RPCs' confirmed slot. Either
+// source alone is enough, so health does not depend on an outside RPC.
+func networkHealthSlot(certs alpenglowCertifiedTip, rpcTip func() (uint64, bool)) (uint64, bool) {
+	var tip uint64
+	fresh := false
+	if certs != nil {
+		if slot, at, ok := certs.AlpenglowCertifiedTip(); ok && time.Since(at) <= healthTipMaxAge {
+			tip, fresh = slot, true
+		}
+	}
+	if slot, ok := rpcTip(); ok {
+		tip, fresh = max(tip, slot), true
+	}
+	return tip, fresh
 }
 
 // BlockFetchOpts contains options for parallel block fetching
@@ -106,6 +174,7 @@ type BlockFetchOpts struct {
 	LocalBlocks          <-chan *b.Block
 	LocalLeaderForSlot   func(slot uint64) bool
 	GossipClient         *gossip.Client
+	BindPublicContacts   func(*gossip.PublicContacts) func()
 	PrewarmBlocks        []*b.Block
 	TurbineStakesForSlot func(slot uint64) map[solana.PublicKey]uint64
 	TurbineEpochForSlot  func(slot uint64) uint64
@@ -169,9 +238,10 @@ type ReplayResult struct {
 	LastSlotHashes *sealevel.SysvarSlotHashes
 
 	// ReplayCtx fields - for resume independence from stale manifest
-	LastCapitalization uint64
-	LastSlotsPerYear   float64
-	LastInflation      rewards.Inflation
+	LastCapitalization        uint64
+	LastCapitalizationUnknown bool
+	LastSlotsPerYear          float64
+	LastInflation             rewards.Inflation
 
 	// ComputedEpochStakes contains epoch stakes computed at boundaries during this run.
 	// Key: epoch number (the leader schedule epoch), Value: serialized JSON
@@ -229,6 +299,7 @@ type ResumeState struct {
 
 	// ReplayCtx fields - so resume uses fresh values instead of stale manifest
 	Capitalization          uint64
+	CapitalizationUnknown   bool
 	SlotsPerYear            float64
 	InflationInitial        float64
 	InflationTerminal       float64
@@ -765,6 +836,13 @@ func loadBlockAccountsAndUpdateSysvars(
 		return nil, nil, 0, bankSysvars, err
 	}
 
+	// Hints read back from account history name accounts by position, which
+	// only now can be turned into keys.
+	resolvePendingHints(block)
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.lookupTime = time.Since(phaseStart)
+	}
+
 	// Live ALT transactions have no RPC metadata, so their account accesses are
 	// knowable only after lookup resolution. Extract their compact accesses and
 	// build the graph concurrently with account loading and sysvar updates. For
@@ -775,7 +853,23 @@ func loadBlockAccountsAndUpdateSysvars(
 	}
 
 	phaseStart = time.Now()
-	dedupedAccts, uniqueWritableAccounts := extractAndDedupeBlockAccts(block)
+	// A cone replay executes a few of the block's transactions, so it loads
+	// only their accounts. The cone can be chosen now that lookups are
+	// resolved; with nothing to choose from, the whole block is loaded and
+	// the caller refuses the block afterwards.
+	loadFor := block
+	if use := blockHintUse(block); use != nil && use.cone != nil && block.PrivateReplay {
+		if only := use.cone.choose(block.Transactions, use.hints); only != nil {
+			chosen := &b.Block{UpdatedAccts: block.UpdatedAccts}
+			for idx, tx := range block.Transactions {
+				if only[idx] {
+					chosen.Transactions = append(chosen.Transactions, tx)
+				}
+			}
+			loadFor = chosen
+		}
+	}
+	dedupedAccts, uniqueWritableAccounts := extractAndDedupeBlockAccts(loadFor)
 	// The footer-owned nanosecond clock is bank state even when no transaction
 	// mentions it. Pin the exact parent account (or AccountsDB's tombstone for
 	// absence) in the same batch snapshot as all other execution accounts. This
@@ -787,6 +881,9 @@ func loadBlockAccountsAndUpdateSysvars(
 	phaseStart = time.Now()
 	slotAccts, batchStats, err := getAccountsBatchSharedWithStats(ctx, accountsDb, block.Slot, dedupedAccts)
 	metrics.GlobalBlockReplay.AccountLoader.SourceBatch.AddTimingSince(phaseStart)
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.batchTime, use.cone.batchAccounts = time.Since(phaseStart), len(dedupedAccts)
+	}
 	recordAccountLoaderBatchStats(&metrics.GlobalBlockReplay.AccountLoader, batchStats)
 	if err != nil {
 		return nil, nil, 0, bankSysvars, err
@@ -886,8 +983,10 @@ func loadBlockAccountsAndUpdateSysvars(
 
 			newClockBytes := clock.MustMarshal()
 			copy(clockAcct.Data, newClockBytes)
-			sealevel.SysvarCache.Clock.Sysvar = &clock
-			sealevel.SysvarCache.Clock.Acct = clockAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.Clock.Sysvar = &clock
+				sealevel.SysvarCache.Clock.Acct = clockAcct
+			}
 			err = accts.SetAccountWithoutLock(sealevel.SysvarClockAddr, clockAcct)
 			if err != nil {
 				panic("unable to set clock sysvar to accts")
@@ -953,8 +1052,10 @@ func loadBlockAccountsAndUpdateSysvars(
 			slotHashes.Update(block.Slot, block.ParentSlot, block.ParentBankhash)
 			newSlotHashesBytes := slotHashes.MustMarshal()
 			slotHashesAcct.Data = newSlotHashesBytes
-			sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
-			sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
+				sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
+			}
 			err = accts.SetAccountWithoutLock(sealevel.SysvarSlotHashesAddr, slotHashesAcct)
 			if err != nil {
 				panic("unable to set slothashes sysvar to accountsdb")
@@ -1748,8 +1849,10 @@ func configureInitialBlockFromResume(acctsDb *accountsdb.AccountsDb,
 			if err := clock.UnmarshalWithDecoder(bin.NewBinDecoder(clockAcct.Data)); err != nil {
 				return fmt.Errorf("cannot resume: failed to decode restored clock sysvar: %w", err)
 			}
-			sealevel.SysvarCache.Clock.Sysvar = &clock
-			sealevel.SysvarCache.Clock.Acct = clockAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.Clock.Sysvar = &clock
+				sealevel.SysvarCache.Clock.Acct = clockAcct
+			}
 		}
 	} else {
 		// No blockhash context in state file - this should not happen with new state files,
@@ -1994,6 +2097,43 @@ func ReplayBlocks(
 	onCancelWriteState OnCancelWriteState, // callback to write state immediately on cancellation (can be nil)
 ) *ReplayResult {
 	result := &ReplayResult{}
+	var transactionHistory *TransactionHistorySession
+	var transactionResults *TransactionResultSession
+	if consensusOpts != nil {
+		transactionHistory = consensusOpts.TransactionHistory
+		transactionResults = consensusOpts.TransactionResults
+	}
+	if err := transactionHistory.validateReplay(consensusOpts, blockFetchOpts); err != nil {
+		result.Error = err
+		return result
+	}
+	// A retry may proceed while an older candidate is being persisted. Only
+	// the shared canonical read guard decides whether that candidate is usable.
+	defer transactionHistory.discard()
+	if err := transactionResults.validateReplay(consensusOpts, blockFetchOpts); err != nil {
+		result.Error = err
+		return result
+	}
+	completedResultsAttempt := false
+	defer func() { transactionResults.endReplay(rpcServer, completedResultsAttempt) }()
+	// Bank views exist only while an RPC server is attached; without one,
+	// replay builds and publishes nothing. Register Reset(nil) BEFORE
+	// defer health.InvalidateHealth() so LIFO exit runs InvalidateHealth first
+	// and then clears bankViews, preventing fallback views from resurrecting
+	// stale roots during durable rewind recovery.
+	var bankViews *bankview.Publisher
+	if source, ok := rpcServer.(bankViewSource); ok {
+		bankViews = source.BankViews()
+	}
+	if bankViews != nil {
+		defer bankViews.Reset(nil) // recovery may rewind durable state under old views
+	}
+	historyPublisher, _ := rpcServer.(blockHistoryPublisher)
+	health, _ := rpcServer.(rpcHealthInvalidator)
+	if health != nil {
+		health.InvalidateHealth()
+		defer health.InvalidateHealth()
+	}
 	// Node startup finishes any rewind and reconciles durable state before
 	// calling ReplayBlocks, so the first block's stake scan can start now and
 	// overlap block-source startup and the wait for the first block.
@@ -2024,6 +2164,35 @@ func ReplayBlocks(
 	rewardStatusPublisher, _ := rpcServer.(interface {
 		RecordEpochRewardStatus(*b.Block, *sealevel.BankSysvars, bool)
 	})
+	if bankViews != nil && transactionResults != nil {
+		transactionResults.logs = bankViews.Logs
+		defer func() { transactionResults.logs = nil }()
+	}
+	feeRecorder, _ := rpcServer.(prioritizationFeeRecorder)
+	if feeRecorder != nil && !feeRecorder.PrioritizationFeesEnabled() {
+		feeRecorder = nil
+	}
+	if feeRecorder != nil {
+		rpcFeeRecording.Store(true)
+		defer rpcFeeRecording.Store(false)
+	}
+	// History capture runs only with an RPC server that has history enabled.
+	var rpcIndex *rpcindex.Indexer
+	if source, ok := rpcServer.(rpcIndexSource); ok {
+		rpcIndex = source.RPCIndexer()
+	}
+	if rpcIndex != nil || feeRecorder != nil {
+		rpcCaptures.reset()
+	}
+	if rpcIndex != nil {
+		// Unfinalized blocks of an earlier attempt may be on an abandoned
+		// fork; this run reports again those it selects.
+		if startSlot > 0 {
+			rpcIndex.BeginReplay(startSlot - 1)
+		}
+		rpcWatch.Store(rpcIndex.Registry())
+		defer rpcWatch.Store(nil)
+	}
 	if rewardPublisher != nil {
 		if err := rewardPublisher.RewindEpochRewards(startSlot); err != nil {
 			result.Error = fmt.Errorf("rewind epoch rewards from replay slot %d: %w", startSlot, err)
@@ -2209,6 +2378,9 @@ func ReplayBlocks(
 	// block publishes a fully coherent parent. Restoring only those hashes here
 	// would mix them with sysvar/fee state that is restored while configuring the
 	// first block (and may never run across an initial certified-skip span).
+	if err := transactionResults.checkParent(txstatus.ResultBankID{Slot: expectedStatusRoot, Blockhash: initialLastBlockhash}); err != nil {
+		mlog.Log.Debugf("transaction results unavailable at replay parent %d: %v", expectedStatusRoot, err)
+	}
 	InitChainTip(initialLtHash, replayCtx.CurrentFeatures, initialNumSignatures, initialLastBlockhash, transactionStatuses.View())
 	partitionedEpochRewardsEnabled = replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochReward) || replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochRewardsSuperfeature)
 
@@ -2354,9 +2526,15 @@ func ReplayBlocks(
 	var unrootedTailState *unrootedTail
 	var promoter *asyncPromoter
 	var applyFoldOutcome func(res *foldResult) // assigned below, used by the exit drain
-	unrootedTailState = newUnrootedTail(acctsDb, acctsDb, unrootedTailHaltCap, FoldBatchSlots, filepath.Join(acctsDb.AcctsDir, ".."))
+	unrootedTailState = newUnrootedTail(acctsDb, acctsDb, tailHaltCap(FoldBatchSlots), FoldBatchSlots, filepath.Join(acctsDb.AcctsDir, ".."))
 	trackedStakeTotals = unrootedTailState.durableStakeTotals
 	defer func() { trackedStakeTotals = nil }()
+	if bankViews != nil {
+		index, stopIndex := bankViews.AccountSelectors.Start(ctx, acctsDb)
+		defer stopIndex()
+		unrootedTailState.accountIndex = index
+		bankViews.Reset(bankview.StoreAccounts{WorkingSet: unrootedTailState.overlay, DB: acctsDb, Index: index})
+	}
 	var checkpointAfterCommit func(*state.TransactionStatusCheckpointRef) error
 	if consensusOpts != nil {
 		checkpointAfterCommit = consensusOpts.TransactionStatusCheckpointAfterCommit
@@ -2370,6 +2548,11 @@ func ReplayBlocks(
 			if err != nil {
 				return nil, err
 			}
+			if historyPublisher != nil {
+				if err := historyPublisher.PrepareBlockHistory(through); err != nil {
+					return nil, fmt.Errorf("prepare block history: %w", err)
+				}
+			}
 			if rewardPublisher != nil {
 				if err := rewardPublisher.PrepareEpochRewards(through); err != nil {
 					return nil, fmt.Errorf("prepare epoch rewards: %w", err)
@@ -2379,9 +2562,13 @@ func ReplayBlocks(
 		},
 		AfterCommit: func(ref *state.TransactionStatusCheckpointRef) error {
 			var err error
+			if historyPublisher != nil {
+				// Forced flushes may commit several chunks before replay applies their results.
+				err = historyPublisher.SetRootedBlockHistorySlot(ref.Root)
+			}
 			if rewardPublisher != nil {
 				// Forced flushes may commit several chunks before replay applies their results.
-				err = rewardPublisher.SetRootedEpochRewardsSlot(ref.Root)
+				err = errors.Join(err, rewardPublisher.SetRootedEpochRewardsSlot(ref.Root))
 			}
 			if checkpointAfterCommit != nil {
 				err = errors.Join(err, checkpointAfterCommit(ref))
@@ -2405,7 +2592,7 @@ func ReplayBlocks(
 		}
 		promoter.stop()
 	}()
-	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, unrootedTailHaltCap)
+	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, tailHaltCap(FoldBatchSlots))
 	// Any stake-index entries still pending from a previous in-process replay
 	// attempt (rooted-checkpoint re-replay after a fork switch or finality
 	// mismatch) belong to slots this run re-executes — or to a discarded wrong
@@ -2459,16 +2646,25 @@ func ReplayBlocks(
 			blockStream.SetDurableSpoolRoot(promotedThrough)
 		}
 		mithrilState.LastRootedBankhash = rootedCtx.Bankhash
-		mithrilState.LastRootedContext = rootedCtx
+		mithrilState.UpdateForQueries(func() { mithrilState.LastRootedContext = rootedCtx })
 		if useTurbine {
 			if err := shredFeatures.refresh(acctsDb, epochSchedule, promotedThrough); err != nil {
 				mlog.Log.Warnf("Turbine shred rules still use the previous root: %v", err)
+			}
+		}
+		if historyPublisher != nil {
+			if err := historyPublisher.SetRootedBlockHistorySlot(promotedThrough); err != nil {
+				mlog.Log.Errorf("block history retention after rooted slot %d: %v", promotedThrough, err)
 			}
 		}
 		if rewardPublisher != nil {
 			if err := rewardPublisher.SetRootedEpochRewardsSlot(promotedThrough); err != nil {
 				mlog.Log.Errorf("failed to advance rooted epoch rewards through slot %d: %v", promotedThrough, err)
 			}
+		}
+		publishRootedTransactionResults(transactionResults, rpcServer, promotedThrough, rootedCtx)
+		if publisher, ok := rpcServer.(rootedExecutionBankSetter); ok && unrootedTailState != nil {
+			publisher.SetRootedExecutionBank(unrootedTailState.rootedExecutionBank)
 		}
 		if rewardsCompletion.retire(&partitionedRewardsInfo, promotedThrough) {
 			rewardsHoldBelowSlot = 0
@@ -2600,6 +2796,9 @@ func ReplayBlocks(
 		if promoter.failure != nil {
 			return true
 		}
+		if bankViews != nil {
+			bankViews.MarkDurable(mithrilState.LastRootedSlot)
+		}
 		if lastRootedWatermark == 0 {
 			return false
 		}
@@ -2657,11 +2856,24 @@ func ReplayBlocks(
 			mlog.Log.FileOnlyf("alpenglow gate: checked=%d matched=%d no_finality=%d no_local_id=%d",
 				gateStats.checked, gateStats.matched, gateStats.noFinality, gateStats.noLocalID)
 		}
+		if bankViews != nil {
+			// The same prefix the fold may make irreversible: certificate
+			// finality, the trailing verifier when required, and the Alpenglow
+			// block-identity gate.
+			bankViews.MarkFinalized(promoteThrough)
+		}
+		// Older versions inside that prefix can never be unwound, so they can
+		// be held as differences until the fold (off the replay goroutine).
+		compactWorkingSet(unrootedTailState.overlay, promoteThrough)
 		// Read publication uses the same verified prefix without waiting for disk.
 		// Advisory/disabled verification retains the durable-only read contract.
 		// Select an actual retained bank, not a high-water mark or skipped slot:
 		// finality can end in a skipped prefix before the next epoch's first bank.
 		readThrough, durableThrough := unrootedTailState.rewardPublicationTargets(&rewardsCompletion, partitionedRewardsInfo, rewardsHoldBelowSlot, promoteThrough)
+		if rpcIndex != nil && readThrough != 0 {
+			// Wallet rows describe executed banks, not skipped or future slots.
+			rpcIndex.Finalized(readThrough)
+		}
 		if !force && result.Error == nil && rewardReadPublisher != nil && (verifierRequired || TrailingVerifierCfg.ValidatorFooterHash) {
 			rewardReadPublisher.PublishEpochRewards(readThrough)
 		}
@@ -2843,6 +3055,9 @@ func ReplayBlocks(
 			opts.AlpenglowFooterCertSink = func(raw []byte) { ingestAlpenglowFooterCertificate(consensusEngine, raw) }
 		}
 	}
+	if useTurbine && transactionResults != nil {
+		transactionResults.observeTurbine(opts)
+	}
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
 		opts.InitialAlpenglowBlockID = resumeState.ParentAlpenglowBlockID
 		opts.HasInitialAlpenglowBlockID = true
@@ -2865,6 +3080,7 @@ func ReplayBlocks(
 		opts.LocalLeaderForSlot = blockFetchOpts.LocalLeaderForSlot
 		opts.LocalBlocks = blockFetchOpts.LocalBlocks
 		opts.GossipClient = blockFetchOpts.GossipClient
+		opts.BindPublicContacts = blockFetchOpts.BindPublicContacts
 		opts.PrewarmBlocks = append(opts.PrewarmBlocks, blockFetchOpts.PrewarmBlocks...)
 		opts.TurbineStakesForSlot = blockFetchOpts.TurbineStakesForSlot
 		opts.TurbineEpochForSlot = blockFetchOpts.TurbineEpochForSlot
@@ -2919,6 +3135,11 @@ func ReplayBlocks(
 		}
 	} else {
 		blockStream = blockstream.NewBlockSource(opts)
+	}
+	if health, ok := rpcServer.(interface{ SetHealthSlotSource(func() (uint64, bool)) }); ok && isLive {
+		certs, _ := consensusEngine.(alpenglowCertifiedTip)
+		health.SetHealthSlotSource(func() (uint64, bool) { return networkHealthSlot(certs, blockStream.HealthSlot) })
+		defer health.SetHealthSlotSource(func() (uint64, bool) { return 0, false })
 	}
 	blockStream.SetDurableSpoolRoot(mithrilState.LastRootedSlot)
 	// Every state save records the repair peers that served this run well, so
@@ -3054,6 +3275,13 @@ func ReplayBlocks(
 			mlog.Log.Warnf("%v — block source rejected the fork rewind", sw)
 			return false
 		}
+		if historyPublisher != nil {
+			if err := historyPublisher.DiscardUnrootedBlockHistory(sw.Slot); err != nil {
+				result.Error = fmt.Errorf("%w: discard unrooted block history: %v", sw, err)
+				mlog.Log.Warnf("%v", result.Error)
+				return false
+			}
+		}
 		if !parentSwitchNeedsStateUnwind(sw.Slot, currentExecutedAnchorSlot()) {
 			// Trailing skips advance replay's consumed frontier without creating
 			// account-state layers. Finalized ancestry can later require a block
@@ -3077,7 +3305,7 @@ func ReplayBlocks(
 		// Invalidate producer generations before touching their shared parent
 		// overlay or waiting for abandoned reward-plan readers to drain.
 		ResetChainTip()
-		rs, parentBankSysvars, fallbackReason := tryInLoopUnwind(sw, unrootedTailState, mithrilState, epochSchedule, currentEpoch, partitionedRewardsInfo)
+		rs, parentBankSysvars, fallbackReason := tryInLoopUnwindWithPublisher(sw, unrootedTailState, mithrilState, epochSchedule, currentEpoch, partitionedRewardsInfo, rpcServer, health)
 		if rs == nil {
 			windowSwitchFallback++
 			switchFallbackReasons[fallbackReason]++
@@ -3121,6 +3349,7 @@ func ReplayBlocks(
 			unrootedTailState.rewardWindowSlots = forkState.rewardWindow
 		}
 		replayCtx.Capitalization = rs.Capitalization
+		replayCtx.rpcCapitalizationKnown = !rs.CapitalizationUnknown
 		var restoreErr error
 		lastSlotCtx, restoreErr = restoredParentSlotCtx(rs, parentBankSysvars, unrootedTailState, acctsDb, mithrilState, currentEpoch, replayCtx)
 		if restoreErr != nil {
@@ -3136,9 +3365,16 @@ func ReplayBlocks(
 		if rs.TransactionCount != nil {
 			global.SetTransactionCount(*rs.TransactionCount) // drop the discarded fork's txs
 		}
+		if bankViews != nil {
+			bankViews.Abandon(sw.Slot) // the overlay suffix is already evicted
+		}
+		if rpcIndex != nil {
+			rpcIndex.Abandon(sw.Slot)
+		}
 		blockStream.SetLastExecutedSlot(rs.ParentSlot)
 		replayFrontier = rs.ParentSlot
 		global.SetReplayFrontier(rs.ParentSlot)
+		transactionResults.finishUnwind(rpcServer, rs)
 		windowSwitchInRAM++
 		mlog.Log.Warnf("%v — unwound in RAM to executed parent slot %d; re-executing the selected chain (in-RAM switches this window: %d, unwind_ms=%.3f)", sw, rs.ParentSlot, windowSwitchInRAM, float64(time.Since(switchStarted).Microseconds())/1000)
 		return true
@@ -3181,6 +3417,8 @@ func ReplayBlocks(
 			persistedHashes:     persistedHashes,
 			tail:                unrootedTailState,
 			transactionStatuses: transactionStatuses,
+			transactionHistory:  transactionHistory,
+			transactionResults:  transactionResults,
 			alpenglowClock:      true,
 			lastSlotCtx:         func() *sealevel.SlotCtx { return lastSlotCtx },
 			frontier:            func() uint64 { return replayFrontier },
@@ -3209,6 +3447,7 @@ func ReplayBlocks(
 	if hook := BeforeReplayLoop; hook != nil && ReplayReadyAt.Load() == 0 {
 		hook()
 	}
+	var transactionHistoryError error
 	lastRowAt := time.Now()
 	ReplayReadyAt.CompareAndSwap(0, lastRowAt.UnixNano())
 	// A bank that finalizes but never reaches its timing row (an error after
@@ -3220,6 +3459,12 @@ func ReplayBlocks(
 		// slots, and typed-recovery exits must never leak timings into the next
 		// successfully written slot (including a later ReplayBlocks invocation).
 		metrics.GlobalBlockReplay = metrics.BlockReplay{}
+		if transactionHistoryError == nil {
+			if err := transactionHistory.wait(ctx); err != nil && ctx.Err() == nil {
+				transactionHistoryError = err
+				mlog.Log.Warnf("transaction history recording disabled: %v", err)
+			}
+		}
 		iterationStart := time.Now()
 		if ctx.Err() != nil {
 			mlog.Log.Infof("context cancelled, stopping replay: %v", ctx.Err())
@@ -3526,7 +3771,11 @@ func ReplayBlocks(
 			// throttled (the RPC round-trip is slow). Offline replay has no
 			// fallback: footer certificates alone advance the root.
 			rooted, ok := uint64(0), false
-			if certRooted, certOk := alpenglowRootedSlot(consensusEngine); certOk {
+			certRooted, certOk, notarized := alpenglowRootedAndNotarized(consensusEngine)
+			if bankViews != nil && notarized.Slot > 0 {
+				bankViews.MarkNotarized(notarized.Slot, notarized.Hash)
+			}
+			if certOk {
 				rooted, ok = certRooted, true
 			} else if DelegatedFinalityEnabled && rpcc != nil {
 				if time.Since(delegatedFinalizedAt) > 2*time.Second {
@@ -3576,6 +3825,13 @@ func ReplayBlocks(
 		// Handle skipped slots - log and continue without execution
 		if block.IsSkipped {
 			streamer.discardSlot(block.Slot, "skipped")
+			if historyPublisher != nil {
+				if err := historyPublisher.RecordSkippedBlockHistory(block.Slot); err != nil {
+					result.Error = fmt.Errorf("record skipped block history at slot %d: %w", block.Slot, err)
+					mlog.Log.Errorf("%v", result.Error)
+					break
+				}
+			}
 			// Zero is the explicit locally consumed outcome for a skip. Parent-ID
 			// gap inference is provisional; recording it lets a later certificate
 			// or discovered ancestry require a source rewind and, when necessary,
@@ -3644,8 +3900,15 @@ func ReplayBlocks(
 
 		currentSlot = block.Slot
 		block.Epoch = epochSchedule.GetEpoch(currentSlot)
-		var configErr error
 		initialBlockConfigured := lastSlotCtx == nil
+		var historyParentBlockhash solana.Hash
+		if historyPublisher != nil && initialBlockConfigured {
+			historyParentBlockhash = initialLastBlockhash
+			if resumeState != nil {
+				historyParentBlockhash = solana.Hash(resumeState.LastBlockhash)
+			}
+		}
+		var configErr error
 		// Use lastSlotCtx == nil to detect first block, not currentSlot == startSlot.
 		// This handles the case where startSlot (or slots after it) are skipped -
 		// the first emitted block might have slot > startSlot.
@@ -3691,8 +3954,9 @@ func ReplayBlocks(
 		// first; keep frozen local commits so this block can still adopt one.
 		InvalidateChainTipForReplay()
 
-		// epoch boundary
-		if block.Epoch != currentEpoch {
+		boundary := block.Epoch != currentEpoch
+		discardImportedInflation(block, boundary)
+		if boundary {
 			// Epoch transition code performs full AccountsDB scans for stake and
 			// vote accounts. The normal promotion path deliberately retains a
 			// rooted tail shorter than FoldBatchSlots in RAM, so without settling
@@ -3781,12 +4045,16 @@ func ReplayBlocks(
 			// the manifest-recovery design. Once per epoch; atomic tmp+rename.
 			if mithrilState != nil {
 				if all := serializeAllEpochStakes(); len(all) > 0 {
-					if mithrilState.ComputedEpochStakes == nil {
-						mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
+					// A copy with the new stakes, swapped in: a query may be
+					// reading the map.
+					computed := make(map[uint64]string, len(mithrilState.ComputedEpochStakes)+len(all))
+					for e, b := range mithrilState.ComputedEpochStakes {
+						computed[e] = b
 					}
 					for e, b := range all {
-						mithrilState.ComputedEpochStakes[e] = string(b)
+						computed[e] = string(b)
 					}
+					mithrilState.UpdateForQueries(func() { mithrilState.ComputedEpochStakes = computed })
 					if serr := mithrilState.Save(acctsDbPath); serr != nil {
 						mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", currentEpoch, serr)
 					}
@@ -3839,7 +4107,7 @@ func ReplayBlocks(
 		// post-epoch boundary rewards distribution
 		if partitionedEpochRewardsEnabled && partitionedRewardsInfo != nil && currentSlot >= partitionedRewardsInfo.FirstStakingRewardSlot && partitionedRewardsInfo.NumRewardPartitionsRemaining > 0 {
 			distributedAccts, parentDistributedAccts, stakeCommissions := distributePartitionedEpochRewardsForSlot(acctsDb, lastSlotCtx, block.EpochUpdatedAccts, replayCtx, partitionedRewardsInfo, currentSlot, block.BlockHeight, block.Epoch)
-			if err := replaceInflationRewardRecords(block, distributedAccts, parentDistributedAccts, rpc.RewardTypeStaking, stakeCommissions); err != nil {
+			if err := replaceInflationRewardRecords(block, distributedAccts, parentDistributedAccts, rpc.RewardTypeStaking, stakeCommissions, lastSlotCtx.BankSysvars()); err != nil {
 				result.Error = err
 				mlog.Log.Errorf("%v", err)
 				break
@@ -3861,6 +4129,8 @@ func ReplayBlocks(
 		}
 		wholeBlock := false
 		if block.FromLocalProduction {
+			transactionHistory.disable(errors.New("transaction history encountered a locally produced block"))
+			transactionResults.disable()
 			streamer.discardSlot(block.Slot, "local_production")
 			lastSlotCtx, err = adoptLocalLeaderBlock(block, unrootedTailState, transactionStatuses, persistedHashes)
 			if errors.Is(err, ErrLocalLeaderCommitMissing) || errors.Is(err, ErrLocalLeaderCommitMismatch) {
@@ -3889,7 +4159,7 @@ func ReplayBlocks(
 			}
 			if !streamed {
 				streamer.noteWholeBlock(block)
-				lastSlotCtx, err = ProcessBlock(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, unrootedTailState, transactionStatuses, alpenglowClock, parentBankSysvars)
+				lastSlotCtx, err = processBlockWithCaptures(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, unrootedTailState, transactionStatuses, alpenglowClock, parentBankSysvars, transactionHistory, transactionResults)
 				wholeBlock = true
 			}
 		}
@@ -3929,6 +4199,15 @@ func ReplayBlocks(
 			global.ClearPendingStakePubkeys()
 			break
 		}
+		if historyPublisher != nil {
+			if historyBlock := blockForHistory(block, historyParentBlockhash); historyBlock != nil {
+				if err := historyPublisher.RecordBlockHistory(historyBlock); err != nil {
+					result.Error = fmt.Errorf("record block history at slot %d: %w", block.Slot, err)
+					mlog.Log.Errorf("%v", result.Error)
+					break
+				}
+			}
+		}
 		if rewardPublisher != nil {
 			if err := rewardPublisher.RecordEpochRewards(block); err != nil {
 				result.Error = fmt.Errorf("record epoch rewards for slot %d: %w", block.Slot, err)
@@ -3963,6 +4242,34 @@ func ReplayBlocks(
 		metrics.GlobalBlockReplay.ChainTipUpdate.AddTimingSince(chainTipStart)
 
 		global.SetBlockHeight(block.BlockHeight)
+		// The indexer gets the block before its bank becomes readable, so a
+		// request that selects the bank can wait for its discoveries.
+		if (rpcIndex != nil || feeRecorder != nil) && lastSlotCtx != nil {
+			bc := rpcCaptures.take(lastSlotCtx)
+			// Every completed bank is reported, captures or not: an empty
+			// report replaces whatever an abandoned fork left at its slot.
+			if rpcIndex != nil {
+				if bc == nil {
+					bc = &bankCaptures{}
+				}
+				rpcIndex.CompletedBlock(block.Slot, solana.Hash(block.AlpenglowBlockID), block, bc.captured, bc.tokens)
+			}
+			if feeRecorder != nil {
+				var txs []*solana.Transaction
+				if bc != nil {
+					txs = bc.feeTxs
+				}
+				feeRecorder.RecordPrioritizationFees(block.Slot, block.Features, txs)
+			}
+		}
+		var bankEpochs *global.EpochCacheSnapshot
+		var processedView *bankview.View
+		if bankViews != nil && lastSlotCtx != nil {
+			// Share the fork anchor's snapshot; never sample the later replay tip.
+			bankEpochs = global.CaptureEpochCaches()
+			processedView = newBankView(block, lastSlotCtx, global.TransactionCount(), replayCtx)
+			processedView.ConsensusStakes = bankEpochs.ConsensusStakes()
+		}
 		if trailingVerifier != nil {
 			trailingVerifier.Record(buildSlotDigest(block))
 		}
@@ -3990,6 +4297,18 @@ func ReplayBlocks(
 				break
 			}
 		}
+		if transactionHistory != nil && transactionHistory.live != nil && processedView != nil {
+			transactionHistory.live.prepare(transactionHistory.current, blockForHistory(block, historyParentBlockhash), lastSlotCtx, processedView)
+		}
+		transactionHistory.acceptBlock(block)
+		if err := transactionResults.acceptBlock(block, processedView); err != nil {
+			mlog.Log.Debugf("transaction results unavailable at slot %d: %v", block.Slot, err)
+		}
+		// A subscriber can read immediately, even if this is the last bank.
+		// Announce it only after consensus accepts it and result capture finishes.
+		if processedView != nil {
+			bankViews.PublishProcessed(processedView)
+		}
 		handedOffAt = recordFullToReplayed(block)
 		newestShredSlotAtHandoff = turbine.NewestDataShredSlot()
 		// The same instant FullToReplayed ends at: from here to the next wait
@@ -3999,9 +4318,18 @@ func ReplayBlocks(
 
 		if rpcServer != nil {
 			rpcServer.SetSlotCtx(lastSlotCtx)
+			if setter, ok := rpcServer.(inflationSetter); ok {
+				setter.SetInflation(replayCtx.Inflation, replayCtx.SlotsPerYear)
+			}
+			if unrootedTailState == nil {
+				rpcServer.SetRootedBankState(block.Slot, global.BlockHeight(), global.TransactionCount())
+				if publisher, ok := rpcServer.(rootedExecutionBankSetter); ok {
+					publisher.SetRootedExecutionBank(rpcExecutionBankContext(lastSlotCtx))
+				}
+			}
 		}
 
-		replayCtx.Capitalization -= lastSlotCtx.LamportsBurnt
+		replayCtx.Capitalization, replayCtx.rpcCapitalizationKnown = replayCtx.postBurnCapitalization(lastSlotCtx)
 
 		// Rooted-durable: capture this slot's end-of-slot resume context (deep-copied,
 		// no pointers into the global SysvarCache) and retain it in the tail until
@@ -4029,7 +4357,6 @@ func ReplayBlocks(
 				Blockhash:               base58.Encode(lastSlotCtx.Blockhash[:]),
 				RecentBlockhashes:       EncodeRecentBlockhashes(recentBlockhashes),
 				SlotHashes:              EncodeSlotHashes(slotHashes),
-				Capitalization:          replayCtx.Capitalization,
 				SlotsPerYear:            replayCtx.SlotsPerYear,
 				InflationInitial:        replayCtx.Inflation.Initial,
 				InflationTerminal:       replayCtx.Inflation.Terminal,
@@ -4038,6 +4365,7 @@ func ReplayBlocks(
 				InflationFoundationTerm: replayCtx.Inflation.FoundationTerm,
 				TransactionCount:        &txCountAtSlot,
 			}
+			replayCtx.checkpointCapitalization(resumeCtx)
 			if block.HasAlpenglowBlockID {
 				resumeCtx.AlpenglowBlockID = solana.Hash(block.AlpenglowBlockID).String()
 			}
@@ -4058,8 +4386,12 @@ func ReplayBlocks(
 				resumeCtx.LamportsPerSignature = lastSlotCtx.FeeRateGovernor.LamportsPerSignature
 				resumeCtx.PrevLamportsPerSig = lastSlotCtx.FeeRateGovernor.PrevLamportsPerSignature
 			}
-			unrootedTailState.SetContext(block.Slot, resumeCtx, lastSlotCtx.BankSysvars())
+			unrootedTailState.setContext(block.Slot, resumeCtx, bankEpochs, lastSlotCtx.BankSysvars())
 			if unrootedTailState != nil {
+				unrootedTailState.SetSignatures(block.Slot, block.Transactions)
+				if _, ok := rpcServer.(rootedExecutionBankSetter); ok {
+					unrootedTailState.executionBanks[block.Slot] = rpcExecutionBankContext(lastSlotCtx)
+				}
 				unrootedTailState.SetForkState(block.Slot, captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots))
 			} else {
 				global.PruneVoteCacheJournal(block.Slot)
@@ -4070,7 +4402,7 @@ func ReplayBlocks(
 		// Clear ManifestEpochStakes after first replayed slot past snapshot
 		// This frees memory and ensures we don't use stale manifest data on restart
 		if block.Slot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
-			mithrilState.ClearManifestEpochStakes()
+			mithrilState.RetireManifestEpochStakes(serializeAllEpochStakes())
 			mlog.Log.Debugf("cleared manifest_epoch_stakes after replaying past snapshot slot")
 		}
 
@@ -4109,6 +4441,7 @@ func ReplayBlocks(
 
 			// Capture ReplayCtx fields for resume independence from stale manifest
 			result.LastCapitalization = replayCtx.Capitalization
+			result.LastCapitalizationUnknown = !replayCtx.rpcCapitalizationKnown
 			result.LastSlotsPerYear = replayCtx.SlotsPerYear
 			result.LastInflation = replayCtx.Inflation
 
@@ -4472,8 +4805,14 @@ func ReplayBlocks(
 
 	}
 
+	transactionResults.replayStopped(rpcServer, result.Error)
 	if rewardReadPublisher != nil {
 		rewardReadPublisher.ResetEpochRewardView()
+	}
+
+	// Replay has stopped; cleanup may still wait for folds and worker shutdown.
+	if health != nil {
+		health.InvalidateHealth()
 	}
 
 	// Check if block source stalled (this provides explicit error info)
@@ -4531,12 +4870,15 @@ func ReplayBlocks(
 
 	// Capture ReplayCtx fields for resume independence from stale manifest
 	result.LastCapitalization = replayCtx.Capitalization
+	result.LastCapitalizationUnknown = !replayCtx.rpcCapitalizationKnown
 	result.LastSlotsPerYear = replayCtx.SlotsPerYear
 	result.LastInflation = replayCtx.Inflation
 
 	// Serialize all epoch stakes for persistence
 	result.ComputedEpochStakes = serializeAllEpochStakes()
 
+	transactionResults.replayStopped(rpcServer, result.Error)
+	completedResultsAttempt = true
 	return result
 }
 
@@ -4547,6 +4889,9 @@ func runIncinerator(slotCtx *sealevel.SlotCtx) {
 	}
 	newIncineratorAcct := &accounts.Account{Key: a.IncineratorAddr, Owner: a.SystemProgramAddr, RentEpoch: math.MaxUint64}
 	slotCtx.SetAccount(a.IncineratorAddr, newIncineratorAcct)
+	if incineratorAcct.Lamports > math.MaxUint64-slotCtx.LamportsBurnt {
+		slotCtx.RPCSupplyUncertain = true
+	}
 	slotCtx.LamportsBurnt += incineratorAcct.Lamports
 }
 
@@ -4841,6 +5186,19 @@ func newSlotCtx(block *b.Block, accts accounts.Accounts, parentAccts accounts.Ac
 
 		SerializedParameterArena: SerializedParameterArena,
 	}
+	if block.PrivateReplay {
+		// No shared arena (parameters allocate on the heap), and vote cache and
+		// stake index changes stay in the bank; nothing publishes them globally.
+		slotCtx.SerializedParameterArena = nil
+		slotCtx.PrivateReplay = true
+		slotCtx.DeferVoteCachePublication = true
+		if use := blockHintUse(block); use != nil {
+			slotCtx.ReplayHints = use
+		}
+	} else if replayHintsEnabled {
+		transactions := max(len(block.Transactions), 1024)
+		slotCtx.ReplayHints = &hintRecorder{commits: make([]hintCommit, 0, transactions), outcomes: make([]hintOutcome, 0, transactions)}
+	}
 	// Guard: a nil *unrootedTail stored in the AccountReader interface would be a
 	// non-nil typed-nil and break the nil check in GetAccountFromAccountsDb.
 	if tail := normalizeUnrootedState(tail); tail != nil {
@@ -4963,7 +5321,7 @@ func validatePreConsensusTransactionStatuses(
 // sequentialTxLoop executes the block one transaction at a time. It records
 // what each transaction consumed in txComputeUnitsConsumed, which has one
 // element per block transaction.
-func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, block *b.Block, executionPlan blockTransactionExecutionPlan, txComputeUnitsConsumed []uint64, dbgOpts *DebugOptions, shouldVerifySignatures bool) (fees.TxFeeInfoAccumulator, uint64, error) {
+func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, block *b.Block, executionPlan blockTransactionExecutionPlan, txComputeUnitsConsumed []uint64, dbgOpts *DebugOptions, shouldVerifySignatures bool, metadata *transactionMetadataGroup, results transactionResultGroup) (fees.TxFeeInfoAccumulator, uint64, error) {
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	var totalComputeUnitsConsumed uint64
 	// process & execute each transaction in turn
@@ -4975,7 +5333,7 @@ func sequentialTxLoop(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, bl
 		if block.TxMetas != nil {
 			txMeta = block.TxMetas[idx]
 		}
-		txFeeInfo, computeUnitsConsumed, txErr := ProcessTransaction(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, nil, shouldVerifySignatures)
+		txFeeInfo, computeUnitsConsumed, txErr := processTransactionWithResult(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx))
 		txComputeUnitsConsumed[idx] = computeUnitsConsumed
 		totalComputeUnitsConsumed += computeUnitsConsumed
 
@@ -5104,6 +5462,8 @@ func parallelTxLoop(
 	txParallelism int,
 	dbgOpts *DebugOptions,
 	shouldVerifySignatures bool,
+	metadata *transactionMetadataGroup,
+	results transactionResultGroup,
 ) (fees.TxFeeInfoAccumulator, uint64, error) {
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	txFeeInfos := make([]*fees.TxFeeInfo, len(block.Transactions))
@@ -5123,6 +5483,14 @@ func parallelTxLoop(
 		trace := newDepTrace(block)
 		loopStart := time.Now()
 		workAhead := newWorkAhead(slotCtx, block, executionPlan.execute, dbgOpts)
+		if workAhead != nil {
+			workAhead.subscriptionLogs = len(results) != 0 && results[0].log != nil
+		}
+		if metadata.capturesEveryTransaction() {
+			// Every transaction must execute in order to be captured, so an
+			// early execution could never be adopted.
+			workAhead = nil
+		}
 		var onSend func(int)
 		if trace != nil {
 			onSend = func(tx int) { trace.recordSend(tx, time.Since(loopStart)) }
@@ -5153,8 +5521,11 @@ func parallelTxLoop(
 				shadow.ready(idx)
 			}
 			executed, release := workAhead.claim(idx)
+			if metadata.transaction(idx) != nil {
+				executed = nil // a captured transaction executes here, not early
+			}
 			execStart := time.Now()
-			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransaction(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, sealevel.BorrowedAccountArenas[worker], shouldVerifySignatures, executed, timings.at(worker))
+			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(worker)), shouldVerifySignatures, executed, timings.at(worker), metadata.transaction(idx), results.transaction(idx))
 			execElapsed := time.Since(execStart)
 			release()
 			if writableBefore != nil {
@@ -5191,7 +5562,7 @@ func parallelTxLoop(
 
 		if directDispatch && shadow == nil && schedulingOnFor(slotCtx.Slot) {
 			metrics.GlobalBlockReplay.DependencyPlannerDispatch.AddTiming(
-				runDependencyPlan(dependencyPlan, txParallelism, workAhead, scheduleFor(block.Transactions, slotCtx.Slot), onSend, processTx))
+				runDependencyPlan(dependencyPlan, txParallelism, workAhead, hintedSchedule(slotCtx, block.Transactions, scheduleFor(block.Transactions, slotCtx.Slot)), onSend, processTx))
 		} else {
 			go func() {
 				defer close(plannerDone)
@@ -5271,7 +5642,7 @@ func parallelTxLoop(
 					if int(idx) < len(block.TxMetas) {
 						txMeta = block.TxMetas[idx]
 					}
-					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = ProcessTransaction(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, sealevel.BorrowedAccountArenas[workerIdx], shouldVerifySignatures)
+					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(workerIdx)), shouldVerifySignatures, nil, nil, metadata.transaction(int(idx)), results.transaction(int(idx)))
 					txErr := errs[idx]
 					if txMeta != nil && txErr == nil && txMeta.Err != nil {
 						mlog.Log.Errorf("[run:%s] DIVERGENCE in slot %d: tx %s succeeded locally but failed onchain: %+v",
@@ -5366,6 +5737,85 @@ func ProcessBlock(
 	alpenglowClock bool,
 	parentBankSysvars *sealevel.BankSysvars,
 ) (*sealevel.SlotCtx, error) {
+	return processBlock(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars, nil)
+}
+
+func processBlockWithHistory(
+	acctsDb *accountsdb.AccountsDb,
+	block *b.Block,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	txParallelism int,
+	dbgOpts *DebugOptions,
+	persistedHashes *persistedTracker,
+	tail unrootedState,
+	transactionStatuses *TransactionStatusCache,
+	alpenglowClock bool,
+	parentBankSysvars *sealevel.BankSysvars,
+	history *TransactionHistorySession,
+) (slotCtx *sealevel.SlotCtx, err error) {
+	return processBlockWithCaptures(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars, history, nil)
+}
+
+func processBlockWithCaptures(
+	acctsDb *accountsdb.AccountsDb,
+	block *b.Block,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	txParallelism int,
+	dbgOpts *DebugOptions,
+	persistedHashes *persistedTracker,
+	tail unrootedState,
+	transactionStatuses *TransactionStatusCache,
+	alpenglowClock bool,
+	parentBankSysvars *sealevel.BankSysvars,
+	history *TransactionHistorySession,
+	resultSession *TransactionResultSession,
+) (slotCtx *sealevel.SlotCtx, err error) {
+	capture := history.begin()
+	results := resultSession.begin()
+	defer func() {
+		if err != nil || slotCtx == nil {
+			history.finish(capture, false)
+			resultSession.discardCapture(results)
+		}
+	}()
+	return processBlockWithResults(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars, capture, results)
+}
+
+func processBlock(
+	acctsDb *accountsdb.AccountsDb,
+	block *b.Block,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	txParallelism int,
+	dbgOpts *DebugOptions,
+	persistedHashes *persistedTracker,
+	tail unrootedState,
+	transactionStatuses *TransactionStatusCache,
+	alpenglowClock bool,
+	parentBankSysvars *sealevel.BankSysvars,
+	metadata *blockMetadataCapture,
+) (*sealevel.SlotCtx, error) {
+	return processBlockWithResults(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars, metadata, nil)
+}
+
+func processBlockWithResults(
+	acctsDb *accountsdb.AccountsDb,
+	block *b.Block,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	txParallelism int,
+	dbgOpts *DebugOptions,
+	persistedHashes *persistedTracker,
+	tail unrootedState,
+	transactionStatuses *TransactionStatusCache,
+	alpenglowClock bool,
+	parentBankSysvars *sealevel.BankSysvars,
+	metadata *blockMetadataCapture,
+	results *blockResultCapture,
+) (*sealevel.SlotCtx, error) {
+	if metadata != nil {
+		// A fresh capture for this attempt, with what it was asked to
+		// capture kept: the session's watch set, and a block's writes.
+		*metadata = blockMetadataCapture{watch: metadata.watch, writes: metadata.writes}
+	}
 	if block == nil {
 		return nil, errors.New("validate transaction messages: nil block")
 	}
@@ -5400,9 +5850,13 @@ func ProcessBlock(
 	// The resumable execution state carries the trace task, stage watchdog and
 	// the SlotCtx; streaming execution drives the same object group by group.
 	exec := newBlockExecution(acctsDb, block, epochSchedule, txParallelism, dbgOpts, persistedHashes, tail, transactionStatuses, alpenglowClock, parentBankSysvars)
+	exec.metadata = metadata
+	exec.results = results
 	defer exec.close()
 	exec.setReplayStage("parameter_arena")
-	resetSerializedParameterArena()
+	if !block.PrivateReplay {
+		resetSerializedParameterArena()
+	}
 	exec.setReplayStage("prepare_dependency_planner")
 
 	plannerPreparationStart := time.Now()
@@ -5427,41 +5881,73 @@ func ProcessBlock(
 	if err := bankSysvars.ValidateForExecution(); err != nil {
 		return nil, fmt.Errorf("invalid bank sysvar snapshot at slot %d: %w", block.Slot, err)
 	}
-	metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	if !block.PrivateReplay {
+		metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	} else if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.loadTime = time.Since(start)
+	}
 
 	slotCtxSetupStart := time.Now()
 	if err := exec.installSlotCtx(accts, parentAccts, accountMapCapacity, bankSysvars); err != nil {
 		return nil, err
 	}
 	slotCtx := exec.slotCtx
-	if requireAlpenglowBlockFooter(block, slotCtx, alpenglowClock) {
-		if err := validateAlpenglowFooterNanosecondClock(slotCtx, block); err != nil {
-			return nil, err
-		}
+	if err := results.openBank(block, slotCtx, requireAlpenglowBlockFooter(block, slotCtx, alpenglowClock), time.Time{}); err != nil {
+		return nil, err
 	}
 	slotCtx.NumSignatures = executionPlan.processedSignatures
 	metrics.GlobalBlockReplay.SlotCtxSetup.AddTimingSince(slotCtxSetupStart)
+	// A cone replay executes only the transactions one target depends on.
+	// Address lookups are resolved by now, which choosing them needs.
+	var cone *blockCone
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		if !block.PrivateReplay {
+			return nil, errors.New("a cone replay must be a private replay")
+		}
+		cone = use.cone
+		only := cone.choose(block.Transactions, use.hints)
+		if only == nil {
+			return nil, errNoCone
+		}
+		for idx := range executionPlan.execute {
+			executionPlan.execute[idx] = executionPlan.execute[idx] && only[idx]
+		}
+	}
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	var totalComputeUnitsConsumed uint64
 	start = time.Now()
 
+	recordFeeTransactions(slotCtx, block.Transactions) // resolved in place by the account load
 	exec.setReplayStage("tx_loop")
 	txLoopRegion := trace.StartRegion(exec.ctx, "TxLoop")
 	shouldVerifySignatures := !block.TransactionSignaturesVerified()
 	txComputeUnitsConsumed := make([]uint64, len(block.Transactions))
+	groupMetadata := metadata.beginGroup(slotCtx, block.Transactions, txParallelism)
+	groupResults := results.beginGroup(len(block.Transactions))
 	var txLoopErr error
 	if txParallelism > 0 {
-		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = parallelTxLoop(slotCtx, &exec.sigverifyWg, planner, block, executionPlan, txComputeUnitsConsumed, txParallelism, dbgOpts, shouldVerifySignatures)
+		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = parallelTxLoop(slotCtx, &exec.sigverifyWg, planner, block, executionPlan, txComputeUnitsConsumed, txParallelism, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults)
 	} else {
-		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = sequentialTxLoop(slotCtx, &exec.sigverifyWg, block, executionPlan, txComputeUnitsConsumed, dbgOpts, shouldVerifySignatures)
+		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = sequentialTxLoop(slotCtx, &exec.sigverifyWg, block, executionPlan, txComputeUnitsConsumed, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults)
 	}
 	txLoopRegion.End()
-	metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	if !block.PrivateReplay {
+		metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	}
 	if txLoopErr != nil {
 		// The partially executed SlotCtx is dropped unfinalized.
 		return nil, fmt.Errorf("execute transactions for slot %d: %w", block.Slot, txLoopErr)
 	}
+	metadata.finishGroup(groupMetadata)
 	slotCtx.TotalComputeUnitsConsumed = totalComputeUnitsConsumed
+	if cone != nil {
+		cone.loopTime = time.Since(start)
+		// The block is not finished: no end-of-block phase, bank hash or
+		// publication. The bank is only good for reading what the cone left.
+		exec.sigverifyWg.Wait()
+		metadata.sealPartial(block)
+		return slotCtx, nil
+	}
 
 	exec.txFeeAccumulator = txFeeAccumulator
 	exec.totalCU = totalComputeUnitsConsumed
@@ -5489,6 +5975,16 @@ func recordFullToReplayed(block *b.Block) time.Time {
 	metrics.GlobalBlockReplay.FullToReplayed.AddTiming(fullToReplayed)
 	_ = statsd.Duration(statsd.ReplayFullToReplayed, fullToReplayed, nil)
 	return now
+}
+
+// borrowedAccountArena is worker's arena for executing block's transactions.
+// The arenas belong to the node's own replay workers, so a private replay,
+// whose workers run at the same time, takes none and allocates on the heap.
+func borrowedAccountArena(block *b.Block, worker int) *arena.Arena[sealevel.BorrowedAccount] {
+	if (block != nil && block.PrivateReplay) || worker < 0 || worker >= len(sealevel.BorrowedAccountArenas) {
+		return nil
+	}
+	return sealevel.BorrowedAccountArenas[worker]
 }
 
 // MITHRIL_MODIFIED_COPY_SPLIT_LARGE=0 copies every modified account on one goroutine.

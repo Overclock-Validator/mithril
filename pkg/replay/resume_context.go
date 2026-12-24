@@ -121,6 +121,7 @@ func ResumeStateFromRootedContext(rc *state.ResumeContext, epochStakes map[uint6
 		PrevLamportsPerSignature: rc.PrevLamportsPerSig,
 		NumSignatures:            rc.NumSignatures,
 		Capitalization:           rc.Capitalization,
+		CapitalizationUnknown:    rc.CapitalizationUnknown,
 		SlotsPerYear:             rc.SlotsPerYear,
 		InflationInitial:         rc.InflationInitial,
 		InflationTerminal:        rc.InflationTerminal,

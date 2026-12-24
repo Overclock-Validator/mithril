@@ -2,6 +2,7 @@ package replay
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
@@ -14,6 +15,8 @@ import (
 )
 
 const nanosecondClockDataLen = 8
+
+var errFooterClockBounds = errors.New("footer nanosecond clock out of bounds")
 
 // NanosecondClockBounds mirrors Agave BlockComponentProcessor::nanosecond_time_bounds:
 // the footer producer time must satisfy lower <= t <= upper, where
@@ -140,7 +143,7 @@ func validateAlpenglowFooterNanosecondClock(slotCtx *sealevel.SlotCtx, block *b.
 		return fmt.Errorf("slot %d missing block footer", block.Slot)
 	}
 	if block.FooterProducerTimeNanos > uint64(math.MaxInt64) {
-		return fmt.Errorf("slot %d footer nanosecond clock out of bounds: producer time %d overflows i64", block.Slot, block.FooterProducerTimeNanos)
+		return fmt.Errorf("slot %d %w: producer time %d overflows i64", block.Slot, errFooterClockBounds, block.FooterProducerTimeNanos)
 	}
 	parentNanos, err := nanosecondClockAnchor(slotCtx)
 	if err != nil {
@@ -160,8 +163,8 @@ func validateAlpenglowFooterNanosecondClock(slotCtx *sealevel.SlotCtx, block *b.
 	producerNanos := int64(block.FooterProducerTimeNanos)
 	if producerNanos < lower || producerNanos > upper {
 		return fmt.Errorf(
-			"slot %d footer nanosecond clock out of bounds: producer=%d parent=%d bounds=[%d,%d]",
-			block.Slot, producerNanos, parentNanos, lower, upper,
+			"slot %d %w: producer=%d parent=%d bounds=[%d,%d]",
+			block.Slot, errFooterClockBounds, producerNanos, parentNanos, lower, upper,
 		)
 	}
 	return nil
@@ -211,10 +214,16 @@ func updateAlpenglowNanosecondClockAccount(slotCtx *sealevel.SlotCtx, block *b.B
 	// Agave update_clock_from_footer uses Rent::default().minimum_balance(), not the on-chain
 	// rent sysvar, and AccountSharedData::new (rent_epoch=0).
 	defaultRent := sealevel.NewDefaultRentSysvar()
+	balance := defaultRent.MinimumBalance(nanosecondClockDataLen)
+	// A replacement can discard a same-slot deposit. Replay's burn
+	// counter does not include this difference; do not report a stale total.
+	if acct.Lamports != balance {
+		slotCtx.RPCSupplyUncertain = true
+	}
 	acct.Owner = a.SystemProgramAddr
 	acct.Executable = false
 	acct.RentEpoch = 0
-	acct.Lamports = defaultRent.MinimumBalance(nanosecondClockDataLen)
+	acct.Lamports = balance
 	acct.Data = encodeNanosecondClockData(nanos)
 
 	if err := slotCtx.SetAccount(addr, acct); err != nil {

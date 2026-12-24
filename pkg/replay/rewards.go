@@ -7,13 +7,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/epochrewards"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/fees"
 	"github.com/Overclock-Validator/mithril/pkg/global"
@@ -532,7 +535,7 @@ func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, sl
 	updatedAccts, parentUpdatedAccts, voteRewardsDistributed := rewards.DistributeVotingRewards(acctsDb, streamResult.ValidatorRewards, slot, rewardLoader,
 		rewards.VotingRewardDistributionConfig{Features: f, Rent: fees.RentForSlot(slotCtx), VoteAccounts: voteCacheSnapshot, SelfCollectorRewards: streamResult.SelfCollectorRewards})
 	capitalizingVotingRewards := capitalizingVotingRewardDeposits(updatedAccts, parentUpdatedAccts, voteRewardsDistributed)
-	if err := replaceInflationRewardRecords(block, updatedAccts, parentUpdatedAccts, rpc.RewardTypeVoting, streamResult.VoteCommissions); err != nil {
+	if err := recordVotingRewards(block, updatedAccts, parentUpdatedAccts, streamResult); err != nil {
 		panic(err)
 	}
 
@@ -557,6 +560,9 @@ func beginPartitionedEpochRewardsDistribution(acctsDb *accountsdb.AccountsDb, sl
 	sealevel.SysvarCache.EpochRewards.Sysvar = &newEpochRewards
 
 	updatedAccts = append(updatedAccts, epochRewardsAcct.Clone())
+	if voteRewardsDistributed > math.MaxUint64-epochCtx.Capitalization {
+		epochCtx.rpcCapitalizationKnown = false
+	}
 	epochCtx.Capitalization += voteRewardsDistributed
 
 	return partitionedRewardsInfo, updatedAccts, parentUpdatedAccts,
@@ -606,13 +612,70 @@ func distributePartitionedEpochRewardsForSlot(acctsDb *accountsdb.AccountsDb, pa
 	return result.updated, result.parents, result.commissions
 }
 
-func replaceInflationRewardRecords(block *block.Block, updated, parents []*accounts.Account, rewardType rpc.RewardType, commissions map[solana.PublicKey]uint8) error {
+const rewardTypeVATDebit rpc.RewardType = "VATDebit"
+
+// Source rewards aren't evidence of a local balance change. Boundary votes survive
+// only for the diagnostic comparison, then replay replaces them before publication.
+func discardImportedInflation(block *block.Block, boundary bool) {
+	block.NumRewardPartitions = 0
+	block.Rewards = slices.DeleteFunc(block.Rewards, func(row rpc.BlockReward) bool {
+		return row.RewardType == rewardTypeVATDebit || epochrewards.IsStakingReward(row.RewardType) ||
+			(!boundary && row.RewardType == rpc.RewardTypeVoting)
+	})
+}
+
+// Capture balances before voting commissions can change the same accounts.
+func recordVATDebits(block *block.Block, updated []*accounts.Account, burn uint64) {
+	if burn > math.MaxInt64 {
+		panic(fmt.Sprintf("recordVATDebits at slot %d: burn %d overflows int64", block.Slot, burn))
+	}
+	for _, acct := range updated {
+		if acct.Key != a.IncineratorAddr {
+			block.Rewards = append(block.Rewards, rpc.BlockReward{
+				Pubkey: acct.Key, RewardType: rewardTypeVATDebit, Lamports: -int64(burn), PostBalance: acct.Lamports,
+			})
+		}
+	}
+}
+
+func recordVotingRewards(block *block.Block, updated, parents []*accounts.Account, calc *rewards.StreamingRewardsResult) error {
+	if err := replaceInflationRewardRecords(block, updated, parents, rpc.RewardTypeVoting, calc.VoteCommissions, nil); err != nil {
+		return err
+	}
+	block.NumRewardPartitions = calc.NumPartitions
+	emittedVoting := make(map[solana.PublicKey]struct{}, len(updated))
+	for _, acct := range updated {
+		if acct != nil && acct.Key != sealevel.SysvarEpochRewardsAddr {
+			emittedVoting[acct.Key] = struct{}{}
+		}
+	}
+	// An admitted self-collector with a credits-only redemption has a known
+	// post-debit balance. Don't create an account write just to report zero.
+	for _, row := range block.Rewards {
+		if _, ok := calc.CreditsOnlySelfCollectors[row.Pubkey]; !ok || row.RewardType != rewardTypeVATDebit {
+			continue
+		}
+		if _, emitted := emittedVoting[row.Pubkey]; emitted {
+			continue
+		}
+		reward := rpc.BlockReward{Pubkey: row.Pubkey, RewardType: rpc.RewardTypeVoting, PostBalance: row.PostBalance}
+		if value, ok := calc.VoteCommissions[row.Pubkey]; ok {
+			reward.Commission = &value
+		}
+		block.Rewards = append(block.Rewards, reward)
+	}
+	return nil
+}
+
+func replaceInflationRewardRecords(block *block.Block, updated, parents []*accounts.Account, rewardType rpc.RewardType, commissions map[solana.PublicKey]uint8, bank *sealevel.BankSysvars) error {
 	if block == nil {
 		return fmt.Errorf("record %s rewards: nil block", rewardType)
 	}
 	if len(updated) != len(parents) {
 		return fmt.Errorf("record %s rewards at slot %d: %d updated accounts, %d parents", rewardType, block.Slot, len(updated), len(parents))
 	}
+	history, hasHistory := bank.StakeHistory()
+	var rateEpoch *uint64
 	records := make([]rpc.BlockReward, 0, len(updated))
 	for index, account := range updated {
 		if account == nil || account.Key == sealevel.SysvarEpochRewardsAddr {
@@ -629,23 +692,41 @@ func replaceInflationRewardRecords(block *block.Block, updated, parents []*accou
 		if amount > math.MaxInt64 {
 			return fmt.Errorf("record %s rewards at slot %d: account %s reward %d overflows int64", rewardType, block.Slot, account.Key, amount)
 		}
-		if rewardType == rpc.RewardTypeStaking && amount == 0 {
-			continue
+		kind := rewardType
+		if rewardType == rpc.RewardTypeStaking {
+			if amount == 0 {
+				continue
+			}
+			if !hasHistory {
+				return fmt.Errorf("record staking rewards at slot %d: missing stake history", block.Slot)
+			}
+			if len(records) == 0 && block.Features.IsActive(features.ReduceStakeWarmupCooldown) {
+				schedule, ok := bank.EpochSchedule()
+				if !ok || schedule.SlotsPerEpoch == 0 {
+					return fmt.Errorf("record staking rewards at slot %d: missing epoch schedule", block.Slot)
+				}
+				rateEpoch = newWarmupCooldownRateEpoch(&schedule, block.Features)
+			}
+			// Classify the credited delegation, not its state in the rewarded epoch.
+			state, err := sealevel.UnmarshalStakeState(account.Data)
+			if err != nil || state.Status != sealevel.StakeStateV2StatusStake {
+				return fmt.Errorf("record staking rewards at slot %d: invalid stake account %s", block.Slot, account.Key)
+			}
+			if state.Stake.Stake.Delegation.StakeActivatingAndDeactivatingV2(block.Epoch, &history, rateEpoch).Effective == 0 {
+				kind = epochrewards.RewardTypeDeactivatedStake
+			}
 		}
 		var commission *uint8
 		if value, ok := commissions[account.Key]; ok {
 			commission = &value
 		}
 		records = append(records, rpc.BlockReward{
-			Pubkey: account.Key, Lamports: int64(amount), PostBalance: account.Lamports, RewardType: rewardType, Commission: commission,
+			Pubkey: account.Key, Lamports: int64(amount), PostBalance: account.Lamports, RewardType: kind, Commission: commission,
 		})
 	}
-	kept := block.Rewards[:0]
-	for _, reward := range block.Rewards {
-		if reward.RewardType != rewardType {
-			kept = append(kept, reward)
-		}
-	}
+	kept := slices.DeleteFunc(block.Rewards, func(row rpc.BlockReward) bool {
+		return row.RewardType == rewardType || rewardType == rpc.RewardTypeStaking && epochrewards.IsStakingReward(row.RewardType)
+	})
 	block.Rewards = append(kept, records...)
 	return nil
 }

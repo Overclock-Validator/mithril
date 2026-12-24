@@ -138,6 +138,18 @@ func txAccountMetaListFast(tx *solana.Transaction) ([]*solana.AccountMeta, error
 	return out, nil
 }
 
+// NonceInstruction returns the leading nonce instruction with the same
+// signer and writability checks used during execution. Resolve lookups first.
+func NonceInstruction(tx *solana.Transaction, f *features.Features) (sealevel.Instruction, bool) {
+	if _, nonce, resolved := advancedNonce(tx); nonce && resolved {
+		instrs, _, _, err := instrsAndAcctMetasFromTx(tx, f)
+		if err == nil && len(instrs) > 0 && sealevel.IsNonceInstr(instrs[0]) {
+			return instrs[0], true
+		}
+	}
+	return sealevel.Instruction{}, false
+}
+
 func instrsAndAcctMetasFromTx(tx *solana.Transaction, f *features.Features) ([]sealevel.Instruction, [][]sealevel.InstructionAccount, []*solana.AccountMeta, error) {
 	numInstrs := len(tx.Message.Instructions)
 	instrs := make([]sealevel.Instruction, 0, numInstrs)
@@ -844,7 +856,7 @@ func processTransactionComputeUnits(execCtx *sealevel.ExecutionCtx) uint64 {
 }
 
 func ProcessTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, tx *solana.Transaction, txMeta *rpc.TransactionMeta, dbgOpts *DebugOptions, arena *arena.Arena[sealevel.BorrowedAccount], shouldVerifySignatures bool) (*fees.TxFeeInfo, uint64, error) {
-	return processTransaction(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, arena, shouldVerifySignatures, nil, nil)
+	return processTransactionWithResult(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, arena, shouldVerifySignatures, nil, nil, nil, nil)
 }
 
 // processTransaction is ProcessTransaction. A non-nil executed output, from an
@@ -856,6 +868,39 @@ func ProcessTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, 
 // before the execution context returns to any caller. Independent callers
 // retain atomics.
 func processTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, tx *solana.Transaction, txMeta *rpc.TransactionMeta, dbgOpts *DebugOptions, arena *arena.Arena[sealevel.BorrowedAccount], shouldVerifySignatures bool, executed *LoadAndExecuteTransactionOutput, timings *metrics.TransactionTimings) (*fees.TxFeeInfo, uint64, error) {
+	return processTransactionWithResult(slotCtx, sigverifyWg, tx, txMeta, dbgOpts, arena, shouldVerifySignatures, executed, timings, nil, nil)
+}
+
+// processTransactionWithResult is processTransaction with optional history
+// outputs. capture receives the transaction's status metadata and result its
+// signature outcome; both are nil on the ordinary node path.
+//
+// An early execution records no logs or inner instructions, so a transaction
+// whose metadata is being captured is always executed here, even when an
+// executed output is offered.
+func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, tx *solana.Transaction, txMeta *rpc.TransactionMeta, dbgOpts *DebugOptions, arena *arena.Arena[sealevel.BorrowedAccount], shouldVerifySignatures bool, executed *LoadAndExecuteTransactionOutput, timings *metrics.TransactionTimings, capture *transactionMetadataCapture, result *transactionResultCapture) (feeInfo *fees.TxFeeInfo, computeUnits uint64, executionErr error) {
+	if result != nil {
+		*result = transactionResultCapture{log: result.log}
+	}
+	if capture != nil {
+		// readMints belongs to the group, set when the group began.
+		*capture = transactionMetadataCapture{budget: capture.budget, readMints: capture.readMints, writes: capture.writes}
+	}
+	// A watched transaction is also captured for the wallet RPC index. That
+	// capture reads post-state once every other step below has finished, so its
+	// deferred finish is registered first and runs last.
+	// A private replay publishes nothing, so it captures nothing for the index.
+	var rpcCap *rpcCapture
+	if !slotCtx.PrivateReplay {
+		rpcCap = startRPCCapture(tx)
+	}
+	if rpcCap != nil {
+		defer func() { rpcCap.finish(slotCtx, tx, feeInfo, computeUnits, executionErr) }()
+	}
+	var hintTxErr *TransactionError
+	if slotCtx.ReplayHints != nil {
+		defer func() { replayHintsAtOutcome(slotCtx, tx, computeUnits, executionErr != nil, hintTxErr) }()
+	}
 	if trace.IsEnabled() && slotCtx.TraceCtx != nil {
 		regionType := "ProcessTransaction"
 		if tx.IsVote() {
@@ -906,14 +951,73 @@ func processTransaction(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.WaitGroup, 
 		defer mlog.Log.DisableInfLogging()
 	}
 
+	var metadata *transactionMetadata
+	if capture != nil {
+		metadata, capture.Err = prepareTransactionMetadata(slotCtx, tx, capture.budget)
+		if capture.Err == nil && capture.readMints {
+			if capture.Err = metadata.preTokens.readMints(slotCtx); capture.Err != nil {
+				metadata = nil
+			}
+		}
+	}
+
 	// Execute via pure function
 	var output LoadAndExecuteTransactionOutput
-	if executed != nil {
+	if executed != nil && metadata == nil && rpcCap == nil {
 		output = *executed
 	} else {
 		input := transactionExecutionInput(slotCtx, tx, txMeta, arena, debugTx, captureTx)
+		input.subscriptionLogs = result != nil && result.log != nil && !slotCtx.PrivateReplay
 		input.TimingRecorder = timings
+		if metadata != nil {
+			input.RecordLogs = true
+			input.boundedMetadata = true
+			input.RecordInnerInstructions = true
+		}
+		if rpcCap != nil {
+			// A watched transaction also needs inner instructions and
+			// pre-fee account images not retained by early execution.
+			input.CapturePreBalances = true
+			input.CapturePreAccounts = true
+			input.RecordLogs = true
+			input.RecordInnerInstructions = true
+		}
 		output = LoadAndExecuteTransaction(input)
+	}
+	if rpcCap != nil {
+		rpcCap.observe(&output)
+	}
+	hintTxErr = output.ProcessingResult.TransactionError
+	if result != nil {
+		defer func() {
+			if feeInfo != nil {
+				result.finish(tx, output.ProcessingResult.TransactionError)
+				if l := result.log; l != nil {
+					if slotCtx.PrivateReplay || hintUseOf(slotCtx) != nil {
+						l.budget = nil
+					} else {
+						l.observe(tx, &output)
+					}
+				}
+			}
+		}()
+	}
+	if metadata != nil {
+		defer func() {
+			if feeInfo == nil {
+				return
+			}
+			capture.Err = metadata.finish(slotCtx, tx, output, feeInfo.TotalFee, capture.budget)
+			if capture.Err == nil && capture.writes != nil {
+				metadata.writes = capture.writes.take(slotCtx, tx, &output)
+			}
+			if capture.Err == nil && capture.readMints {
+				capture.Err = metadata.postTokens.readMints(slotCtx)
+			}
+			if capture.Err == nil {
+				capture.Record = metadata
+			}
+		}()
 	}
 
 	execCtx := output.ExecCtx

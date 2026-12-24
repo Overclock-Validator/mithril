@@ -96,11 +96,7 @@ func stageRewardEpochDelegatedStakes(
 		Executable: false,
 		RentEpoch:  0,
 	}
-	if updated.Lamports >= parent.Lamports {
-		replayCtx.Capitalization = safemath.SaturatingAddU64(replayCtx.Capitalization, updated.Lamports-parent.Lamports)
-	} else {
-		replayCtx.Capitalization = safemath.SaturatingSubU64(replayCtx.Capitalization, parent.Lamports-updated.Lamports)
-	}
+	replayCtx.adjustEpochAccountCapitalization(parent.Lamports, updated.Lamports)
 	return updated.Clone(), parent, nil
 }
 

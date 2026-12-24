@@ -273,7 +273,7 @@ func TestFoldsWriteDelegatedStakeIntoResumeContext(t *testing.T) {
 			contexts[slot] = &state.ResumeContext{Slot: slot}
 		}
 		fc := &fakeCommitter{durable: accounts.NewMemAccounts()}
-		promoted, err := promoteRootedBatchedWithStakeTotals(overlay, 6, map[uint64][32]byte{}, contexts, fc, 1, "", false, tracker)
+		promoted, err := promoteRootedBatchedWithStakeTotals(overlay, 6, map[uint64][32]byte{}, contexts, fc, 1, "", false, tracker, nil)
 		require.NoError(t, err)
 		assert.Equal(t, uint64(6), promoted)
 		assert.Equal(t, voteDelegation{stake: 20, accounts: 1}, decodeCtx(fc.ctxs[5])[vote])

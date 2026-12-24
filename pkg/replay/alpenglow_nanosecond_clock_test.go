@@ -5,6 +5,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
@@ -46,6 +47,14 @@ func TestAlpenglowNanosecondClockUsesDefaultRentAndRentEpochZero(t *testing.T) {
 	defaultRent := sealevel.NewDefaultRentSysvar()
 	require.Equal(t, defaultRent.MinimumBalance(nanosecondClockDataLen), acct.Lamports)
 	require.Equal(t, encodeNanosecondClockData(1782240542728820757), acct.Data)
+	require.True(t, slotCtx.RPCSupplyUncertain, "creating the account changed supply")
+	slotCtx.RPCSupplyUncertain = false
+	require.NoError(t, updateAlpenglowNanosecondClockAccount(slotCtx, block))
+	require.False(t, slotCtx.RPCSupplyUncertain)
+	acct.Lamports++
+	require.NoError(t, slotCtx.SetAccount(NanosecondClockAccountAddr(), acct))
+	require.NoError(t, updateAlpenglowNanosecondClockAccount(slotCtx, block))
+	require.True(t, slotCtx.RPCSupplyUncertain, "replacing a funded account discarded a lamport")
 }
 
 func TestAlpenglowFooterProducerTimeNanosPrefersFooterNanos(t *testing.T) {
@@ -138,11 +147,20 @@ func TestValidateAlpenglowFooterNanosecondClockBounds(t *testing.T) {
 				HasAlpenglowFooter:      true,
 				FooterProducerTimeNanos: tc.producer,
 			}
-			err := validateAlpenglowFooterNanosecondClock(slotCtx, block)
+			var session TransactionResultSession
+			var events []SlotUpdate
+			session.SetSlotUpdateSink(func(u SlotUpdate) { events = append(events, u) })
+			capture := blockResultCapture{session: &session}
+			err := capture.openBank(block, slotCtx, true, time.UnixMilli(123))
+			require.Equal(t, int64(123), events[0].Timestamp)
 			if tc.wantError {
 				require.ErrorContains(t, err, "nanosecond clock out of bounds")
+				require.Len(t, events, 2)
+				require.Equal(t, "dead", events[1].Type)
+				require.Equal(t, errFooterClockBounds.Error(), events[1].Err)
 			} else {
 				require.NoError(t, err)
+				require.Len(t, events, 1)
 			}
 		})
 	}

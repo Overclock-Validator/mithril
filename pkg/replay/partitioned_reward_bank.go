@@ -128,8 +128,8 @@ func PrepareLeaderEpochRewards(slotCtx *sealevel.SlotCtx, block *b.Block, plan *
 		return nil, nil
 	}
 	receipt := &LeaderEpochRewards{updated: result.updated, parents: result.parents}
-	metadata := &b.Block{Slot: block.Slot}
-	if err := replaceInflationRewardRecords(metadata, result.updated, result.parents, rpc.RewardTypeStaking, result.commissions); err != nil {
+	metadata := &b.Block{Slot: block.Slot, Epoch: block.Epoch, Features: slotCtx.Features}
+	if err := replaceInflationRewardRecords(metadata, result.updated, result.parents, rpc.RewardTypeStaking, result.commissions, slotCtx.BankSysvars()); err != nil {
 		return nil, err
 	}
 	receipt.records = metadata.Rewards

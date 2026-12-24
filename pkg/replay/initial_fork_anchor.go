@@ -94,8 +94,10 @@ func seedInitialRootAnchor(tail *unrootedTail, source sealevel.AccountReader, bl
 	// working context; replaying a sibling must apply the migration exactly once.
 	if resume != nil {
 		parentForkState.ctx.Capitalization = resume.Capitalization
+		parentForkState.ctx.rpcCapitalizationKnown = resume.Capitalization != 0 && !resume.CapitalizationUnknown
 	} else if persisted != nil {
 		parentForkState.ctx.Capitalization = persisted.ManifestCapitalization
+		parentForkState.ctx.rpcCapitalizationKnown = persisted.ManifestCapitalization != 0
 	} else {
 		return fmt.Errorf("initial fork parent is missing checkpoint capitalization")
 	}
@@ -119,11 +121,12 @@ func seedInitialRootAnchor(tail *unrootedTail, source sealevel.AccountReader, bl
 		EvictedBlockhash:   base58.Encode(block.LatestEvictedBlockhash[:]), Blockhash: base58.Encode(block.LastBlockhash[:]),
 		RecentBlockhashes: EncodeRecentBlockhashes(&recent), SlotHashes: EncodeSlotHashes(&hashes),
 		Clock: base64.StdEncoding.EncodeToString(clock.MustMarshal()), TransactionCount: &count,
-		Capitalization: parentForkState.ctx.Capitalization, SlotsPerYear: forkState.ctx.SlotsPerYear,
+		SlotsPerYear:     forkState.ctx.SlotsPerYear,
 		InflationInitial: forkState.ctx.Inflation.Initial, InflationTerminal: forkState.ctx.Inflation.Terminal,
 		InflationTaper: forkState.ctx.Inflation.Taper, InflationFoundation: forkState.ctx.Inflation.FoundationVal,
 		InflationFoundationTerm: forkState.ctx.Inflation.FoundationTerm,
 	}
+	parentForkState.ctx.checkpointCapitalization(ctx)
 	if resume != nil && resume.HasParentAlpenglowBlockID && resume.HasParentAlpenglowChainedMerkleRoot {
 		ctx.AlpenglowBlockID = resume.ParentAlpenglowBlockID.String()
 		ctx.AlpenglowChainedMerkleRoot = resume.ParentAlpenglowChainedMerkleRoot.String()

@@ -86,7 +86,7 @@ func TestInitialForkAnchorAllowsSwitchBeforeFirstFold(t *testing.T) {
 	tip, beforeUnwind := tail.StateVersion()
 	require.Equal(t, uint64(8), tip)
 	require.Zero(t, beforeUnwind&1)
-	rs, bankSysvars, reason := tryInLoopUnwind(&CertifiedSwitch{Slot: 8}, tail, &state.MithrilState{LastRootedSlot: 7}, schedule, 0, nil)
+	rs, bankSysvars, reason := tryInLoopUnwind(&CertifiedSwitch{Slot: 8}, tail, &state.MithrilState{LastRootedSlot: 7}, schedule, 0, nil, nil)
 	tip, afterUnwind := tail.StateVersion()
 	require.Zero(t, tip)
 	require.Zero(t, afterUnwind&1)
@@ -106,12 +106,14 @@ func TestInitialForkAnchorUsesCheckpointCapitalizationBeforeMigration(t *testing
 	block := &b.Block{Slot: 8, ParentSlot: 7, BlockHeight: 6, ParentBankhash: [32]byte{7},
 		AcctsLtHash: new(lthash.LtHash).InitWithHash(make([]byte, 2048)), PrevFeeRateGovernor: &sealevel.FeeRateGovernor{}}
 	persisted := &state.MithrilState{ManifestCapitalization: 999}
-	resume := &ResumeState{ParentSlot: 7, Capitalization: 123}
-	working := &replayForkState{ctx: ReplayCtx{Capitalization: 456}}
+	resume := &ResumeState{ParentSlot: 7, Capitalization: 123, CapitalizationUnknown: true}
+	working := &replayForkState{ctx: ReplayCtx{Capitalization: 456, rpcCapitalizationKnown: true}}
 	require.NoError(t, seedInitialRootAnchor(tail, source, block, resume, persisted, working))
 	require.Equal(t, uint64(123), tail.rootContext.Capitalization)
+	require.True(t, tail.rootContext.CapitalizationUnknown)
 	var restored ReplayCtx
 	tail.rootForkState.restore(&restored)
 	require.Equal(t, uint64(123), restored.Capitalization)
+	require.False(t, restored.rpcCapitalizationKnown)
 	require.Equal(t, uint64(456), working.ctx.Capitalization)
 }

@@ -11,7 +11,6 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
-	"github.com/Overclock-Validator/mithril/pkg/arena"
 	"github.com/Overclock-Validator/mithril/pkg/bankhash"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/fees"
@@ -84,6 +83,9 @@ type blockExecution struct {
 
 	// Retained across global metric resets while a speculative stream waits.
 	accountLoader metrics.AccountLoader
+
+	metadata *blockMetadataCapture
+	results  *blockResultCapture
 }
 
 // newBlockExecution installs the per-bank trace task, the stage watchdog and
@@ -117,7 +119,7 @@ func newBlockExecution(
 	// Block accounts/sysvars load through the unrooted tail (overlay→durable)
 	// so execution sees confirmed-but-unrooted state.
 	exec.blockSrc = tail
-	if block != nil {
+	if block != nil && !block.PrivateReplay {
 		clearWorkAheadRan(block.Slot) // this attempt's early executions set it again
 	}
 
@@ -154,6 +156,10 @@ func newBlockExecution(
 			now := time.Now()
 			stageTimes[stageName] += now.Sub(stageStart)
 			stageStart = now
+		}
+		if block.PrivateReplay {
+			clear(stageTimes)
+			return
 		}
 		if metrics.GlobalBlockReplay.ReplayStages == nil {
 			metrics.GlobalBlockReplay.ReplayStages = make(map[string]metrics.Timing, len(stageTimes))
@@ -223,6 +229,12 @@ func (exec *blockExecution) close() {
 	if exec.task != nil {
 		exec.task.End()
 	}
+	if exec.results != nil && !exec.results.sealed {
+		exec.results.fail(errors.New("block execution did not finish"))
+	}
+	if exec.metadata != nil && exec.metadata.Record == nil {
+		exec.metadata.fail(errors.New("block execution did not finish"))
+	}
 }
 
 // installSlotCtx publishes the loaded parent snapshot and derived bank sysvars
@@ -267,7 +279,9 @@ func (exec *blockExecution) open() error {
 	defer exec.captureAccountLoader()()
 	block := exec.block
 	exec.setReplayStage("parameter_arena")
-	resetSerializedParameterArena()
+	if !block.PrivateReplay {
+		resetSerializedParameterArena()
+	}
 
 	start := time.Now()
 	exec.setReplayStage("load_accounts")
@@ -280,7 +294,9 @@ func (exec *blockExecution) open() error {
 	if err := bankSysvars.ValidateForExecution(); err != nil {
 		return fmt.Errorf("invalid bank sysvar snapshot at slot %d: %w", block.Slot, err)
 	}
-	metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	if !exec.block.PrivateReplay {
+		metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	}
 
 	slotCtxSetupStart := time.Now()
 	if err := exec.installSlotCtx(accts, parentAccts, accountMapCapacity, bankSysvars); err != nil {
@@ -390,13 +406,16 @@ func (exec *blockExecution) executeTransactionGroup(txs []*solana.Transaction, i
 	if err := exec.loadTransactionAccounts(view); err != nil {
 		return err
 	}
+	recordFeeTransactions(exec.slotCtx, txs)
 
 	exec.setReplayStage("tx_loop")
 	start := time.Now()
 	txLoopRegion := trace.StartRegion(exec.ctx, "TxLoop")
 	feeInfos, computeUnits, err := exec.runTransactionGroup(txs, execute, shouldVerifySignatures, base)
 	txLoopRegion.End()
-	metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	if !exec.block.PrivateReplay {
+		metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	}
 	if err != nil {
 		return err
 	}
@@ -420,6 +439,9 @@ func (exec *blockExecution) executeTransactionGroup(txs []*solana.Transaction, i
 // Only the replay goroutine may enter this scope; loader workers are joined
 // before it exits. Discarded streams never publish their retained totals.
 func (exec *blockExecution) captureAccountLoader() func() {
+	if exec.block != nil && exec.block.PrivateReplay {
+		return func() {}
+	}
 	previous := metrics.GlobalBlockReplay.AccountLoader
 	metrics.GlobalBlockReplay.AccountLoader = metrics.AccountLoader{}
 	return func() {
@@ -510,6 +532,8 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 	if !canUseDependencyPlanner(view) {
 		return nil, nil, errors.New("streaming group has unresolved address tables")
 	}
+	metadata := exec.metadata.beginGroup(slotCtx, txs, workers)
+	results := exec.results.beginGroup(len(txs))
 	var plan *dependencyPlan
 	if workers > 1 {
 		plannerBuildStart := time.Now()
@@ -523,11 +547,12 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 				continue
 			}
 			var txErr error
-			feeInfos[idx], computeUnits[idx], txErr = ProcessTransaction(slotCtx, &exec.sigverifyWg, tx, nil, dbgOpts, nil, shouldVerifySignatures)
+			feeInfos[idx], computeUnits[idx], txErr = processTransactionWithResult(slotCtx, &exec.sigverifyWg, tx, nil, dbgOpts, nil, shouldVerifySignatures, nil, nil, metadata.transaction(idx), results.transaction(idx))
 			if feeInfos[idx] == nil {
 				return nil, nil, unprocessableTransactionError(base+idx, txErr)
 			}
 		}
+		exec.metadata.finishGroup(metadata)
 		return feeInfos, computeUnits, nil
 	}
 
@@ -539,17 +564,25 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 	done := make(chan int, len(txs))
 	plannerDone := make(chan struct{})
 	workAhead := newWorkAhead(slotCtx, view, execute, dbgOpts)
+	if workAhead != nil {
+		workAhead.subscriptionLogs = len(results) != 0 && results[0].log != nil
+	}
+	if metadata.capturesEveryTransaction() {
+		// Every transaction must execute in order to be captured, so an early
+		// execution could never be adopted.
+		workAhead = nil
+	}
 	processTx := func(workerIdx, idx int) {
 		if !execute[idx] {
 			return
 		}
-		var workerArena *arena.Arena[sealevel.BorrowedAccount]
-		if workerIdx < len(sealevel.BorrowedAccountArenas) {
-			workerArena = sealevel.BorrowedAccountArenas[workerIdx]
-		}
+		workerArena := borrowedAccountArena(exec.block, workerIdx)
 		executed, release := workAhead.claim(idx)
+		if metadata.transaction(idx) != nil {
+			executed = nil // a captured transaction executes here, not early
+		}
 		execStart := time.Now()
-		feeInfos[idx], computeUnits[idx], txErrors[idx] = processTransaction(slotCtx, &exec.sigverifyWg, txs[idx], nil, dbgOpts, workerArena, shouldVerifySignatures, executed, timings.at(workerIdx))
+		feeInfos[idx], computeUnits[idx], txErrors[idx] = processTransactionWithResult(slotCtx, &exec.sigverifyWg, txs[idx], nil, dbgOpts, workerArena, shouldVerifySignatures, executed, timings.at(workerIdx), metadata.transaction(idx), results.transaction(idx))
 		execElapsed := time.Since(execStart)
 		release()
 		workAhead.verify(idx, txErrors[idx], computeUnits[idx])
@@ -557,7 +590,7 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 	}
 	if directDispatch && schedulingOnFor(slotCtx.Slot) {
 		metrics.GlobalBlockReplay.DependencyPlannerDispatch.AddTiming(
-			runDependencyPlan(plan, workers, workAhead, scheduleFor(txs, slotCtx.Slot), nil, processTx))
+			runDependencyPlan(plan, workers, workAhead, hintedSchedule(slotCtx, txs, scheduleFor(txs, slotCtx.Slot)), nil, processTx))
 	} else {
 		go func() {
 			defer close(plannerDone)
@@ -599,6 +632,7 @@ func (exec *blockExecution) runTransactionGroup(txs []*solana.Transaction, execu
 			return nil, nil, unprocessableTransactionError(base+idx, txErrors[idx])
 		}
 	}
+	exec.metadata.finishGroup(metadata)
 	return feeInfos, computeUnits, nil
 }
 
@@ -643,7 +677,10 @@ func unprocessableTransactionError(index int, err error) error {
 // it writes the block's timing row. A bank whose tail fails is abandoned, so
 // its measurement is joined here, before the caller discards the bank.
 func (exec *blockExecution) finalize() (*sealevel.SlotCtx, error) {
-	chain := blockLongestChain.start(exec.slotCtx, exec.executedTransactions(), exec.computeUnits)
+	var chain *longestChainPass
+	if !exec.block.PrivateReplay {
+		chain = blockLongestChain.start(exec.slotCtx, exec.executedTransactions(), exec.computeUnits)
+	}
 	slotCtx, err := exec.finalizeTail()
 	if err != nil {
 		blockLongestChain.abandon(chain)
@@ -677,6 +714,9 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	if err := distributeBlockTxFees(slotCtx, block, &txFeeAccumulator); err != nil {
 		return nil, err
 	}
+	if err := recordBlockFeeReward(block, slotCtx, &txFeeAccumulator); err != nil {
+		return nil, err
+	}
 	metrics.GlobalBlockReplay.Reward.AddTimingSince(start)
 
 	start = time.Now()
@@ -697,7 +737,7 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	var voteVersions votePublicationVersions
 	if alpenglowClock {
 		footerClockStart := time.Now()
-		if err := applyAlpenglowFooterClock(slotCtx, block, bankEpochSchedule); err != nil {
+		if err := applyAlpenglowFooterClockWithCache(slotCtx, block, bankEpochSchedule, !block.PrivateReplay); err != nil {
 			metrics.GlobalBlockReplay.AlpenglowFooterClock.AddTimingSince(footerClockStart)
 			return nil, fmt.Errorf("apply alpenglow footer clock at slot %d: %w", block.Slot, err)
 		}
@@ -754,10 +794,15 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	slotCtx.PrehashedSkip = nil
 	slotCtx.PrehashedVotePublished = nil
 	metrics.GlobalBlockReplay.BankHash.AddTimingSince(start)
-	if alpenglowClock {
+	if alpenglowClock && !(block.PrivateReplay && block.PrivateNoBankhash) {
 		footerVerificationStart := time.Now()
 		footerVerificationErr := verifyAlpenglowBlockFooter(slotCtx, block, alpenglowClock)
 		metrics.GlobalBlockReplay.AlpenglowFooterVerification.AddTimingSince(footerVerificationStart)
+		if footerVerificationErr != nil && block.PrivateReplay {
+			// A side replay's mismatch is its caller's to handle: no
+			// consensus artifact, and no say in the node's work-ahead state.
+			return nil, footerVerificationErr
+		}
 		if footerVerificationErr != nil {
 			writeFooterBankhashMismatchArtifact(footerVerificationErr, block, slotCtx, writableAccts, modifiedAccts)
 			// If this is the replay of a slot whose first attempt, with early
@@ -767,18 +812,24 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	}
 	// The replay of a slot the footer shutoff refused: the verdict compares
 	// the hashes itself, which matters when the clock mode above did not.
-	if err := workAheadReplayVerdict(block, slotCtx.FinalBankhash, nil); err != nil {
-		writeFooterBankhashMismatchArtifact(err, block, slotCtx, writableAccts, modifiedAccts)
-		return nil, err
+	// A private replay runs no early executions and answers to its caller,
+	// which holds the bank hash the node computed for this slot.
+	if !block.PrivateReplay {
+		if err := workAheadReplayVerdict(block, slotCtx.FinalBankhash, nil); err != nil {
+			writeFooterBankhashMismatchArtifact(err, block, slotCtx, writableAccts, modifiedAccts)
+			return nil, err
+		}
+		// Early executions are only ever accepted in a block whose computed bank
+		// hash was just compared with its footer's (work_ahead_guard.go).
+		if err := workAheadRequireFooterHash(block, slotCtx.FinalBankhash); err != nil {
+			return nil, err
+		}
+		if err := verifyCaptureBankHash(block.Slot, slotCtx.FinalBankhash); err != nil {
+			return nil, err
+		}
 	}
-	// Early executions are only ever accepted in a block whose computed bank
-	// hash was just compared with its footer's (work_ahead_guard.go).
-	if err := workAheadRequireFooterHash(block, slotCtx.FinalBankhash); err != nil {
-		return nil, err
-	}
-	if err := verifyCaptureBankHash(block.Slot, slotCtx.FinalBankhash); err != nil {
-		return nil, err
-	}
+
+	sealReplayHints(slotCtx, block)
 
 	// Bankhash consensus enforcement is handled in the replay loop (not here)
 	// because forkchoice is fed after ProcessBlock returns — checking here would
@@ -812,7 +863,8 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	// Buffer this slot's writes + bankhash in the unrooted tail (always, even
 	// when empty, so the bankhash is recorded). Nothing reaches disk here: rooted
 	// slots become durable only when promotion folds them.
-	recordSlotStakeChange(tail, slotCtx, modifiedAccts)
+	recordSlotChanges(tail, slotCtx, modifiedAccts)
+	discoverTokenAccounts(slotCtx, modifiedAccts)
 	if preparedLayerCh != nil {
 		tail.(*unrootedTail).AddPrepared(slotCtx.Slot, <-preparedLayerCh, persistedBankhash)
 	} else {
@@ -828,8 +880,15 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 		return nil, fmt.Errorf("commit transaction statuses for slot %d after bank state commit: %w", block.Slot, statusRes.err)
 	}
 
-	global.IncrTransactionCount(executionPlan.processedTxCount)
+	if !block.PrivateReplay {
+		global.IncrTransactionCount(executionPlan.processedTxCount)
+	}
 	setReplayStage("done")
+	if exec.metadata != nil || exec.results != nil {
+		exec.sigverifyWg.Wait()
+		exec.metadata.seal(block, slotCtx)
+		exec.results.seal(block)
+	}
 	exec.recordStages()
 	return slotCtx, err
 }

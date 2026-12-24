@@ -46,7 +46,7 @@ func TestResumeContextFieldTripwire(t *testing.T) {
 	// initial-block stake setup (startStartupStakeScan). Only fold contexts carry
 	// it; the in-loop unwind's retained contexts never do, so that path rescans
 	// durable state as mainline always did, and the fold tracker keeps running.
-	const wired = 25 // 23 execution fields + checkpoint ref + delegated stake totals
+	const wired = 26 // 23 execution fields + checkpoint ref + delegated stake totals + RPC supply validity
 	if n := reflect.TypeOf(state.ResumeContext{}).NumField(); n != wired {
 		t.Fatalf("state.ResumeContext has %d fields but %d are wired through the resume/unwind restoration path — wire the new field(s) end-to-end, then update this count", n, wired)
 	}
@@ -96,6 +96,7 @@ func TestResumeStateFromRootedContextRoundTrip(t *testing.T) {
 		SlotHashes:                 []state.SlotHashEntry{{Slot: 899, Hash: base58.Encode(entryBH)}},
 		Clock:                      base64.StdEncoding.EncodeToString(clock),
 		Capitalization:             42_000_000,
+		CapitalizationUnknown:      true,
 		SlotsPerYear:               78840000,
 		InflationInitial:           0.08,
 		InflationTerminal:          0.015,
@@ -131,6 +132,7 @@ func TestResumeStateFromRootedContextRoundTrip(t *testing.T) {
 	assert.Equal(t, uint64(899), (*rs.SlotHashes)[0].Slot)
 	assert.Equal(t, clock, rs.Clock)
 	assert.Equal(t, uint64(42_000_000), rs.Capitalization)
+	assert.True(t, rs.CapitalizationUnknown)
 	assert.Equal(t, float64(78840000), rs.SlotsPerYear)
 	assert.Equal(t, 0.08, rs.InflationInitial)
 	assert.Equal(t, 0.015, rs.InflationTerminal)
@@ -252,7 +254,7 @@ func TestTryInLoopUnwindFallsBackWhenVoteStakeMutationUnjournaled(t *testing.T) 
 	// carries the parent's transaction count so the discarded fork's txs can be
 	// dropped from the running count.
 	resetVoteStakeDirty()
-	rs, bankSysvars, _ := tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil)
+	rs, bankSysvars, _ := tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil, nil)
 	require.NotNil(t, rs, "clean unwind should succeed in-loop")
 	require.NotNil(t, bankSysvars, "clean unwind returns its exact parent sysvars")
 	assert.Equal(t, uint64(7), bankSysvars.Slot())
@@ -266,7 +268,7 @@ func TestTryInLoopUnwindFallsBackWhenVoteStakeMutationUnjournaled(t *testing.T) 
 	// An explicitly unjournaled mutation in the UNWOUND suffix cannot be
 	// undone. Accepted execution mutations exercise the journal in fork_cache_test.
 	markVoteStakeDirty(8)
-	rs, _, reason := tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil)
+	rs, _, reason := tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil, nil)
 	assert.Nil(t, rs, "dirty cache in the unwound suffix must force the rooted re-replay fallback")
 	assert.Equal(t, unwindFallbackVoteStakeDirty, reason)
 	resetVoteStakeDirty()
@@ -275,7 +277,7 @@ func TestTryInLoopUnwindFallsBackWhenVoteStakeMutationUnjournaled(t *testing.T) 
 	// Keep the conservative fallback even though journaled retained writes are
 	// now preserved without reloading the cache from durable storage.
 	markVoteStakeDirty(7) // retained slot; rooted watermark is 0
-	rs, _, reason = tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil)
+	rs, _, reason = tryInLoopUnwind(sw, newTail(), mithrilState, sched, epoch, nil, nil)
 	assert.Nil(t, rs, "dirty cache in the retained suffix must also force the fallback")
 	assert.Equal(t, unwindFallbackVoteStakeDirty, reason)
 	resetVoteStakeDirty()
@@ -284,7 +286,7 @@ func TestTryInLoopUnwindFallsBackWhenVoteStakeMutationUnjournaled(t *testing.T) 
 	// durable and reload-from-durable is exact again -> fast path allowed.
 	markVoteStakeDirty(7)
 	rootedPast := &state.MithrilState{LastRootedSlot: 7}
-	rs, _, _ = tryInLoopUnwind(sw, newTail(), rootedPast, sched, epoch, nil)
+	rs, _, _ = tryInLoopUnwind(sw, newTail(), rootedPast, sched, epoch, nil, nil)
 	require.NotNil(t, rs, "dirtiness at/below the rooted watermark is durably folded — fast path is safe")
 	resetVoteStakeDirty()
 }
@@ -356,7 +358,7 @@ func TestTryInLoopUnwindGuardMatrix(t *testing.T) {
 // assertUnwindOK asserts the in-RAM unwind proceeds (no fallback reason).
 func assertUnwindOK(t *testing.T, sw *CertifiedSwitch, tail *unrootedTail, ms *state.MithrilState, sched *sealevel.SysvarEpochSchedule, epoch uint64, ri *rewards.PartitionedRewardDistributionInfo) {
 	t.Helper()
-	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri)
+	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri, nil)
 	require.NotNil(t, rs, "expected in-RAM unwind to proceed, got fallback %q", reason)
 	require.NotNil(t, bankSysvars)
 	assert.Empty(t, reason)
@@ -365,7 +367,7 @@ func assertUnwindOK(t *testing.T, sw *CertifiedSwitch, tail *unrootedTail, ms *s
 // assertUnwindFallback asserts the unwind falls back (any reason).
 func assertUnwindFallback(t *testing.T, sw *CertifiedSwitch, tail *unrootedTail, ms *state.MithrilState, sched *sealevel.SysvarEpochSchedule, epoch uint64, ri *rewards.PartitionedRewardDistributionInfo) {
 	t.Helper()
-	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri)
+	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri, nil)
 	assert.Nil(t, rs)
 	assert.Nil(t, bankSysvars)
 	assert.NotEmpty(t, reason, "fallback must carry a reason for the instrumentation")
@@ -375,7 +377,7 @@ func assertUnwindFallback(t *testing.T, sw *CertifiedSwitch, tail *unrootedTail,
 // instrumented reason operators will see.
 func assertUnwindFallbackReason(t *testing.T, want string, sw *CertifiedSwitch, tail *unrootedTail, ms *state.MithrilState, sched *sealevel.SysvarEpochSchedule, epoch uint64, ri *rewards.PartitionedRewardDistributionInfo) {
 	t.Helper()
-	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri)
+	rs, bankSysvars, reason := tryInLoopUnwind(sw, tail, ms, sched, epoch, ri, nil)
 	assert.Nil(t, rs)
 	assert.Nil(t, bankSysvars)
 	assert.Equal(t, want, reason)

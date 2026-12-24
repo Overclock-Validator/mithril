@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -76,12 +77,87 @@ func TestInflationRewardsSurviveCompletionFoldRetirementAndRestart(t *testing.T)
 	require.Equal(t, want, got)
 }
 
+func TestImportedRewardsDoNotBecomeDeposits(t *testing.T) {
+	vote, stake := solana.PublicKey{1}, solana.PublicKey{2}
+	fee := rpc.BlockReward{Pubkey: vote, RewardType: rpc.RewardTypeFee, Lamports: 3}
+	source := &rpc.GetBlockResult{Rewards: []rpc.BlockReward{
+		fee, {Pubkey: vote, RewardType: rpc.RewardTypeVoting, Lamports: 7},
+		{Pubkey: stake, RewardType: rpc.RewardTypeStaking, Lamports: 9},
+		{Pubkey: stake, RewardType: "DeactivatedStake", Lamports: 11},
+		{Pubkey: vote, RewardType: "VATDebit", Lamports: -100},
+	}}
+	block, err := b.FromBlockResult(source, 151, nil)
+	require.NoError(t, err)
+	block.Epoch = 1
+	discardImportedInflation(block, false)
+	store, err := epochrewards.Open(t.TempDir(), 512)
+	require.NoError(t, err)
+	require.NoError(t, store.RecordBlock(block))
+	store.Publish(block.Slot)
+	for _, address := range []solana.PublicKey{vote, stake} {
+		_, ok := store.GetPublished(0, address.String())
+		require.False(t, ok)
+	}
+	require.Equal(t, []rpc.BlockReward{fee}, block.Rewards)
+}
+
+func TestBoundaryRewardsRecordOnlyObservedCredits(t *testing.T) {
+	vote, idle := solana.PublicKey{1}, solana.PublicKey{2}
+	f := features.NewFeaturesDefault()
+	f.EnableFeature(features.CustomCommissionCollector, 0)
+	f.EnableFeature(features.ValidatorAdmissionTicket, 0)
+	db := &accountsdb.AccountsDb{AcctsDir: filepath.Join(t.TempDir(), "accounts")}
+	calc, err := rewards.CalculateRewardsStreaming(db, 7100, &sealevel.SysvarStakeHistory{}, nil,
+		map[solana.PublicKey]*sealevel.VoteStateVersions{vote: {Type: sealevel.VoteStateVersionV4,
+			V4: sealevel.VoteState4{InflationRewardsCollector: vote}}},
+		rewards.PointValue{Rewards: 200}, 70, [32]byte{}, &sealevel.SlotCtx{Features: f}, f,
+		&sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100}, rewards.RewardCalculationMode{FullAlpenglow: true},
+		func(visit rewards.StakeAccountVisitor) (int, error) {
+			visit(solana.PublicKey{3}, &sealevel.Delegation{
+				VoterPubkey: vote, StakeLamports: 100, ActivationEpoch: 70, DeactivationEpoch: math.MaxUint64,
+			}, 0)
+			return 1, nil
+		})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), calc.NumStakeRewards)
+	require.Empty(t, calc.ValidatorRewards)
+	require.Empty(t, calc.SelfCollectorRewards)
+	block := &b.Block{Slot: 7100, Epoch: 71}
+	recordVATDebits(block, []*accounts.Account{
+		{Key: vote, Lamports: 900}, {Key: idle, Lamports: 400}, {Key: a.IncineratorAddr, Lamports: 200},
+	}, 100)
+	require.NoError(t, recordVotingRewards(block, nil, nil, calc))
+	require.Equal(t, uint64(1), block.RewardPartitions())
+	require.Equal(t, []rpc.BlockReward{
+		{Pubkey: vote, RewardType: "VATDebit", Lamports: -100, PostBalance: 900},
+		{Pubkey: idle, RewardType: "VATDebit", Lamports: -100, PostBalance: 400},
+		{Pubkey: vote, RewardType: rpc.RewardTypeVoting, PostBalance: 900},
+	}, block.Rewards)
+
+	// A rejected cross-collector entry in ValidatorRewards must not suppress the
+	// vote account's zero-lamport Voting record when no Voting row was emitted.
+	var rejected atomic.Uint64
+	rejected.Store(500)
+	calc.ValidatorRewards = map[solana.PublicKey]*atomic.Uint64{vote: &rejected}
+	block2 := &b.Block{Slot: 7100, Epoch: 71}
+	recordVATDebits(block2, []*accounts.Account{{Key: vote, Lamports: 900}}, 100)
+	require.NoError(t, recordVotingRewards(block2, nil, nil, calc))
+	require.Equal(t, []rpc.BlockReward{
+		{Pubkey: vote, RewardType: "VATDebit", Lamports: -100, PostBalance: 900},
+		{Pubkey: vote, RewardType: rpc.RewardTypeVoting, PostBalance: 900},
+	}, block2.Rewards)
+}
+
 func TestReplaceInflationRewardRecordsUsesAppliedBalanceDelta(t *testing.T) {
 	key := solana.NewWallet().PublicKey()
 	block := &b.Block{Slot: 12, Rewards: []rpc.BlockReward{
 		{Pubkey: key, Lamports: 9, RewardType: rpc.RewardTypeVoting},
 		{Pubkey: key, Lamports: 2, RewardType: rpc.RewardTypeFee},
+		{Pubkey: key, Lamports: 3, RewardType: rpc.RewardTypeStaking},
 	}}
+	discardImportedInflation(block, true)
+	require.Len(t, block.Rewards, 2)
+	require.Equal(t, rpc.RewardTypeVoting, block.Rewards[0].RewardType)
 	parent := &accounts.Account{Key: key, Lamports: 100}
 	updated := &accounts.Account{Key: key, Lamports: 107}
 
@@ -90,7 +166,7 @@ func TestReplaceInflationRewardRecordsUsesAppliedBalanceDelta(t *testing.T) {
 		[]*accounts.Account{updated, nil},
 		[]*accounts.Account{parent, nil},
 		rpc.RewardTypeVoting,
-		nil,
+		nil, nil,
 	))
 	require.Len(t, block.Rewards, 2)
 	require.Equal(t, rpc.RewardTypeFee, block.Rewards[0].RewardType)
@@ -107,14 +183,14 @@ func TestReplaceInflationRewardRecordsRejectsInvalidAccountPairs(t *testing.T) {
 		[]*accounts.Account{{Key: key, Lamports: 99}},
 		[]*accounts.Account{{Key: key, Lamports: 100}},
 		rpc.RewardTypeStaking,
-		nil,
+		nil, nil,
 	))
 	require.Error(t, replaceInflationRewardRecords(
 		block,
 		[]*accounts.Account{{Key: key, Lamports: 101}},
 		nil,
 		rpc.RewardTypeStaking,
-		nil,
+		nil, nil,
 	))
 }
 
@@ -129,7 +205,7 @@ func TestReplaceInflationRewardRecordsKeepsZeroVotingReward(t *testing.T) {
 		[]*accounts.Account{updated},
 		[]*accounts.Account{parent},
 		rpc.RewardTypeVoting,
-		nil,
+		nil, nil,
 	))
 	require.Len(t, block.Rewards, 1)
 	require.Zero(t, block.Rewards[0].Lamports)
@@ -144,20 +220,25 @@ func TestReplaceInflationRewardRecordsOmitsZeroStakingReward(t *testing.T) {
 	}}
 	parent := &accounts.Account{Key: key, Lamports: 100, Data: []byte{1, 2, 3}}
 	updated := parent.Clone()
+	block.Features = &features.Features{}
+	block.Features.EnableFeature(features.ReduceStakeWarmupCooldown, 0)
 
+	// A skipped epoch boundary can arrive before the first payout height.
+	require.NoError(t, replaceInflationRewardRecords(block, nil, nil, rpc.RewardTypeStaking, nil, nil))
+	require.Equal(t, []rpc.BlockReward{fee}, block.Rewards)
 	require.NoError(t, replaceInflationRewardRecords(block,
-		[]*accounts.Account{updated}, []*accounts.Account{parent}, rpc.RewardTypeStaking, nil))
+		[]*accounts.Account{updated}, []*accounts.Account{parent}, rpc.RewardTypeStaking, nil, nil))
 	require.Equal(t, []rpc.BlockReward{fee}, block.Rewards)
 	require.Equal(t, parent, updated)
 }
 
 func TestReplaceInflationRewardRecordsOmitsEpochRewardsSysvar(t *testing.T) {
-	stake := solana.NewWallet().PublicKey()
-	block := &b.Block{Slot: 12}
+	parent, reader, _, stake := rewardBankFixture(t)
+	block := &b.Block{Slot: 105, Epoch: 12}
 	require.NoError(t, replaceInflationRewardRecords(
 		block,
 		[]*accounts.Account{
-			{Key: stake, Lamports: 105},
+			{Key: stake, Lamports: 105, Data: reader[stake].Data},
 			{Key: sealevel.SysvarEpochRewardsAddr, Lamports: 1},
 		},
 		[]*accounts.Account{
@@ -165,7 +246,7 @@ func TestReplaceInflationRewardRecordsOmitsEpochRewardsSysvar(t *testing.T) {
 			{Key: sealevel.SysvarEpochRewardsAddr, Lamports: 1},
 		},
 		rpc.RewardTypeStaking,
-		nil,
+		nil, parent.BankSysvars(),
 	))
 	require.Len(t, block.Rewards, 1)
 	require.Equal(t, stake, block.Rewards[0].Pubkey)
@@ -291,8 +372,10 @@ func TestInflationRewardRecordsUseCalculationTimeCommission(t *testing.T) {
 				{Pubkey: collector, RewardType: rpc.RewardTypeVoting, Commission: &untrustedCommission},
 				{Pubkey: stake, RewardType: rpc.RewardTypeStaking, Commission: &untrustedCommission},
 			}}
-			require.NoError(t, replaceInflationRewardRecords(block, voting, voteParents, rpc.RewardTypeVoting, calculated.VoteCommissions))
-			require.NoError(t, replaceInflationRewardRecords(block, staking, stakeParents, rpc.RewardTypeStaking, stakeCommissions))
+			bank, err := sealevel.NewBankSysvars(slot, &accounts.Account{Key: sealevel.SysvarStakeHistoryAddr, Lamports: 1, Data: marshalStakeHistoryForParentLoader(t, &sealevel.SysvarStakeHistory{})})
+			require.NoError(t, err)
+			require.NoError(t, replaceInflationRewardRecords(block, voting, voteParents, rpc.RewardTypeVoting, calculated.VoteCommissions, nil))
+			require.NoError(t, replaceInflationRewardRecords(block, staking, stakeParents, rpc.RewardTypeStaking, stakeCommissions, bank))
 			require.Len(t, block.Rewards, wantRecords)
 			for _, reward := range block.Rewards {
 				require.Equal(t, tc.wantCommission, reward.Commission, "reward type %s", reward.RewardType)

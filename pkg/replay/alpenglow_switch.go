@@ -304,6 +304,20 @@ func tryInLoopUnwind(
 	epochSchedule *sealevel.SysvarEpochSchedule,
 	currentEpoch uint64,
 	partitionedRewardsInfo *rewards.PartitionedRewardDistributionInfo,
+	health rpcHealthInvalidator,
+) (*ResumeState, *sealevel.BankSysvars, string) {
+	return tryInLoopUnwindWithPublisher(sw, tail, mithrilState, epochSchedule, currentEpoch, partitionedRewardsInfo, nil, health)
+}
+
+func tryInLoopUnwindWithPublisher(
+	sw *CertifiedSwitch,
+	tail *unrootedTail,
+	mithrilState *state.MithrilState,
+	epochSchedule *sealevel.SysvarEpochSchedule,
+	currentEpoch uint64,
+	partitionedRewardsInfo *rewards.PartitionedRewardDistributionInfo,
+	publisher SlotCtxSetter,
+	health rpcHealthInvalidator,
 ) (*ResumeState, *sealevel.BankSysvars, string) {
 	if tail == nil || sw == nil || sw.Slot == 0 {
 		return nil, nil, unwindFallbackNilTail
@@ -324,6 +338,12 @@ func tryInLoopUnwind(
 		return nil, nil, unwindFallbackVoteStakeDirty
 	}
 
+	setHistoryRecoveryPending(publisher, true)
+	// Invalidate before eviction, even if rebuilding the retained bank fails
+	// and the caller must restart from its durable checkpoint.
+	if health != nil {
+		health.InvalidateHealth()
+	}
 	ctx, bankSysvars := tail.retainedParent(sw.Slot)
 	if ctx == nil && sw.Slot-1 == mithrilState.LastRootedSlot && mithrilState.LastRootedContext != nil {
 		// The durable boundary carries a persisted ResumeContext, but deliberately

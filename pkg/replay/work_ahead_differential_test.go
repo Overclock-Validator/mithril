@@ -91,6 +91,7 @@ func TestWorkAheadDifferentialCommit(t *testing.T) {
 			txs := []*solana.Transaction{tc.first, tc.second}
 			w := newWorkAhead(got, &b.Block{Transactions: txs}, []bool{true, true}, nil)
 			require.NotNil(t, w)
+			w.subscriptionLogs = tc.second == nonceFailure || tc.second == nonceSuccess
 			// Supply the worker arena normally installed at node startup.
 			pool := workAheadArenas
 			workAheadArenas = make(chan *arena.Arena[sealevel.BorrowedAccount], 1)
@@ -124,8 +125,15 @@ func TestWorkAheadDifferentialCommit(t *testing.T) {
 					defer release()
 					require.Equal(t, tc.adopt, adopted != nil)
 					if adopted != nil {
-						canonical := LoadAndExecuteTransaction(transactionExecutionInput(want, tx, nil, nil, false, false))
+						input := transactionExecutionInput(want, tx, nil, nil, false, false)
+						input.subscriptionLogs = w.subscriptionLogs
+						canonical := LoadAndExecuteTransaction(input)
 						require.Empty(t, compareOutputs(adopted, &canonical))
+						if w.subscriptionLogs {
+							logs := canonical.ExecCtx.Log.(*sealevel.LogRecorder)
+							logs.Log("different")
+							require.Equal(t, "execution logs", compareOutputs(adopted, &canonical))
+						}
 					}
 				}
 				wantFee, wantCU, wantErr := processTransaction(want, nil, tx, nil, nil, nil, false, nil, nil)

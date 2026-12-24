@@ -539,10 +539,12 @@ func diffDelegatedStake(tracked, scanned map[solana.PublicKey]voteDelegation) st
 	return fmt.Sprintf("%d vote accounts differ (stake/accounts): %v", len(diffs), diffs)
 }
 
-// recordSlotStakeChange records a slot's delegated stake change in the
-// unrooted tail's tracker, just before the slot's writes are added.
-func recordSlotStakeChange(tail unrootedState, slotCtx *sealevel.SlotCtx, modified []*accounts.Account) {
+// recordSlotChanges updates the tail's derived indexes before publication.
+func recordSlotChanges(tail unrootedState, slotCtx *sealevel.SlotCtx, modified []*accounts.Account) {
 	if t, ok := tail.(*unrootedTail); ok && t != nil {
+		if t.accountIndex != nil && !slotCtx.PrivateReplay {
+			t.accountIndex.Add(modified)
+		}
 		t.recordStakeChange(slotCtx, modified)
 	}
 }

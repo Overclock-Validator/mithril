@@ -174,7 +174,7 @@ func TestFoldStakeBindingMatchesFlushedIndex(t *testing.T) {
 		contexts[slot] = &state.ResumeContext{Slot: slot}
 	}
 	fc := &fakeCommitter{durable: accounts.NewMemAccounts()}
-	promoted, err := promoteRootedBatchedWithStakeTotals(overlay, 6, map[uint64][32]byte{}, contexts, fc, 1, dir, false, tracker)
+	promoted, err := promoteRootedBatchedWithStakeTotals(overlay, 6, map[uint64][32]byte{}, contexts, fc, 1, dir, false, tracker, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(6), promoted)
 

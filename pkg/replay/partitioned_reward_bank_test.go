@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"math"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/bankhash"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/epochrewards"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
@@ -50,7 +52,8 @@ func rewardBankFixture(t *testing.T) (*sealevel.SlotCtx, rewardBankReader, *rewa
 	f.EnableFeature(features.AccountsLtHash, 0)
 	f.EnableFeature(features.RemoveAccountsDeltaHash, 0)
 	parent := &sealevel.SlotCtx{Slot: 100, Features: f, UnrootedRead: reader, Accounts: accounts.NewMemAccounts()}
-	bank, err := sealevel.NewBankSysvars(100, epochAcct)
+	bank, err := sealevel.NewBankSysvars(100, epochAcct,
+		&accounts.Account{Key: sealevel.SysvarStakeHistoryAddr, Lamports: 1, Data: marshalStakeHistoryForParentLoader(t, &sealevel.SysvarStakeHistory{})})
 	require.NoError(t, err)
 	require.NoError(t, parent.PublishBankSysvars(bank))
 	return parent, reader, &rewards.PartitionedRewardDistributionInfo{Plan: plan, SpoolDir: spool.SpoolDir(), SpoolSlot: spool.Slot(), NumRewardPartitionsRemaining: 2}, stakeKey
@@ -201,4 +204,105 @@ func TestLeaderRewardsRejectMissingOrMismatchedPlanAndHandoff(t *testing.T) {
 	t.Cleanup(ResetLocalLeaderCommits)
 	_, err = adoptLocalLeaderBlock(block, nil, NewTransactionStatusCache(), nil)
 	require.ErrorContains(t, err, "differs")
+}
+
+func TestStakeRewardTypeAtDistribution(t *testing.T) {
+	parent, reader, info, key := rewardBankFixture(t)
+	state, err := sealevel.UnmarshalStakeState(reader[key].Data)
+	require.NoError(t, err)
+	state.Stake.Stake.Delegation.DeactivationEpoch = 11
+	require.NoError(t, sealevel.MarshalStakeStakeInto(state, reader[key].Data))
+	for _, tc := range []struct {
+		name         string
+		deactivating uint64
+		reducedRate  bool
+		want         string
+	}{
+		{"fully cooled", 1000, false, "DeactivatedStake"},
+		{"still cooling", 100000, false, "Staking"},
+		{"reduced cooldown", 1000, true, "Staking"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := newRewardLeaderChild(t, parent, 105)
+			if tc.reducedRate {
+				child.Features.EnableFeature(features.ReduceStakeWarmupCooldown, 0)
+			}
+			history := sealevel.SysvarStakeHistory{{Epoch: 11, Entry: sealevel.StakeHistoryEntry{Effective: 10000, Deactivating: tc.deactivating}}}
+			bank, err := child.BankSysvars().WithAccounts(
+				&accounts.Account{Key: sealevel.SysvarStakeHistoryAddr, Lamports: 1, Data: marshalStakeHistoryForParentLoader(t, &history)},
+				&accounts.Account{Key: sealevel.SysvarEpochScheduleAddr, Lamports: 1, Data: marshalEpochScheduleForParentLoader(t, sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100})})
+			require.NoError(t, err)
+			require.NoError(t, child.PublishBankSysvars(bank))
+			block := &b.Block{Slot: 105, BlockHeight: 501, Epoch: 12}
+			receipt, err := PrepareLeaderEpochRewards(child, block, info.Plan)
+			require.NoError(t, err)
+			receipt.Attach(block)
+			require.Len(t, block.Rewards, 1)
+			require.Equal(t, tc.want, string(block.Rewards[0].RewardType))
+			require.Equal(t, int64(11), block.Rewards[0].Lamports)
+			store, err := epochrewards.Open(t.TempDir(), 512)
+			require.NoError(t, err)
+			require.NoError(t, store.RecordBlock(block))
+			store.Publish(block.Slot)
+			reward, ok := store.GetPublished(11, key.String())
+			require.True(t, ok)
+			require.Equal(t, uint64(11), reward.Amount)
+		})
+	}
+}
+
+func TestPrivateReplayRewardPartition(t *testing.T) {
+	env := newLifecycleEnv(t)
+	parent, reader, info, key := rewardBankFixture(t)
+	clock := sealevel.SysvarClock{Slot: parent.Slot, Epoch: env.epochSchedule.GetEpoch(parent.Slot)}
+	sysvars, err := env.parent.Derive(parent.Slot, reader[sealevel.SysvarEpochRewardsAddr],
+		&accounts.Account{Key: sealevel.SysvarClockAddr, Lamports: 1, Data: clock.MustMarshal()})
+	require.NoError(t, err)
+	txs := transferTransactions(t, 1, 7)
+	txs[0].Message.AccountKeys = append(txs[0].Message.AccountKeys, key)
+	txs[0].Message.Header.NumReadonlyUnsignedAccounts++
+	resignTransferWithPayer(t, txs[0])
+	block := env.block(txs)
+	block.Slot, block.ParentSlot, block.SourceParentSlot = 105, parent.Slot, parent.Slot
+	block.PrivateNoBankhash = true
+	bank := &ChainTipSnapshot{Slot: parent.Slot, BlockHeight: 499, Features: env.feats, PrevFeeGovernor: block.PrevFeeRateGovernor,
+		LastBlockhash: block.LastBlockhash, BankSysvars: sysvars}
+	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: reader, load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
+		return (&lifecycleTail{durable: env.durable}).GetAccountsBatch(ctx, parent.Slot, keys)
+	}}
+	// Skipped slots cannot pull a partition forward: only the child height matters.
+	require.NotNil(t, NextBlockBank(bank, block.Slot, env.epochSchedule))
+	bank.BlockHeight++
+	require.Nil(t, NextBlockBank(bank, block.Slot, env.epochSchedule), "advancing the clock cannot apply staking rewards")
+	r := newReplayOnBank(env.acctsDb, tail, env.epochSchedule, 1, bank, clock.Epoch, 0)
+	_, err = r.partial(block, nil, &blockCone{})
+	require.ErrorIs(t, err, ErrSlotNotCheckpointed)
+	_, err = r.Next(block)
+	require.ErrorIs(t, err, ErrSlotNotCheckpointed)
+	require.Equal(t, parent.Slot, r.Slot())
+
+	bank.EpochRewardPlan = info.Plan
+	// A failed stake lookup is not a closed account with a burned reward.
+	read := tail.load
+	tail.load = func(context.Context, []solana.PublicKey) ([]*accounts.Account, error) { return nil, context.Canceled }
+	require.ErrorIs(t, r.prepareBlock(block), context.Canceled)
+	tail.load = func(context.Context, []solana.PublicKey) ([]*accounts.Account, error) { panic("stake read") }
+	require.ErrorContains(t, r.prepareBlock(block), "reward worker panicked")
+	tail.load = read
+	var capture blockMetadataCapture
+	child, err := r.next(block, &capture, nil)
+	require.NoError(t, err)
+	var result BlockReplay
+	require.NoError(t, result.fill(block, child, &capture))
+	require.Len(t, result.Records, 1)
+	require.Equal(t, uint64(2011), capture.Record.Transactions[0].PreBalances[3], "transaction zero sees the paid stake")
+	require.NotEmpty(t, result.Rewards)
+	require.Equal(t, int64(11), result.Rewards[0].Lamports)
+	paid, err := tail.GetAccount(block.Slot, key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2011), paid.Lamports)
+	progress, ok := child.BankSysvars().EpochRewards()
+	require.True(t, ok)
+	require.Equal(t, uint64(40), progress.DistributedRewards) // 11 paid, 9 burned
+	require.Equal(t, uint64(2000), reader[key].Lamports)
 }

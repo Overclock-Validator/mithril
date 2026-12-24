@@ -273,15 +273,16 @@ func payerLastFailed(payer solana.PublicKey) bool {
 }
 
 type workAhead struct {
-	slotCtx *sealevel.SlotCtx
-	overlay *accounts.OverlayAccounts
-	txs     []*solana.Transaction
-	txMetas []*rpc.TransactionMeta
-	execute []bool
-	access  []atomic.Pointer[plannerTransactionAccounts] // built on demand
-	dbgOpts *DebugOptions
-	entries []atomic.Pointer[workAheadEntry]
-	queue   chan int
+	subscriptionLogs bool
+	slotCtx          *sealevel.SlotCtx
+	overlay          *accounts.OverlayAccounts
+	txs              []*solana.Transaction
+	txMetas          []*rpc.TransactionMeta
+	execute          []bool
+	access           []atomic.Pointer[plannerTransactionAccounts] // built on demand
+	dbgOpts          *DebugOptions
+	entries          []atomic.Pointer[workAheadEntry]
+	queue            chan int
 	// offers carries the dispatcher's offers to the offer goroutine, which
 	// decides admissibility off the dispatcher's path. offerDone is made when
 	// that goroutine starts and closed when it exits; it stays nil when no
@@ -333,7 +334,7 @@ type workAhead struct {
 func newWorkAhead(slotCtx *sealevel.SlotCtx, view *b.Block, execute []bool, dbgOpts *DebugOptions) *workAhead {
 	// A locally produced block is never executed early: the producer's own
 	// execution is its bank, and nothing checks it against another footer.
-	if !workAheadEnabled || workAheadTripped.Load() || slotCtx == nil || view == nil || view.FromLocalProduction || !schedulingOnFor(slotCtx.Slot) {
+	if !workAheadEnabled || workAheadTripped.Load() || slotCtx == nil || view == nil || view.FromLocalProduction || view.PrivateReplay || !schedulingOnFor(slotCtx.Slot) {
 		return nil
 	}
 	overlay, ok := slotCtx.Accounts.(*accounts.OverlayAccounts)
@@ -805,6 +806,7 @@ func (w *workAhead) run(idx int) {
 	}
 	captureTx := len(tx.Signatures) > 0 && txCaptureActive()
 	input := transactionExecutionInput(sealed, tx, w.txMeta(idx), workerArena, false, captureTx)
+	input.subscriptionLogs = w.subscriptionLogs
 	input.Speculative = true
 	if workAheadCancel {
 		input.SpeculativeCancel = &e.cancel
@@ -1056,6 +1058,7 @@ func (w *workAhead) claim(idx int) (*LoadAndExecuteTransactionOutput, func()) {
 		w.settle(e, false)
 		e.mu.Unlock()
 		input := transactionExecutionInput(w.slotCtx, w.txs[idx], w.txMeta(idx), nil, false, false)
+		input.subscriptionLogs = w.subscriptionLogs
 		input.Speculative = true
 		canonStart := time.Now()
 		canonical, canonicalPanicked, msg := workAheadExecute(input)
@@ -1837,7 +1840,15 @@ func compareOutputs(early, canonical *LoadAndExecuteTransactionOutput) string {
 	case (early.ExecCtx == nil) != (canonical.ExecCtx == nil):
 		return "execution context presence"
 	}
-	if early.ExecCtx == nil || early.ExecCtx.TransactionContext == nil || canonical.ExecCtx.TransactionContext == nil {
+	if early.ExecCtx == nil {
+		return ""
+	}
+	el, _ := early.ExecCtx.Log.(*sealevel.LogRecorder)
+	cl, _ := canonical.ExecCtx.Log.(*sealevel.LogRecorder)
+	if (el == nil) != (cl == nil) || el != nil && !slices.Equal(el.Logs, cl.Logs) {
+		return "execution logs"
+	}
+	if early.ExecCtx.TransactionContext == nil || canonical.ExecCtx.TransactionContext == nil {
 		return ""
 	}
 	et, ct := early.ExecCtx.TransactionContext, canonical.ExecCtx.TransactionContext

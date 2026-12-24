@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"math"
+	"math/bits"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -20,6 +22,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
+	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	bin "github.com/gagliardetto/binary"
@@ -33,6 +36,33 @@ type ReplayCtx struct {
 	SlotsPerYear      float64
 	EpochAcctsHash    []byte
 	HasEpochAcctsHash bool
+
+	// RPC supply validity follows the retained fork, not the replay tip.
+	rpcCapitalizationKnown bool
+}
+
+// Keep replay's uint64 arithmetic, but never attest a wrapped or uncertain
+// total. Both publication and the checkpoint use the same post-burn result.
+func (ctx *ReplayCtx) postBurnCapitalization(slot *sealevel.SlotCtx) (uint64, bool) {
+	total, borrow := bits.Sub64(ctx.Capitalization, slot.LamportsBurnt, 0)
+	return total, ctx.rpcCapitalizationKnown && borrow == 0 && !slot.RPCSupplyUncertain
+}
+
+func (ctx *ReplayCtx) checkpointCapitalization(rc *state.ResumeContext) {
+	rc.Capitalization = ctx.Capitalization
+	rc.CapitalizationUnknown = !ctx.rpcCapitalizationKnown
+}
+
+func (ctx *ReplayCtx) adjustEpochAccountCapitalization(before, after uint64) {
+	if after >= before {
+		delta := after - before
+		ctx.rpcCapitalizationKnown = ctx.rpcCapitalizationKnown && delta <= math.MaxUint64-ctx.Capitalization
+		ctx.Capitalization = safemath.SaturatingAddU64(ctx.Capitalization, delta)
+	} else {
+		delta := before - after
+		ctx.rpcCapitalizationKnown = ctx.rpcCapitalizationKnown && delta <= ctx.Capitalization
+		ctx.Capitalization = safemath.SaturatingSubU64(ctx.Capitalization, delta)
+	}
 }
 
 // requireDurableEpochBoundaryParent protects the AccountsDB-wide epoch scans
@@ -104,6 +134,9 @@ func newReplayCtx(mithrilState *state.MithrilState, resumeState *ResumeState) (*
 	} else {
 		return nil, fmt.Errorf("state file missing manifest_capitalization - delete AccountsDB and rebuild from snapshot")
 	}
+	// Replay can fall back to the manifest on a legacy resume, but the
+	// snapshot total does not describe the later checkpoint.
+	epochCtx.rpcCapitalizationKnown = resumeState == nil || (resumeState.Capitalization != 0 && !resumeState.CapitalizationUnknown)
 
 	// Epoch account hash from state file (required)
 	if mithrilState != nil && mithrilState.ManifestEpochAcctsHash != "" {
@@ -347,13 +380,14 @@ func handleEpochTransition(acctsDb *accountsdb.AccountsDb, partitionedEpochRewar
 		}
 
 		if alpenglowActive && f.IsActive(features.ValidatorAdmissionTicket) {
+			burn := alpenglowVATBurnPerEpoch(f, epochSchedule, block.Slot)
 			updated, parents, err := applyAlpenglowBoundaryVAT(
-				acctsDb, prevSlotCtx.Slot,
-				alpenglowVATBurnPerEpoch(f, epochSchedule, block.Slot), admitted,
+				acctsDb, prevSlotCtx.Slot, burn, admitted,
 			)
 			if err != nil {
 				panic(err)
 			}
+			recordVATDebits(block, updated, burn)
 			block.EpochUpdatedAccts = append(block.EpochUpdatedAccts, updated...)
 			block.ParentEpochUpdatedAccts = append(block.ParentEpochUpdatedAccts, parents...)
 		}

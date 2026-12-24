@@ -37,7 +37,10 @@ type LoadAndExecuteTransactionInput struct {
 	Arena *arena.Arena[sealevel.BorrowedAccount]
 	// TxMeta is the on-chain transaction metadata (optional, used for fee calculation)
 	TxMeta *rpc.TransactionMeta
-	// IsSimulation indicates this is a simulation (no side effects on shared state)
+	// IsSimulation marks an RPC simulation. It executes as Speculative with
+	// PrivateParameters, so it shares the early-execution rules for publishing
+	// nothing. Beyond that it only shapes what is reported: account snapshots
+	// for the response, and read-only accounts returned as loaded.
 	IsSimulation bool
 	// Speculative and PrivateParameters set the ExecutionCtx fields (see there).
 	SpeculativeCancel *atomic.Bool
@@ -71,9 +74,15 @@ type LoadAndExecuteTransactionInput struct {
 	// CapturePreBalances retains pre-fee balances in lean mode. Rich mode
 	// always captures them for RPC compatibility.
 	CapturePreBalances bool
+	// CapturePreAccounts snapshots every transaction account before fee
+	// deduction, as simulation does, for RPC capture of token balances.
+	CapturePreAccounts bool
+
 	// RecordLogs retains execution logs in lean mode. Rich mode always records
 	// them for RPC compatibility.
-	RecordLogs bool
+	RecordLogs       bool
+	boundedMetadata  bool
+	subscriptionLogs bool
 }
 
 // LoadAndExecuteTransaction is a pure function that loads and executes a transaction.
@@ -357,26 +366,33 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	// Create execution context
 	var logRecorder *sealevel.LogRecorder
 	var logger sealevel.Logger = discardLogger{}
-	if !input.LeanResult || input.RecordLogs {
-		logRecorder = new(sealevel.LogRecorder)
+	if !input.LeanResult || input.RecordLogs || input.subscriptionLogs {
+		if input.boundedMetadata || (input.subscriptionLogs && input.LeanResult && !input.RecordLogs) {
+			logRecorder = sealevel.NewBoundedLogRecorder()
+		} else {
+			logRecorder = new(sealevel.LogRecorder)
+		}
 		logger = logRecorder
 	}
 	execCtx := newExecCtx(slotCtx, transactionAccts, computeBudgetLimits, logger)
+	execCtx.SkipStableLogs = logRecorder == nil
 	execCtx.TransactionContext.AllInstructions = instrs
 	execCtx.TransactionContext.Signature = tx.Signatures[0]
 	execCtx.TransactionContext.BorrowedAccountArena = input.Arena
-	execCtx.IsSimulation = input.IsSimulation
-	execCtx.TransactionContext.Accounts.NoPooledBuffers = input.IsSimulation
-	execCtx.Speculative = input.Speculative
+	execCtx.Speculative = input.Speculative || input.IsSimulation
 	if input.Speculative {
 		execCtx.SpeculativeCancel = input.SpeculativeCancel
 	}
-	execCtx.PrivateParameters = input.PrivateParameters
+	execCtx.PrivateParameters = input.PrivateParameters || input.IsSimulation
+	execCtx.TransactionContext.Accounts.NoPooledBuffers = slotCtx.PrivateReplay || input.IsSimulation
 	execCtx.PrivatePrograms = input.PrivatePrograms
 	execCtx.SkipTimingMetrics = input.SkipTimingMetrics
 	execCtx.TimingRecorder = input.TimingRecorder
 	defer func() { execCtx.TimingRecorder = nil }()
 	execCtx.RecordInnerInstructions = input.RecordInnerInstructions
+	if input.RecordInnerInstructions && input.boundedMetadata {
+		execCtx.EnableBoundedInnerInstructions()
+	}
 
 	// Capture pre-balance lamports (before fee deduction)
 	var preBalances []uint64
@@ -393,7 +409,7 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	// transactionAccts in place. Only the simulate handler reads this;
 	// block-replay callers leave it nil and ignore.
 	var preAccountSnapshots []*accounts.Account
-	if input.IsSimulation {
+	if input.IsSimulation || input.CapturePreAccounts {
 		preAccountSnapshots = make([]*accounts.Account, len(execCtx.TransactionContext.Accounts.Accounts))
 		for i, acct := range execCtx.TransactionContext.Accounts.Accounts {
 			if acct == nil {
@@ -448,14 +464,26 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 
 	// Set rent-exempt rent epoch max and compute pre-tx rent states
 	start = metrics.StartTiming(!input.SkipTimingMetrics)
-	rent.MaybeSetRentExemptRentEpochMax(slotCtx, &rentSysvar, &execCtx.Features, &execCtx.TransactionContext.Accounts)
+	rent.MaybeSetRentExemptRentEpochMax(slotCtx, &rentSysvar, &execCtx.Features, &execCtx.TransactionContext.Accounts, input.IsSimulation)
 	preTxRentStates := rent.NewRentStateInfo(&rentSysvar, execCtx.TransactionContext, &execCtx.Features)
 	input.TimingRecorder.AddTimingSince(metrics.TransactionPreTxRentStates, start)
 
 	// Execute all instructions
 	var instrErr error
+	var currentInstrIdx uint8
 	start = metrics.StartTiming(!input.SkipTimingMetrics)
+	if use := hintUseOf(slotCtx); use != nil && use.knownFailure(tx) {
+		// This node recorded that the transaction failed. Its only effects are
+		// the fee and a nonce advance, applied by the failure path below, so
+		// none of its instructions run.
+		instrErr = sealevel.InstrErrProgramFailedToComplete
+		use.skipped.Add(1)
+	}
 	for instrIdx, instr := range tx.Message.Instructions {
+		if instrErr != nil {
+			break
+		}
+		currentInstrIdx = uint8(instrIdx)
 		execCtx.SetCurrentTopLevelInstr(uint8(instrIdx))
 		if instructionsSysvarIdx >= 0 {
 			ixStart := metrics.StartTiming(!input.SkipTimingMetrics)
@@ -506,10 +534,13 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	if instrErr != nil || rentStateErr != nil {
 		var relevantErr error
 		var errType TransactionErrorType
+		var instructionIndex *uint8
 		var accountIndex *uint8
 		if instrErr != nil {
 			relevantErr = instrErr
 			errType = TransactionErrorInstructionError
+			idx := currentInstrIdx
+			instructionIndex = &idx
 		} else {
 			relevantErr = rentStateErr
 			errType = TransactionErrorInsufficientFundsForRent
@@ -524,6 +555,7 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 			ProcessingResult: TransactionProcessingResult{
 				TransactionError: &TransactionError{
 					ErrorType:        errType,
+					InstructionIndex: instructionIndex,
 					InstructionError: relevantErr,
 					AccountIndex:     accountIndex,
 				},
@@ -699,15 +731,9 @@ func mapLoadErrorType(err error) TransactionErrorType {
 	}
 }
 
-// AssembleInnerInstructions groups CPI captures from execCtx by their
-// top-level instruction index and converts them into the response shape.
-// Returns nil when no captures were recorded (e.g. simulate without
-// innerInstructions=true, or block-replay).
-//
-// Exported so the simulate RPC handler can reach into a partially-executed
-// execCtx on the InstructionError path — Agave wire format keeps captured
-// CPIs on tx failure even though Mithril's bifurcated processing-result
-// type discards them via the TransactionError early-return.
+// AssembleInnerInstructions groups captured CPIs by top-level instruction.
+// It returns nil when no CPIs were recorded. Simulation and optional replay
+// metadata also use it after an instruction fails.
 func AssembleInnerInstructions(execCtx *sealevel.ExecutionCtx) []InnerInstructionsList {
 	if len(execCtx.InnerInstrs) == 0 {
 		return nil

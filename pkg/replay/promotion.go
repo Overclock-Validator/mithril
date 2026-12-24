@@ -1,11 +1,15 @@
 package replay
 
 import (
+	"encoding/base64"
+
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Overclock-Validator/mithril/pkg/history"
+	"github.com/mr-tron/base58"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -17,6 +21,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/metrics"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
+	"github.com/Overclock-Validator/mithril/pkg/rpcindex"
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
@@ -27,6 +32,37 @@ import (
 // window reserves its known bank count in addition to this allowance; the
 // retained-byte budget remains enforced throughout.
 const unrootedTailHaltCap = 512
+
+// tailHaltCap is the held-slot allowance for a fold size: at least the
+// historical 512, and room for a full fold plus finality lag above that.
+func tailHaltCap(foldBatchSlots int) int {
+	return max(unrootedTailHaltCap, foldBatchSlots+foldBatchSlots/2)
+}
+
+// WorkingSetCompaction keeps superseded finalized versions in the unrooted
+// tail as XOR differences instead of full copies (storage.working_set_compaction).
+var WorkingSetCompaction bool
+
+var compactionRunning atomic.Bool
+
+// compactWorkingSet starts one background compaction through the gated
+// finalized prefix if none is running.
+func compactWorkingSet(ws *accounts.WorkingSet, through uint64) {
+	if !WorkingSetCompaction || ws == nil || through <= ws.CompactedThrough() {
+		return
+	}
+	if !compactionRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer compactionRunning.Store(false)
+		start := time.Now()
+		before := ws.RetainedBytes()
+		n := ws.CompactThrough(through)
+		mlog.Log.FileOnlyf("working set compaction: through %d compacted %d versions in %s, retained %d -> %d bytes, held %d slots",
+			through, n, time.Since(start).Round(time.Millisecond), before, ws.RetainedBytes(), ws.HeldSlots())
+	}()
+}
 
 // batchCommitter durably folds a batch of rooted slots into the canonical
 // store as one sequential segment (union-deduped, one fsync, atomic index
@@ -74,6 +110,12 @@ var WorkingSetMaxBytes = DefaultWorkingSetMaxBytes
 type blockAccountSource interface {
 	GetAccount(slot uint64, pubkey solana.PublicKey) (*accounts.Account, error)
 	GetAccountsBatch(ctx context.Context, slot uint64, pks []solana.PublicKey) ([]*accounts.Account, error)
+}
+
+// boundedAccountReader rejects oversized data before copying or decoding it.
+// Optional metadata must not fall back to an unbounded read when unavailable.
+type boundedAccountReader interface {
+	GetAccountWithDataLimit(slot uint64, pubkey solana.PublicKey, maxDataBytes uint64) (*accounts.Account, error)
 }
 
 // sharedBlockAccountSource is the read-only fast path used solely to build a
@@ -149,6 +191,7 @@ func normalizeUnrootedState(tail unrootedState) unrootedState {
 // unrootedTail layers an in-RAM UnrootedOverlay over the durable store: reads
 // resolve overlay→durable, commits buffer until rooted slots promote out.
 type unrootedTail struct {
+	accountIndex   *rpcindex.AccountIndex
 	votePrecompute *voteRewardPrecomputeState
 	overlay        *accounts.WorkingSet
 	// Accessed with sync/atomic. Plain words, as buildRewardsCompletionFoldJob
@@ -165,15 +208,21 @@ type unrootedTail struct {
 	// contexts holds the deep-copied end-of-slot resume context per held slot,
 	// retained until promotion so the context as of the last rooted slot survives for resume.
 	contexts map[uint64]*state.ResumeContext
+	// sigPrefixes holds each held slot's transactions' first-signature
+	// prefixes in block order, for account history's signature index (only
+	// while history is on).
+	sigPrefixes map[uint64][]uint64
 	// bankSysvars is the in-memory-only immutable sysvar snapshot paired with
 	// each retained context. It is deliberately not part of ResumeContext (and
 	// therefore never enters persisted JSON): the durable resume path rebuilds
 	// its first snapshot from AccountsDB, while an in-loop fork unwind needs the
 	// exact surviving unrooted parent rather than the process-global cache left
 	// by the abandoned suffix.
-	bankSysvars map[uint64]*sealevel.BankSysvars
-	epochCaches map[uint64]*global.EpochCacheSnapshot
-	forkStates  map[uint64]*replayForkState
+	bankSysvars         map[uint64]*sealevel.BankSysvars
+	epochCaches         map[uint64]*global.EpochCacheSnapshot
+	forkStates          map[uint64]*replayForkState
+	executionBanks      map[uint64]*ChainTipSnapshot
+	rootedExecutionBank *ChainTipSnapshot
 	// Keep one durable anchor: routine switches often return exactly to the
 	// latest applied fold, whose account layers have already left the tail.
 	rootContext     *state.ResumeContext
@@ -209,9 +258,11 @@ func newUnrootedTail(durable blockAccountSource, committer batchCommitter, haltC
 		maxBytes:       WorkingSetMaxBytes,
 		stakeIdxDir:    stakeIdxDir,
 		contexts:       make(map[uint64]*state.ResumeContext),
+		sigPrefixes:    make(map[uint64][]uint64),
 		bankSysvars:    make(map[uint64]*sealevel.BankSysvars),
 		epochCaches:    make(map[uint64]*global.EpochCacheSnapshot),
 		forkStates:     make(map[uint64]*replayForkState),
+		executionBanks: make(map[uint64]*ChainTipSnapshot),
 		haltCap:        haltCap,
 	}
 }
@@ -236,6 +287,32 @@ func (t *unrootedTail) GetAccount(slot uint64, pubkey solana.PublicKey) (*accoun
 	a, err := t.durable.GetAccount(slot, pubkey)
 	if err != nil || a == nil {
 		return a, err
+	}
+	return a.Clone(), nil
+}
+
+// AccountReadVersion changes with every mutation of this tail's account view.
+func (t *unrootedTail) AccountReadVersion() uint64 { return t.overlay.Revision() }
+
+// GetAccountWithDataLimit preserves unrooted precedence and owned-copy results
+// while checking the data size before either layer can copy or decode it.
+func (t *unrootedTail) GetAccountWithDataLimit(slot uint64, pubkey solana.PublicKey, maxDataBytes uint64) (*accounts.Account, error) {
+	if a, ok := t.overlay.Lookup([32]byte(pubkey)); ok {
+		if uint64(len(a.Data)) > maxDataBytes {
+			return nil, fmt.Errorf("%w: %d bytes exceeds %d", accountsdb.ErrAccountDataLimit, len(a.Data), maxDataBytes)
+		}
+		return a.Clone(), nil
+	}
+	reader, ok := t.durable.(boundedAccountReader)
+	if !ok {
+		return nil, errors.New("durable account reader does not support bounded reads")
+	}
+	a, err := reader.GetAccountWithDataLimit(slot, pubkey, maxDataBytes)
+	if err != nil || a == nil {
+		return a, err
+	}
+	if uint64(len(a.Data)) > maxDataBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds %d", accountsdb.ErrAccountDataLimit, len(a.Data), maxDataBytes)
 	}
 	return a.Clone(), nil
 }
@@ -468,14 +545,37 @@ func (t *unrootedTail) AddPrepared(slot uint64, prepared *accounts.PreparedSlotL
 // callers that only exercise durable context persistence; such entries are
 // intentionally ineligible for an in-loop fork unwind.
 func (t *unrootedTail) SetContext(slot uint64, ctx *state.ResumeContext, bankSysvars ...*sealevel.BankSysvars) {
+	t.setContext(slot, ctx, nil, bankSysvars...)
+}
+
+func (t *unrootedTail) setContext(slot uint64, ctx *state.ResumeContext, epochs *global.EpochCacheSnapshot, bankSysvars ...*sealevel.BankSysvars) {
 	if ctx != nil {
 		t.contexts[slot] = ctx
-		t.epochCaches[slot] = global.CaptureEpochCaches()
+		if epochs == nil {
+			epochs = global.CaptureEpochCaches()
+		}
+		t.epochCaches[slot] = epochs
 		delete(t.bankSysvars, slot)
+		delete(t.executionBanks, slot)
 		if len(bankSysvars) > 0 && bankSysvars[0] != nil {
 			t.bankSysvars[slot] = bankSysvars[0]
 		}
 	}
+}
+
+// SetSignatures records a held slot's transactions for account history's
+// signature index; it does nothing while history is off.
+func (t *unrootedTail) SetSignatures(slot uint64, txs []*solana.Transaction) {
+	if hb, ok := t.committer.(historyBankStager); !ok || !hb.HistoryEnabled() {
+		return
+	}
+	p := make([]uint64, len(txs))
+	for i, tx := range txs {
+		if len(tx.Signatures) > 0 {
+			p[i] = history.SignaturePrefix(tx.Signatures[0][:])
+		}
+	}
+	t.sigPrefixes[slot] = p
 }
 
 // promote folds full K-slot chunks of the rooted prefix <= through to disk;
@@ -491,21 +591,55 @@ func (t *unrootedTail) flush(through uint64) (uint64, *state.ResumeContext, erro
 	return t.promoteChunked(through, true)
 }
 
+// stageHistory returns what stages account history's bank records, hints and
+// signature index for each chunk of a fold made on the replay thread, or nil
+// when account history is off. The fold worker does the same in buildFoldJob
+// and runFoldJob; without it a forced fold (the flush at an epoch boundary
+// and at shutdown) wrote the accounts of its slots to history and nothing
+// else, so no query could find a transaction in them or rebuild their bank.
+func (t *unrootedTail) stageHistory() func(chunk []accounts.SlotDelta, through uint64) {
+	hb, ok := t.committer.(historyBankStager)
+	if !ok || !hb.HistoryEnabled() {
+		return nil
+	}
+	root := t.rootContext
+	return func(chunk []accounts.SlotDelta, through uint64) {
+		bank := foldHistoryBank(chunk, t.contexts, t.sigPrefixes, through, root)
+		attachReplayHints(bank)
+		hb.StageHistoryBank(bank)
+		// The next chunk of the same fold starts after this one's top.
+		if top := t.contexts[through]; top != nil {
+			root = top
+		}
+	}
+}
+
 func (t *unrootedTail) promoteChunked(through uint64, force bool) (uint64, *state.ResumeContext, error) {
-	promotedThrough, err := promoteRootedBatchedWithStakeTotals(t.overlay, through, t.bankhashes, t.contexts, t.committer, t.batchSlots, t.stakeIdxDir, force, t.stakeTotals, t.transactionStatusCheckpointHooks)
+	promotedThrough, err := promoteRootedBatchedWithStakeTotals(t.overlay, through, t.bankhashes, t.contexts, t.committer, t.batchSlots, t.stakeIdxDir, force, t.stakeTotals, t.stageHistory(), t.transactionStatusCheckpointHooks)
 	if promotedThrough == 0 {
 		return 0, nil, err
 	}
 	ctx := t.contexts[promotedThrough] // context as of the last rooted slot (read before pruning)
 	t.retainRootAnchor(promotedThrough, ctx)
+	t.rootedExecutionBank = t.executionBanks[promotedThrough]
 	for s := range t.contexts {
 		if s <= promotedThrough {
 			delete(t.contexts, s)
 		}
 	}
+	for s := range t.sigPrefixes {
+		if s <= promotedThrough {
+			delete(t.sigPrefixes, s)
+		}
+	}
 	for s := range t.bankSysvars {
 		if s <= promotedThrough {
 			delete(t.bankSysvars, s)
+		}
+	}
+	for s := range t.executionBanks {
+		if s <= promotedThrough {
+			delete(t.executionBanks, s)
 		}
 	}
 	return promotedThrough, ctx, err
@@ -546,6 +680,7 @@ type foldJob struct {
 	through                                uint64
 	bankhashes                             map[uint64][32]byte
 	ctx                                    *state.ResumeContext
+	executionBank                          *ChainTipSnapshot
 	stakeTotals                            map[solana.PublicKey]voteDelegation // the totals ctx carries (nil: none)
 	ctxJSON                                []byte
 	stakeIdxDir                            string
@@ -555,6 +690,93 @@ type foldJob struct {
 	checkpointBytes                        int
 	installTransactionStatusCheckpoint     func(through uint64, payload []byte) (*state.TransactionStatusCheckpointRef, error)
 	afterTransactionStatusCheckpointCommit func(selected *state.TransactionStatusCheckpointRef) error
+	historyBank                            *history.BankData // per-slot bank context for account history; nil when off
+}
+
+// historyBankStager is the committer side of account history's bank context.
+type historyBankStager interface {
+	HistoryEnabled() bool
+	StageHistoryBank(*history.BankData)
+}
+
+func decode32(s string) (out [32]byte, ok bool) {
+	b, err := base58.Decode(s)
+	if err != nil || len(b) != 32 {
+		return out, false
+	}
+	copy(out[:], b)
+	return out, true
+}
+
+// foldHistoryBank turns the chunk's per-slot resume contexts into history bank
+// records, with the chunk top's heavier context. A context that does not
+// decode is left out rather than recorded with zero hashes. The chunk's
+// transactions are indexed by signature only when every slot's are known, so
+// the index never claims a slot it lacks. root, the context of the durable
+// block before the chunk, becomes the base record history keeps when the
+// chunk starts a segment.
+func foldHistoryBank(chunk []accounts.SlotDelta, contexts map[uint64]*state.ResumeContext, sigPrefixes map[uint64][]uint64, through uint64, root *state.ResumeContext) *history.BankData {
+	b := &history.BankData{Signatures: make([]history.SlotSignatures, 0, len(chunk))}
+	for _, sd := range chunk {
+		p, ok := sigPrefixes[sd.Slot]
+		if !ok {
+			b.Signatures = nil
+			break
+		}
+		b.Signatures = append(b.Signatures, history.SlotSignatures{Slot: sd.Slot, Prefixes: p})
+	}
+	for _, sd := range chunk {
+		ctx := contexts[sd.Slot]
+		if ctx == nil {
+			continue
+		}
+		if r, ok := foldSlotBank(ctx, sd.Slot); ok {
+			b.Slots = append(b.Slots, r)
+		}
+	}
+	if ctx := contexts[through]; ctx != nil {
+		b.Top = foldChunkBank(ctx, through)
+	}
+	if root != nil && len(chunk) > 0 && root.Slot < chunk[0].Slot {
+		r, ok := foldSlotBank(root, root.Slot)
+		if c := foldChunkBank(root, root.Slot); ok && c != nil {
+			b.Base = &history.BaseBank{Slot: r, Chunk: *c}
+		}
+	}
+	return b
+}
+
+func foldSlotBank(ctx *state.ResumeContext, slot uint64) (history.SlotBank, bool) {
+	r := history.SlotBank{Slot: slot, BlockHeight: ctx.BlockHeight, LamportsPerSignature: ctx.LamportsPerSignature,
+		PrevLamportsPerSignature: ctx.PrevLamportsPerSig, NumSignatures: ctx.NumSignatures}
+	var ok1, ok2 bool
+	r.Bankhash, ok1 = decode32(ctx.Bankhash)
+	r.Blockhash, ok2 = decode32(ctx.Blockhash)
+	return r, ok1 && ok2
+}
+
+func foldChunkBank(ctx *state.ResumeContext, through uint64) *history.ChunkBank {
+	top := &history.ChunkBank{Slot: through}
+	var err error
+	if top.AccountsLtHash, err = base64.StdEncoding.DecodeString(ctx.AcctsLtHash); err != nil || len(top.AccountsLtHash) == 0 {
+		return nil
+	}
+	for _, e := range ctx.RecentBlockhashes {
+		var f history.BlockhashFee
+		var ok bool
+		if f.Blockhash, ok = decode32(e.Blockhash); !ok {
+			return nil
+		}
+		f.LamportsPerSignature = e.LamportsPerSignature
+		top.RecentBlockhashes = append(top.RecentBlockhashes, f)
+	}
+	if ctx.EvictedBlockhash != "" {
+		var ok bool
+		if top.EvictedBlockhash, ok = decode32(ctx.EvictedBlockhash); !ok {
+			return nil
+		}
+	}
+	return top
 }
 
 type foldResult struct {
@@ -629,13 +851,20 @@ func (t *unrootedTail) buildFoldJob(through uint64, force bool, hookOverrides ..
 			bankhashes[sd.Slot] = bh
 		}
 	}
+	var historyBank *history.BankData
+	if hb, ok := t.committer.(historyBankStager); ok && hb.HistoryEnabled() {
+		historyBank = foldHistoryBank(chunk, t.contexts, t.sigPrefixes, through, t.rootContext)
+		attachReplayHints(historyBank)
+	}
 	return &foldJob{
+		historyBank:                            historyBank,
 		chunk:                                  append([]accounts.SlotDelta(nil), chunk...),
 		slotCount:                              len(chunk),
 		retainedBytes:                          retainedBytes,
 		through:                                through,
 		bankhashes:                             bankhashes,
 		ctx:                                    ctx,
+		executionBank:                          t.executionBanks[through],
 		stakeTotals:                            stakeTotals,
 		stakeIdxDir:                            t.stakeIdxDir,
 		transactionStatusSnapshot:              snapshot,
@@ -742,6 +971,9 @@ func runFoldJob(committer batchCommitter, job *foldJob) (err error) {
 	}
 	stakeFlush = time.Since(step)
 	step = time.Now()
+	if hb, ok := committer.(historyBankStager); ok && job.historyBank != nil {
+		hb.StageHistoryBank(job.historyBank)
+	}
 	result, err = committer.CommitBatch(job.chunk, job.through, job.bankhashes, job.ctxJSON)
 	commit = time.Since(step)
 	if err != nil {
@@ -764,6 +996,7 @@ func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 	t.retainRootAnchor(job.through, job.ctx)
 	t.stakeTotals.commitThrough(job.through, job.stakeTotals)
 	t.overlay.PromotePrefix(job.through)
+	t.rootedExecutionBank = job.executionBank
 	for s := range t.bankhashes {
 		if s <= job.through {
 			delete(t.bankhashes, s)
@@ -774,9 +1007,19 @@ func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 			delete(t.contexts, s)
 		}
 	}
+	for s := range t.sigPrefixes {
+		if s <= job.through {
+			delete(t.sigPrefixes, s)
+		}
+	}
 	for s := range t.bankSysvars {
 		if s <= job.through {
 			delete(t.bankSysvars, s)
+		}
+	}
+	for s := range t.executionBanks {
+		if s <= job.through {
+			delete(t.executionBanks, s)
 		}
 	}
 	return job.ctx
@@ -976,12 +1219,22 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 			delete(t.bankhashes, slot)
 		}
 	}
+	for slot := range t.sigPrefixes {
+		if slot >= fromSlot {
+			delete(t.sigPrefixes, slot)
+		}
+	}
 	for slot := range t.contexts {
 		if slot >= fromSlot {
 			delete(t.contexts, slot)
 			delete(t.bankSysvars, slot)
 			delete(t.epochCaches, slot)
 			delete(t.forkStates, slot)
+		}
+	}
+	for slot := range t.executionBanks {
+		if slot >= fromSlot {
+			delete(t.executionBanks, slot)
 		}
 	}
 	atomic.AddUint64(&t.version, 1)
@@ -1050,7 +1303,7 @@ func promoteRootedBatched(
 	force bool,
 	hookOverrides ...TransactionStatusCheckpointHooks,
 ) (promotedThrough uint64, err error) {
-	return promoteRootedBatchedWithStakeTotals(overlay, through, bankhashes, contexts, committer, batchSlots, stakeIdxDir, force, nil, hookOverrides...)
+	return promoteRootedBatchedWithStakeTotals(overlay, through, bankhashes, contexts, committer, batchSlots, stakeIdxDir, force, nil, nil, hookOverrides...)
 }
 
 // promoteRootedBatchedWithStakeTotals is promoteRootedBatched that also writes
@@ -1066,6 +1319,7 @@ func promoteRootedBatchedWithStakeTotals(
 	stakeIdxDir string,
 	force bool,
 	stakeTotals *stakeTotalsTracker,
+	stage func(chunk []accounts.SlotDelta, through uint64),
 	hookOverrides ...TransactionStatusCheckpointHooks,
 ) (promotedThrough uint64, err error) {
 	hooks, err := resolveTransactionStatusCheckpointHooks(TransactionStatusCheckpointHooks{}, hookOverrides)
@@ -1154,6 +1408,9 @@ func promoteRootedBatchedWithStakeTotals(
 			}
 		}
 
+		if stage != nil {
+			stage(chunk, chunkThrough)
+		}
 		if _, cerr := committer.CommitBatch(chunk, chunkThrough, chunkBankhashes, ctxJSON); cerr != nil {
 			err = fmt.Errorf("promote chunk through slot %d: %w", chunkThrough, cerr)
 			break
