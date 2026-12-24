@@ -88,6 +88,10 @@ type BatchReadStats struct {
 	DecodedAccountObjects uint64
 	DecodedAccountBytes   uint64
 	PlaceholderObjects    uint64
+	// DataBytesCharged is the monotonic full-data charge of a bounded call,
+	// including failed decodes and duplicate occurrences, even on error.
+	// It is zero for unbounded callers and is not an allocation/RSS counter.
+	DataBytesCharged uint64
 
 	WorkingSetLookupNanoseconds     uint64
 	AppendVecPinWaitNanoseconds     uint64
@@ -108,6 +112,16 @@ type batchChunkReadStats struct {
 	decodedAccountObjects uint64
 	decodedAccountBytes   uint64
 	placeholderObjects    uint64
+}
+
+type passiveReadKey struct{}
+
+// PassiveRead marks reads made with ctx as background reads: they use cached
+// values when present but neither inform cache admission nor publish into the
+// caches, so a bulk background reader (history recording, for one) does not
+// evict what replay reads.
+func PassiveRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, passiveReadKey{}, true)
 }
 
 func (db *AccountsDb) GetAccountsBatch(ctx context.Context, slot uint64, pks []solana.PublicKey) ([]*accounts.Account, error) {
@@ -131,6 +145,21 @@ func (db *AccountsDb) GetAccountsBatchSharedWithStats(ctx context.Context, slot 
 }
 
 func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64, pks []solana.PublicKey) ([]*accounts.Account, BatchReadStats, error) {
+	return db.getAccountsBatchWithBudget(ctx, slot, pks, nil)
+}
+
+// GetAccountsBatchSharedWithDataLimit keeps the coherent batch snapshot and
+// appendvec pin, but refuses full account data beyond maxDataBytes before copies
+// or decoding. Shared cache values and duplicate output positions also count.
+// Returned values remain immutable; the charge is reported even on failure.
+func (db *AccountsDb) GetAccountsBatchSharedWithDataLimit(ctx context.Context, slot uint64, pks []solana.PublicKey, maxDataBytes uint64) ([]*accounts.Account, BatchReadStats, error) {
+	budget := &accountDataBudget{limit: maxDataBytes}
+	out, stats, err := db.getAccountsBatchWithBudget(ctx, slot, pks, budget)
+	stats.DataBytesCharged = budget.charged.Load()
+	return out, stats, err
+}
+
+func (db *AccountsDb) getAccountsBatchWithBudget(ctx context.Context, slot uint64, pks []solana.PublicKey, budget *accountDataBudget) ([]*accounts.Account, BatchReadStats, error) {
 	stats := BatchReadStats{RequestedKeys: uint64(len(pks)), DurableKeys: uint64(len(pks))}
 	if len(pks) == 0 {
 		return nil, stats, nil
@@ -159,7 +188,11 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 	phaseStart = time.Now()
 	cacheEpoch = db.readCacheEpoch
 	admission = db.commonAdmission
-	cold := db.probeBatchCachesLocked(ctx, pks, out, &stats)
+	cold, err := db.probeBatchCachesLocked(ctx, pks, out, &stats, budget)
+	if err != nil {
+		db.readCacheEpochMu.RUnlock()
+		return nil, stats, err
+	}
 	stats.CacheLookupNanoseconds = uint64(time.Since(phaseStart).Nanoseconds())
 	if len(cold) > 0 && db.Index != nil {
 		// The cache probes and snapshot share one publication epoch. A fold
@@ -182,7 +215,13 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 	}
 
 	phaseStart = time.Now()
-	admitCommon := admission.classifyAndObserve(pks, cold)
+	passive := ctx.Value(passiveReadKey{}) != nil
+	var admitCommon []bool
+	if passive {
+		admitCommon = make([]bool, len(pks))
+	} else {
+		admitCommon = admission.classifyAndObserve(pks, cold)
+	}
 	stats.AdmissionFilterNanoseconds = uint64(time.Since(phaseStart).Nanoseconds())
 	phaseStart = time.Now()
 	foldAtStart := db.foldPhase.at(phaseStart)
@@ -244,7 +283,7 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			acct, readErr := readBatchAccountAt(file, path, location)
+			acct, readErr := readBatchAccountAtWithBudget(file, path, location, budget)
 			if readErr != nil {
 				jobStats.readFailures++
 				return readErr
@@ -289,6 +328,9 @@ func (db *AccountsDb) getAccountsBatchWithStats(ctx context.Context, slot uint64
 		mlog.Log.Infof("slow account batch read: slot %d, %d keys to storage | index %s (%d found, %d absent, snapshot %s) | appendvec %s (%d accounts, %d files) | fold at start %s, at end %s",
 			slot, len(cold), r(time.Duration(stats.IndexLookupNanoseconds)), stats.IndexHits, stats.IndexMisses, r(time.Duration(snapshotSetupNanoseconds)),
 			r(time.Duration(stats.AppendVecReadNanoseconds)), stats.AppendVecAccounts, stats.UniqueAppendVecs, foldAtStart, foldAtEnd)
+	}
+	if passive {
+		return out, stats, nil
 	}
 	phaseStart = time.Now()
 	db.cacheBatchAbsences(ctx, pks, cold, found, admitCommon, cacheEpoch)
@@ -375,12 +417,15 @@ const batchCacheProbeChunk = 64
 // are probed by several goroutines, which claim runs of keys as they free up:
 // the probes only read state that is fixed while readCacheEpochMu is held,
 // which the caller holds (for reading or writing) until this returns.
-func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.PublicKey, out []*accounts.Account, stats *BatchReadStats) []int {
+func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.PublicKey, out []*accounts.Account, stats *BatchReadStats, budget *accountDataBudget) ([]int, error) {
 	cold := make([]int, 0, len(pks))
 	workers := batchCacheProbeWorkers(ctx, len(pks))
+	if budget != nil {
+		workers = 1 // an RPC read, refused at the first value over its budget
+	}
 	if workers <= 1 {
-		db.probeBatchCacheRangeLocked(pks, out, 0, len(pks), &cold, stats)
-		return cold
+		err := db.probeBatchCacheRangeLocked(pks, out, 0, len(pks), &cold, stats, budget)
+		return cold, err
 	}
 	// Run k covers keys [k*chunk, (k+1)*chunk) and collects its cold indexes in
 	// that same stretch of cold's backing array, so runs never overlap.
@@ -398,7 +443,7 @@ func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.P
 			lo := run * batchCacheProbeChunk
 			hi := min(lo+batchCacheProbeChunk, len(pks))
 			part := backing[lo:lo:hi]
-			db.probeBatchCacheRangeLocked(pks, out, lo, hi, &part, &workerStats[worker])
+			_ = db.probeBatchCacheRangeLocked(pks, out, lo, hi, &part, &workerStats[worker], nil)
 			runCold[run] = len(part)
 		}
 	}
@@ -424,7 +469,7 @@ func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.P
 		stats.NegativeCacheHits += workerStats[i].NegativeCacheHits
 		stats.PlaceholderObjects += workerStats[i].PlaceholderObjects
 	}
-	return cold
+	return cold, nil
 }
 
 func batchCacheProbeWorkers(ctx context.Context, keyCount int) int {
@@ -436,10 +481,15 @@ func batchCacheProbeWorkers(ctx context.Context, keyCount int) int {
 
 // probeBatchCacheRangeLocked probes keys [lo, hi). It writes only out[lo:hi],
 // *cold and *stats, so disjoint ranges may run concurrently.
-func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*accounts.Account, lo, hi int, cold *[]int, stats *BatchReadStats) {
+func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*accounts.Account, lo, hi int, cold *[]int, stats *BatchReadStats, budget *accountDataBudget) error {
 	for i := lo; i < hi; i++ {
 		pk := pks[i]
 		if acct, ok, pending := db.getCachedAccountLocked(pk); ok {
+			if acct != nil {
+				if err := budget.reserve(uint64(len(acct.Data))); err != nil {
+					return err
+				}
+			}
 			if pending {
 				stats.PendingFoldHits++
 			} else {
@@ -459,6 +509,7 @@ func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*
 		}
 		*cold = append(*cold, i)
 	}
+	return nil
 }
 
 func resolveBatchAccountLocations(
@@ -626,14 +677,20 @@ func nextPubkey(key solana.PublicKey, out *[32]byte) bool {
 }
 
 func readBatchAccountAt(file *os.File, path string, location batchAccountLocation) (*accounts.Account, error) {
+	return readBatchAccountAtWithBudget(file, path, location, nil)
+}
+
+func readBatchAccountAtWithBudget(file *os.File, path string, location batchAccountLocation, budget *accountDataBudget) (*accounts.Account, error) {
 	if location.entry.Offset > math.MaxInt64 {
 		return nil, fmt.Errorf("account offset %d overflows int64", location.entry.Offset)
 	}
 	offset := int64(location.entry.Offset)
-	acct, err := unmarshalAcctFromAppendVecAcctHeader(io.NewSectionReader(file, offset, math.MaxInt64-offset))
+	var encoded AppendVecAccount
+	err := encoded.unmarshalWithBudget(io.NewSectionReader(file, offset, math.MaxInt64-offset), math.MaxUint64, budget)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal account at %s@%d: %w", path, location.entry.Offset, err)
 	}
+	acct := encoded.ToAccount()
 	if acct.Key != location.pubkey {
 		return nil, fmt.Errorf("record at %s@%d holds %s (stale index entry)", path, location.entry.Offset, acct.Key)
 	}

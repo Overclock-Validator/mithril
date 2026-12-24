@@ -67,6 +67,7 @@ type ManifestRecord struct {
 	Offset    uint64            // record offset within this segment's data file
 	OwnerSlot uint64            // slot that produced this version (observability)
 	PrevValid bool              // false => the key was absent from the index before this batch
+	Vote      bool              // derived in memory; not encoded in the v1 manifest
 	Prev      AccountIndexEntry // index entry before this batch overwrote it
 }
 
@@ -143,11 +144,13 @@ func (m *SegmentManifest) encode() []byte {
 		body.Write(r.Pubkey[:])
 		put64(r.Offset)
 		put64(r.OwnerSlot)
+		// Version 1 encodes a boolean, not a bit field. Older rewind readers
+		// use pv == 1; adding a vote flag here would silently lose undo pointers.
+		var prevValid byte
 		if r.PrevValid {
-			body.WriteByte(1)
-		} else {
-			body.WriteByte(0)
+			prevValid = 1
 		}
+		body.WriteByte(prevValid)
 		r.Prev.Marshal(&prevBuf)
 		body.Write(prevBuf[:])
 	}
@@ -329,7 +332,14 @@ func ReadSegmentManifest(path string) (*SegmentManifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.PrevValid = pv == 1
+		if pv&^3 != 0 {
+			return nil, ErrTornManifest
+		}
+		// Accept v1 manifests carrying an optional bit-1 vote hint. New writes
+		// emit 0/1 only; recovery derives Vote from the segment even when bit 1
+		// is set.
+		r.PrevValid = pv&1 != 0
+		r.Vote = pv&2 != 0
 		prevRaw, err := d.bytes(24)
 		if err != nil {
 			return nil, err
@@ -423,7 +433,12 @@ func (s *pinManifestScratch) visit(path string, visit func(ManifestRecord) error
 		copy(rec.Pubkey[:], raw[:32])
 		rec.Offset = binary.LittleEndian.Uint64(raw[32:40])
 		rec.OwnerSlot = binary.LittleEndian.Uint64(raw[40:48])
-		rec.PrevValid = raw[48] == 1
+		pv := raw[48]
+		if pv&^3 != 0 {
+			return ErrTornManifest
+		}
+		rec.PrevValid = pv&1 != 0
+		rec.Vote = pv&2 != 0
 		rec.Prev.Unmarshal((*[24]byte)(raw[49:73]))
 		if visit != nil {
 			if err := visit(rec); err != nil {

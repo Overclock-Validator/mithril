@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/history"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,4 +118,52 @@ func TestRecoveryRemovesStaleTmpManifest(t *testing.T) {
 	// The committed batch is untouched.
 	assert.Equal(t, uint64(110), rec.DurableThrough)
 	assert.Equal(t, uint64(100), mustColdRead(t, db, 110, solana.PublicKey{1}).Lamports)
+}
+
+func TestCommitBatchInvalidInputOrRewindPendingDoesNotRecordHistory(t *testing.T) {
+	db, _ := newFoldTestDb(t)
+	defer db.CloseDb()
+	hs, err := history.Open(t.TempDir(), history.Options{})
+	require.NoError(t, err)
+	require.NoError(t, db.SetHistory(hs))
+	defer db.CloseHistory()
+
+	commitTestBatch(t, db, 110, foldAcct(1, 100, []byte("v1")))
+	beforeThrough, ok := hs.Through()
+	require.True(t, ok)
+	require.EqualValues(t, 110, beforeThrough)
+	beforeStats := db.HistoryStats()
+
+	// Unsorted deltas must fail without recording, truncating, or disabling history.
+	_, err = db.CommitBatch(
+		foldDeltas(
+			accounts.SlotDelta{Slot: 112, Delta: []*accounts.Account{foldAcct(1, 200, nil)}},
+			accounts.SlotDelta{Slot: 111, Delta: []*accounts.Account{foldAcct(1, 150, nil)}},
+		),
+		112,
+		map[uint64][32]byte{112: bh(112)},
+		nil,
+	)
+	require.ErrorContains(t, err, "strictly ascending")
+	require.True(t, db.HistoryEnabled())
+	afterThrough, ok := hs.Through()
+	require.True(t, ok)
+	require.EqualValues(t, 110, afterThrough)
+	require.Equal(t, beforeStats, db.HistoryStats())
+
+	// Pending rewind must also reject before touching history.
+	db.rewindPending = true
+	_, err = db.CommitBatch(
+		foldDeltas(accounts.SlotDelta{Slot: 111, Delta: []*accounts.Account{foldAcct(1, 150, nil)}}),
+		111,
+		map[uint64][32]byte{111: bh(111)},
+		nil,
+	)
+	db.rewindPending = false
+	require.ErrorContains(t, err, "pending rewind")
+	require.True(t, db.HistoryEnabled())
+	afterThrough, ok = hs.Through()
+	require.True(t, ok)
+	require.EqualValues(t, 110, afterThrough)
+	require.Equal(t, beforeStats, db.HistoryStats())
 }

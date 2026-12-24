@@ -54,7 +54,9 @@ func TestParallelBatchCacheProbeMatchesSerial(t *testing.T) {
 		var stats BatchReadStats
 		db.readCacheEpochMu.RLock()
 		defer db.readCacheEpochMu.RUnlock()
-		return out, db.probeBatchCachesLocked(ctx, keys, out, &stats), stats
+		cold, err := db.probeBatchCachesLocked(ctx, keys, out, &stats, nil)
+		require.NoError(t, err)
+		return out, cold, stats
 	}
 	wantOut, wantCold, wantStats := probe(true, context.Background())
 	require.NotZero(t, wantStats.CacheHits)

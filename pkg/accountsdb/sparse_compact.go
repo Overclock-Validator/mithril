@@ -159,17 +159,33 @@ func (db *AccountsDb) applySparseCompaction(c compactCandidate, plan sparseCompa
 	if len(plan.retained) == 0 {
 		db.appendVecReadMu.LockAs("compaction")
 		err := removeSourceFiles(c.path, c.manifestPath)
+		if err == nil {
+			db.foldManifests.removePath(c.manifestPath)
+		}
 		db.appendVecReadMu.Unlock()
 		if err == nil {
 			db.trackRemovedLocked(c.path, c.manifestPath)
+			db.keySidecars.Load().remove(c.slot, c.fileId)
 		}
 		return before, scanned, err == nil, err
 	}
+	if db.compactHooks.beforeSparseDrain != nil {
+		db.compactHooks.beforeSparseDrain()
+	}
+	// Drain readers holding older index snapshots before rewriting a fold
+	// manifest to sparse or punching any bytes. foldMu prevents new index
+	// generations while the plan is applied.
+	db.appendVecReadMu.LockAs("compaction")
+	defer db.appendVecReadMu.Unlock()
 	if m.Kind != ManifestKindSparse || len(plan.retained) != len(m.Records) {
+		wasFold := m.Kind == ManifestKindFold
 		m.Kind, m.BatchSeq, m.DataCRC = ManifestKindSparse, 0, 0
 		m.Records, m.Bankhashes, m.ResumeCtx = plan.retained, nil, nil
 		if err := WriteSegmentManifest(db.AcctsDir, m); err != nil {
 			return 0, scanned, false, err
+		}
+		if wasFold {
+			db.foldManifests.removePath(c.manifestPath)
 		}
 	}
 	// Publication is durable before either this notice or any hole punching.
@@ -178,10 +194,6 @@ func (db *AccountsDb) applySparseCompaction(c compactCandidate, plan sparseCompa
 	if db.compactHooks.afterSparseMarker != nil {
 		db.compactHooks.afterSparseMarker()
 	}
-	// Drain readers holding older index snapshots before punching any bytes.
-	// foldMu prevents new index generations while the plan is applied.
-	db.appendVecReadMu.LockAs("compaction")
-	defer db.appendVecReadMu.Unlock()
 	for _, span := range plan.dead {
 		if err := punchDeadPayload(f, span.offset, span.length); err != nil {
 			return 0, scanned, false, err
@@ -218,6 +230,7 @@ type compactionTestHooks struct {
 	afterCompactManifest            func()
 	afterCompactIndex               func()
 	afterHistoryFloor               func()
+	beforeSparseDrain               func()
 	afterSparseMarker               func()
 	afterSparsePunch                func()
 	afterSparseCompatibilityWarning func()

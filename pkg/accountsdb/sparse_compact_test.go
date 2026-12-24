@@ -133,7 +133,7 @@ func TestSparseCompactionWaitsForOlderIndexReaders(t *testing.T) {
 	commitTestBatch(t, db, 130, foldAcct(1, 12, nil))
 	commitTestBatch(t, db, 140, foldAcct(1, 13, nil))
 	marker := make(chan struct{})
-	db.compactHooks.afterSparseMarker = func() { close(marker) }
+	db.compactHooks.beforeSparseDrain = func() { close(marker) }
 	done := make(chan error, 1)
 	go func() { _, err := db.CompactOnce(CompactionConfig{RewindHorizonBatches: 1}); done <- err }()
 	select {

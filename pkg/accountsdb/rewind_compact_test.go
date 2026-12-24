@@ -53,6 +53,10 @@ func TestRecoveryDetectsInterruptedRewind(t *testing.T) {
 	rec2, err := db.RecoverFoldState()
 	require.NoError(t, err)
 	assert.False(t, rec2.RewindInProgress, "early-return finalized the parked leftovers")
+	for _, slot := range []uint64{120, 130} {
+		_, err = db.GetBankHashForSlot(slot)
+		require.ErrorIs(t, err, pebble.ErrNotFound)
+	}
 }
 
 // Crash after Step 1 (park) but BEFORE Step 2 (the atomic meta rollback): the

@@ -183,11 +183,14 @@ func (db *AccountsDb) PendingRewindTarget() (uint64, error) {
 func (db *AccountsDb) RewindToBatchBoundaryAndPersist(target uint64, persist func(RewindResult) error) (RewindResult, error) {
 	db.foldMu.LockAs("rewind")
 	defer db.foldMu.Unlock()
-	// Recovery, rewind and their forensic moves change the directory outside
-	// compaction's tracking; the next compaction cycle rescans it.
-	defer db.invalidateCompactionInventoryLocked()
+	// History recording takes history.mu before reading account files.
+	db.history.mu.Lock()
+	defer db.history.mu.Unlock()
 	db.appendVecReadMu.LockAs("rewind")
 	defer db.appendVecReadMu.Unlock()
+	// Run before appendVecReadMu.Unlock() (LIFO) so foldManifests.forget()
+	// executes before readers can observe post-rewind state.
+	defer db.invalidateCompactionInventoryLocked()
 	if persist == nil {
 		return RewindResult{}, fmt.Errorf("rewind requires durable state callback")
 	}

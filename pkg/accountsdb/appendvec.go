@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/util"
@@ -118,13 +119,18 @@ func (parser *appendVecParser) parseNextAcct(pk *solana.PublicKey, a *AccountInd
 }
 
 func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
-	var err error
+	return acct.unmarshal(buf, math.MaxUint64)
+}
+
+func (acct *AppendVecAccount) unmarshal(buf io.Reader, maxDataBytes uint64) error {
+	return acct.unmarshalWithBudget(buf, maxDataBytes, nil)
+}
+
+func (acct *AppendVecAccount) unmarshalHeader(buf io.Reader) error {
 	var hdrBytes [hdrLen]byte
-	_, err = buf.Read(hdrBytes[:])
-	if err != nil {
+	if _, err := io.ReadFull(buf, hdrBytes[:]); err != nil {
 		return err
 	}
-
 	acct.WriteVersion = binary.LittleEndian.Uint64(hdrBytes[:8])
 	acct.DataLen = binary.LittleEndian.Uint64(hdrBytes[8:16])
 	copy(acct.Pubkey[:], hdrBytes[16:48])
@@ -134,9 +140,35 @@ func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
 	acct.Executable = hdrBytes[96] != 0
 	copy(acct.Padding[:], hdrBytes[97:104])
 	copy(acct.Hash[:], hdrBytes[104:136])
+	return nil
+}
+
+func (acct *AppendVecAccount) unmarshalWithBudget(buf io.Reader, maxDataBytes uint64, budget *accountDataBudget) error {
+	var err error
+	var hdrBytes [hdrLen]byte
+	_, err = io.ReadFull(buf, hdrBytes[:])
+	if err != nil {
+		return err
+	}
+
+	acct.WriteVersion = binary.LittleEndian.Uint64(hdrBytes[:8])
+	acct.DataLen = binary.LittleEndian.Uint64(hdrBytes[8:16])
+	if acct.DataLen > maxDataBytes {
+		return accountDataLimitError(acct.DataLen, maxDataBytes)
+	}
+	if err := budget.reserve(acct.DataLen); err != nil {
+		return err
+	}
+	copy(acct.Pubkey[:], hdrBytes[16:48])
+	acct.Lamports = binary.LittleEndian.Uint64(hdrBytes[48:56])
+	acct.RentEpoch = binary.LittleEndian.Uint64(hdrBytes[56:64])
+	copy(acct.Owner[:], hdrBytes[64:96])
+	acct.Executable = hdrBytes[96] != 0
+	copy(acct.Padding[:], hdrBytes[97:104])
+	copy(acct.Hash[:], hdrBytes[104:136])
 
 	acct.Data = make([]byte, acct.DataLen)
-	_, err = buf.Read(acct.Data)
+	_, err = io.ReadFull(buf, acct.Data)
 
 	return err
 }

@@ -1,9 +1,12 @@
 package accountsdb
 
 import (
+	"cmp"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -93,12 +96,12 @@ func (db *AccountsDb) manifestPathEither(throughSlot, fileId uint64) (string, bo
 // finalizeParkedRewindLeftoversLocked moves any parked ".rewound" fold manifests
 // (and their segments) ABOVE throughSlot into rewound/ — the Step 3 that an
 // interrupted rewind may have skipped after already rolling the meta back to
-// this boundary. Idempotent and best-effort: it only clears the leftovers so
-// RecoverFoldState stops flagging a rewind in progress. Caller holds foldMu.
-func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
+// this boundary. Hash removal is required; forensic moves are best-effort.
+// Caller holds foldMu.
+func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) error {
 	entries, err := os.ReadDir(db.AcctsDir)
 	if err != nil {
-		return
+		return err
 	}
 	rewoundDir := filepath.Join(db.AcctsDir, "rewound")
 	madeDir := false
@@ -110,29 +113,58 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
 		}
 		path := filepath.Join(db.AcctsDir, name)
 		m, rerr := ReadSegmentManifest(path)
-		if rerr != nil || m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
+		if rerr != nil {
+			return rerr
+		}
+		if m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
 			continue // keep anything at/below the boundary
+		}
+		// Older writers could roll back the meta without clearing the hashes.
+		if err := db.deleteRewoundBankhashes(throughSlot, m); err != nil {
+			return err
 		}
 		if !madeDir {
 			if mkerr := os.MkdirAll(rewoundDir, 0o755); mkerr != nil {
-				return
+				return mkerr
 			}
 			madeDir = true
 		}
 		dataName := SegmentDataName(m.ThroughSlot, m.FileId)
-		for src, dst := range map[string]string{
-			filepath.Join(db.AcctsDir, dataName): filepath.Join(rewoundDir, dataName),
-			path:                                 filepath.Join(rewoundDir, name),
-		} {
-			if merr := os.Rename(src, dst); merr != nil && !os.IsNotExist(merr) {
-				mlog.Log.Warnf("accountsdb: rewind finalize: could not move %s aside: %v", src, merr)
-			}
+		if merr := os.Rename(filepath.Join(db.AcctsDir, dataName), filepath.Join(rewoundDir, dataName)); merr != nil && !os.IsNotExist(merr) {
+			mlog.Log.Warnf("accountsdb: rewind finalize: could not move %s aside: %v", dataName, merr)
+		}
+		if merr := os.Rename(path, filepath.Join(rewoundDir, name)); merr != nil && !os.IsNotExist(merr) {
+			return fmt.Errorf("accountsdb: rewind finalize: move parked manifest %s aside: %w", name, merr)
 		}
 		moved = true
 	}
 	if moved {
 		_ = fsyncDir(db.AcctsDir)
 	}
+	return nil
+}
+
+// Delete only the discarded manifests' hashes. Slot keys are little-endian,
+// so a Pebble range delete would also remove unrelated slots.
+func (db *AccountsDb) deleteRewoundBankhashes(throughSlot uint64, manifests ...*SegmentManifest) error {
+	batch := db.BankHashStore.NewBatch()
+	defer batch.Close()
+	var key [8]byte
+	for _, m := range manifests {
+		for _, bh := range m.Bankhashes {
+			if bh.Slot <= throughSlot || bh.Slot > m.ThroughSlot {
+				return fmt.Errorf("accountsdb: rewind: invalid bankhash slot %d in fold sequence %d", bh.Slot, m.BatchSeq)
+			}
+			binary.LittleEndian.PutUint64(key[:], bh.Slot)
+			if err := batch.Delete(key[:], nil); err != nil {
+				return err
+			}
+		}
+	}
+	if batch.Empty() {
+		return nil
+	}
+	return batch.Commit(pebble.Sync)
 }
 
 // RewindToBatchBoundary restores the index to the state as of the fold batch
@@ -150,11 +182,14 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
 func (db *AccountsDb) RewindToBatchBoundary(throughSlot uint64) (RewindResult, error) {
 	db.foldMu.LockAs("rewind")
 	defer db.foldMu.Unlock()
-	// Recovery, rewind and their forensic moves change the directory outside
-	// compaction's tracking; the next compaction cycle rescans it.
-	defer db.invalidateCompactionInventoryLocked()
+	// History recording takes history.mu before reading account files.
+	db.history.mu.Lock()
+	defer db.history.mu.Unlock()
 	db.appendVecReadMu.LockAs("rewind")
 	defer db.appendVecReadMu.Unlock()
+	// Run before appendVecReadMu.Unlock() (LIFO) so foldManifests.forget()
+	// executes before readers can observe post-rewind state.
+	defer db.invalidateCompactionInventoryLocked()
 
 	intent, err := db.readRewindIntentLocked()
 	if err != nil {
@@ -184,10 +219,16 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		return res, fmt.Errorf("compaction history boundary exceeds committed head")
 	}
 	if meta.ThroughSlot == throughSlot {
+		finish := db.beginAccountChange()
+		success := false
+		defer func() { finish(nil, db.durableThrough.Load(), success, true) }() // Derived indexes must rebuild, including on partial failures.
+
 		// This also repairs the in-memory publication state after a prior
 		// WAL-less commit succeeded but its explicit Flush reported an error.
 		db.readCacheEpochMu.LockAs("rewind")
 		db.readCacheEpoch++
+		db.rewindEpoch.Add(1)
+		db.publishedThrough = meta.ThroughSlot
 		db.resetReadCachesLocked()
 		db.readCacheEpochMu.Unlock()
 		if db.IndexWALDisabled {
@@ -196,7 +237,7 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 			}
 		}
 		db.lastBatchSeq = meta.BatchSeq
-		db.durableThrough.Store(meta.ThroughSlot)
+		db.publishRewindLocked(meta.ThroughSlot)
 		res.NewThrough = throughSlot
 		if path, ok := db.manifestPathEither(throughSlot, meta.FileId); ok {
 			if m, rerr := ReadSegmentManifest(path); rerr == nil {
@@ -206,7 +247,10 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		// A prior rewind may have rolled the meta back to this boundary but
 		// crashed before moving the undone files aside — finalize any leftover
 		// parked manifests now so recovery stops reporting a rewind in progress.
-		db.finalizeParkedRewindLeftoversLocked(throughSlot)
+		if err := db.finalizeParkedRewindLeftoversLocked(throughSlot); err != nil {
+			return res, err
+		}
+		success = true
 		return res, nil // already at the target boundary
 	}
 
@@ -234,6 +278,9 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		m, rerr := ReadSegmentManifest(filepath.Join(db.AcctsDir, name))
 		if rerr != nil || m.Kind != ManifestKindFold {
 			continue
+		}
+		if existing := bySeq[m.BatchSeq]; existing != nil {
+			return res, fmt.Errorf("accountsdb: rewind: duplicate fold sequence %d (%s and %s)", m.BatchSeq, filepath.Base(existing.path), name)
 		}
 		bySeq[m.BatchSeq] = &seqManifest{manifest: m, path: filepath.Join(db.AcctsDir, name)}
 	}
@@ -263,6 +310,10 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		}
 	}
 
+	finish := db.beginAccountChange()
+	success := false
+	defer func() { finish(nil, db.durableThrough.Load(), success, true) }() // Derived indexes must rebuild, including on partial failures.
+
 	// Step 1: park suffix manifests (ascending) so recovery treats the
 	// batches as undone even if we crash mid-rewind.
 	for seq := seqT + 1; seq <= meta.BatchSeq; seq++ {
@@ -287,8 +338,12 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 	batch := db.Index.NewBatch()
 	defer batch.Close()
 	var idxBuf [24]byte
+	var restored []*ManifestRecord
+	var discarded []*SegmentManifest
 	for seq := meta.BatchSeq; seq > seqT; seq-- {
 		m := bySeq[seq].manifest
+		discarded = append(discarded, m)
+		restored = restored[:0]
 		for i := range m.Records {
 			r := &m.Records[i]
 			if r.PrevValid {
@@ -296,12 +351,19 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 				if err := batch.Set(r.Pubkey[:], idxBuf[:], nil); err != nil {
 					return res, err
 				}
+				// Later undo targets are themselves in the discarded suffix.
+				if r.Prev.Slot <= throughSlot {
+					restored = append(restored, r)
+				}
 			} else {
 				if err := batch.Delete(r.Pubkey[:], nil); err != nil {
 					return res, err
 				}
 			}
 			res.UndoneKeys++
+		}
+		if err := db.restoreRewindVoteCandidates(batch, restored); err != nil {
+			return res, fmt.Errorf("accountsdb: rewind: restore vote candidates for batch %d: %w", seq, err)
 		}
 		res.UndoneBatches++
 	}
@@ -312,6 +374,11 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 	}), nil); err != nil {
 		return res, err
 	}
+	// A replacement fork may skip an abandoned slot and never overwrite it.
+	// Sync before lowering the meta; until then the parked suffix can retry.
+	if err := db.deleteRewoundBankhashes(throughSlot, discarded...); err != nil {
+		return res, fmt.Errorf("accountsdb: rewind: remove abandoned bankhashes: %w", err)
+	}
 	db.readCacheEpochMu.LockAs("rewind")
 	writeOpts := pebble.Sync
 	if db.IndexWALDisabled {
@@ -320,6 +387,8 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 	commitErr := batch.Commit(writeOpts)
 	if commitErr == nil {
 		db.readCacheEpoch++
+		db.rewindEpoch.Add(1)
+		db.publishedThrough = target.manifest.ThroughSlot
 		db.resetReadCachesLocked()
 	}
 	db.readCacheEpochMu.Unlock()
@@ -343,22 +412,55 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 	for seq := seqT + 1; seq <= meta.BatchSeq; seq++ {
 		sm := bySeq[seq]
 		dataName := SegmentDataName(sm.manifest.ThroughSlot, sm.manifest.FileId)
-		for src, dst := range map[string]string{
-			filepath.Join(db.AcctsDir, dataName): filepath.Join(rewoundDir, dataName),
-			sm.path:                              filepath.Join(rewoundDir, filepath.Base(sm.path)),
-		} {
-			if err := os.Rename(src, dst); err != nil && !os.IsNotExist(err) {
-				mlog.Log.Warnf("accountsdb: rewind: could not move %s aside: %v", src, err)
-			}
+		if err := os.Rename(filepath.Join(db.AcctsDir, dataName), filepath.Join(rewoundDir, dataName)); err != nil && !os.IsNotExist(err) {
+			mlog.Log.Warnf("accountsdb: rewind: could not move %s aside: %v", dataName, err)
+		}
+		if err := os.Rename(sm.path, filepath.Join(rewoundDir, filepath.Base(sm.path))); err != nil && !os.IsNotExist(err) {
+			return res, fmt.Errorf("accountsdb: rewind: move parked manifest %s aside: %w", filepath.Base(sm.path), err)
 		}
 	}
 	_ = fsyncDir(db.AcctsDir)
 
 	db.lastBatchSeq = seqT
-	db.durableThrough.Store(target.manifest.ThroughSlot)
+	db.publishRewindLocked(target.manifest.ThroughSlot)
 
 	res.NewThrough = target.manifest.ThroughSlot
 	res.ResumeCtx = target.manifest.ResumeCtx
 	mlog.Log.Warnf("accountsdb: REWOUND %d fold batch(es) (%d keys) — durable state restored to slot %d", res.UndoneBatches, res.UndoneKeys, res.NewThrough)
+	success = true
 	return res, nil
+}
+
+// Legacy stores may lack the candidate for a restored vote account. Check
+// only the restored headers, grouped by file, in the same batch as the undo.
+func (db *AccountsDb) restoreRewindVoteCandidates(batch *pebble.Batch, records []*ManifestRecord) error {
+	slices.SortFunc(records, func(a, b *ManifestRecord) int {
+		return cmp.Or(cmp.Compare(a.Prev.FileId, b.Prev.FileId), cmp.Compare(a.Prev.Offset, b.Prev.Offset))
+	})
+	for len(records) > 0 {
+		first := records[0].Prev
+		f, err := os.Open(db.appendVecPath(first.Slot, first.FileId))
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		for len(records) > 0 && records[0].Prev.FileId == first.FileId && records[0].Prev.Slot == first.Slot {
+			r := records[0]
+			vote, err := readVoteFlag(f, uint64(info.Size()), r.Prev.Offset, r.Pubkey)
+			if err == nil && vote {
+				err = batch.Set(voteIndexKey(r.Pubkey), nil, nil)
+			}
+			if err != nil {
+				f.Close()
+				return err
+			}
+			records = records[1:]
+		}
+		f.Close()
+	}
+	return nil
 }

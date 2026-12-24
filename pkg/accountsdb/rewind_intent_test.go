@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -83,7 +85,12 @@ func TestRewindIntentProcessCrashMatrix(t *testing.T) {
 				DisableIndexWAL = walOff
 				defer func() { DisableIndexWAL = old }()
 				db, dir := newFoldTestDb(t)
-				commitTestBatch(t, db, 110, foldAcct(1, 110, []byte("v1")))
+				require.NoError(t, db.SeedVoteAccountPubkeys(nil))
+				vote := foldAcct(1, 110, []byte("v1"))
+				vote.Owner = addresses.VoteProgramAddr
+				commitTestBatch(t, db, 110, vote)
+				// Simulate a pre-index store with no candidate for the restored account.
+				require.NoError(t, db.Index.Delete(voteIndexKey(vote.Key), pebble.NoSync))
 				db.CloseDb()
 				cmd := exec.Command(os.Args[0], "-test.run=^TestRewindIntentCrashChild$")
 				cmd.Env = append(os.Environ(), "MITHRIL_REWIND_CRASH_DIR="+dir, "MITHRIL_REWIND_WAL_OFF="+fmt.Sprint(walOff), "MITHRIL_REWIND_CRASH_AT="+phase)
@@ -118,18 +125,38 @@ func TestRewindIntentProcessCrashMatrix(t *testing.T) {
 				require.False(t, rec.RewindInProgress)
 				require.Equal(t, uint64(110), rec.DurableThrough)
 				require.Equal(t, uint64(110), mustColdRead(t, db, 110, solana.PublicKey{1}).Lamports)
+				keys, err := db.VoteAccountPubkeys(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, []solana.PublicKey{vote.Key}, keys)
+				for _, slot := range []uint64{120, 130} {
+					_, err = db.GetBankHashForSlot(slot)
+					require.ErrorIs(t, err, pebble.ErrNotFound)
+				}
 			})
 		}
 	}
 }
 
 func TestRewindIntentFailsClosed(t *testing.T) {
-	for _, fault := range []string{"save", "checksum", "target", "frontier", "different-target", "intent-write"} {
+	for _, fault := range []string{"save", "checksum", "target", "frontier", "different-target", "intent-write", "bankhash-write"} {
 		t.Run(fault, func(t *testing.T) {
-			db, _ := newFoldTestDb(t)
+			db, dir := newFoldTestDb(t)
 			defer db.CloseDb()
 			r := commitTestBatch(t, db, 110, foldAcct(1, 110, nil))
 			commitTestBatch(t, db, 120, foldAcct(1, 120, nil))
+			if fault == "bankhash-write" {
+				require.NoError(t, db.BankHashStore.Close())
+				store, err := pebble.Open(filepath.Join(dir, "bankhash_db"), &pebble.Options{ReadOnly: true, Logger: silentLogger{}})
+				require.NoError(t, err)
+				db.BankHashStore = store
+				_, err = db.RewindToBatchBoundaryAndPersist(110, func(RewindResult) error { t.Fatal("callback before hash deletion"); return nil })
+				require.ErrorIs(t, err, pebble.ErrReadOnly)
+				meta, _, err := db.readFoldMeta()
+				require.NoError(t, err)
+				require.Equal(t, uint64(120), meta.ThroughSlot)
+				require.FileExists(t, filepath.Join(db.AcctsDir, rewindIntentName))
+				return
+			}
 			if fault == "intent-write" {
 				require.NoError(t, os.Mkdir(filepath.Join(db.AcctsDir, rewindIntentName+".tmp"), 0755))
 				_, err := db.RewindToBatchBoundaryAndPersist(110, func(RewindResult) error { t.Fatal("callback before intent"); return nil })
@@ -169,4 +196,43 @@ func TestRewindIntentFailsClosed(t *testing.T) {
 			require.FileExists(t, path)
 		})
 	}
+}
+
+func TestRewindWithoutInitCaches(t *testing.T) {
+	db, dir := newFoldTestDb(t)
+	commitTestBatch(t, db, 110, foldAcct(1, 110, []byte("v1")))
+	commitTestBatch(t, db, 120, foldAcct(1, 120, []byte("v2")))
+	// Leave a durable rewind intent, then reopen WITHOUT InitCaches() — matching
+	// startup's completeInterruptedRewind order before accountsDb.InitCaches().
+	_, err := db.RewindToBatchBoundaryAndPersist(110, func(RewindResult) error {
+		return fmt.Errorf("injected persist failure")
+	})
+	require.Error(t, err)
+	db.CloseDb()
+
+	reopened, err := OpenDb(dir)
+	require.NoError(t, err)
+	defer reopened.CloseDb()
+	require.Nil(t, reopened.CommonAcctsCache)
+	require.Nil(t, reopened.VoteAcctCache)
+	require.Nil(t, reopened.ProgramCache)
+
+	rec, err := reopened.RecoverFoldState()
+	require.NoError(t, err)
+	require.True(t, rec.RewindInProgress)
+
+	res, err := reopened.RewindToBatchBoundaryAndPersist(110, func(RewindResult) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, uint64(110), res.NewThrough)
+
+	// Already-at-target rewind before InitCaches() must also be nil-safe.
+	res, err = reopened.RewindToBatchBoundary(110)
+	require.NoError(t, err)
+	require.Equal(t, uint64(110), res.NewThrough)
+
+	// Header-only read before InitCaches() must succeed without allocating payload.
+	hdr, err := reopened.GetAccountHeader(solana.PublicKey{1})
+	require.NoError(t, err)
+	require.Equal(t, uint64(110), hdr.Lamports)
+	require.Equal(t, uint64(2), hdr.DataLen)
 }

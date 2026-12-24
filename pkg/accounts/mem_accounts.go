@@ -1,12 +1,16 @@
 package accounts
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/base58"
 	"github.com/gagliardetto/solana-go"
 )
+
+// ErrAccountNotFound indicates that an account key is absent from the store.
+var ErrAccountNotFound = errors.New("account not found")
 
 // memAccountsSync is shared by every copy of a MemAccounts.
 type memAccountsSync struct {
@@ -32,6 +36,10 @@ type missingMemAccountError struct {
 
 func (e *missingMemAccountError) Error() string {
 	return "no such account " + base58.Encode(e.key[:]) + " found"
+}
+
+func (e *missingMemAccountError) Unwrap() error {
+	return ErrAccountNotFound
 }
 
 func newMemAccounts(m map[[32]byte]*Account) MemAccounts {

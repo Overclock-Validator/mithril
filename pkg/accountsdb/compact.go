@@ -294,6 +294,17 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 	db.compactCycles++
 	queue := newCompactCandidateQueue(candidates, db.sparseCursor, db.compactCursor, db.resparseNext, db.compactCycles%8 == 0)
 
+	// A source manifest may be the only durable copy of its bankhashes.
+	// Flush their WAL before this cycle can remove any such recovery record.
+	for _, c := range candidates {
+		if c.manifestPath != "" {
+			if err := db.BankHashStore.LogData(nil, pebble.Sync); err != nil {
+				return stats, fmt.Errorf("accountsdb: sync bankhashes before compaction: %w", err)
+			}
+			break
+		}
+	}
+
 	// Do not pick a second candidate from an older inventory/pin view. Within
 	// the same candidate, any intervening fold that leaves the plan valid also
 	// leaves that source's liveness unchanged.
@@ -605,11 +616,15 @@ func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction fl
 		// Fully dead (or an empty segment past the horizon).
 		db.appendVecReadMu.LockAs("compaction")
 		err := removeSourceFiles(c.path, c.manifestPath)
+		if err == nil {
+			db.foldManifests.removePath(c.manifestPath)
+		}
 		db.appendVecReadMu.Unlock()
 		if err != nil {
 			return false, 0, err
 		}
 		db.trackRemovedLocked(c.path, c.manifestPath)
+		db.keySidecars.Load().remove(c.slot, c.fileId)
 		return true, 0, nil
 	}
 	if len(plan.records) == 0 {
@@ -631,7 +646,7 @@ func scanCompactFile(index pebble.Reader, c compactCandidate, minDeadFraction fl
 		return packedCompaction{}, err
 	}
 
-	pubkeys, idxEntries, _, err := BuildIndexEntriesFromAppendVecs(data, uint64(len(data)), c.slot, c.fileId)
+	pubkeys, idxEntries, _, _, err := BuildIndexEntriesFromAppendVecs(data, uint64(len(data)), c.slot, c.fileId)
 	if err != nil {
 		return packedCompaction{}, err
 	}
@@ -710,6 +725,15 @@ func (db *AccountsDb) publishCompactOutput(c compactCandidate, data []byte, reco
 		return 0, err
 	}
 	db.trackDataFileLocked(outName)
+	if sidecars := db.keySidecars.Load(); sidecars != nil {
+		sidecar := sidecars.builder()
+		for _, rec := range records {
+			if recLen := recordLenAt(data, rec.Offset); recLen >= hdrLen {
+				sidecar.addRecord(rec.Offset, data[rec.Offset:int64(rec.Offset)+recLen])
+			}
+		}
+		sidecar.write(c.slot, newFileId, uint64(len(data)))
+	}
 
 	// The compact manifest's only durable job is marking the output non-orphan;
 	// recovery never replays it (a crash before the index move leaves the
@@ -767,7 +791,9 @@ func (db *AccountsDb) publishCompactOutput(c compactCandidate, data []byte, reco
 		if err := removeSourceFiles(c.path, c.manifestPath); err != nil {
 			return 0, err
 		}
+		db.foldManifests.removePath(c.manifestPath)
 		db.trackRemovedLocked(c.path, c.manifestPath)
+		db.keySidecars.Load().remove(c.slot, c.fileId)
 	}
 	info, err := os.Stat(outPath)
 	if err != nil {

@@ -34,10 +34,17 @@ func NewWeightedCache[K comparable, V any](maxWeight uint64, weigh func(K, V) ui
 }
 
 func (c *WeightedCache[K, V]) Get(key K) (V, bool) {
+	if c == nil {
+		var zero V
+		return zero, false
+	}
 	return c.cache.Load().GetIfPresent(key)
 }
 
 func (c *WeightedCache[K, V]) Set(key K, value V) bool {
+	if c == nil {
+		return false
+	}
 	cache := c.cache.Load()
 	if w := uint64(c.weigh(key, value)); w > c.maxWeight/10 && w > 1 {
 		cache.Invalidate(key)
@@ -47,15 +54,38 @@ func (c *WeightedCache[K, V]) Set(key K, value V) bool {
 	return true
 }
 
+// SetIfAbsent caches value only when the key has no value, in one step. It
+// reports whether value is now the cached one. A value Set would refuse is
+// not cached, and leaves any prior value in place.
+func (c *WeightedCache[K, V]) SetIfAbsent(key K, value V) bool {
+	if c == nil {
+		return false
+	}
+	if w := uint64(c.weigh(key, value)); w > c.maxWeight/10 && w > 1 {
+		return false
+	}
+	_, stored := c.cache.Load().SetIfAbsent(key, value)
+	return stored
+}
+
 func (c *WeightedCache[K, V]) Has(key K) bool {
+	if c == nil {
+		return false
+	}
 	_, ok := c.cache.Load().GetEntryQuietly(key)
 	return ok
 }
 
 func (c *WeightedCache[K, V]) Delete(key K) {
+	if c == nil {
+		return
+	}
 	c.cache.Load().Invalidate(key)
 }
 
 func (c *WeightedCache[K, V]) Clear() {
+	if c == nil {
+		return
+	}
 	c.cache.Store(otter.Must(&otter.Options[K, V]{MaximumWeight: c.maxWeight, Weigher: c.weigh}))
 }

@@ -125,6 +125,12 @@ const foldPhaseSinceBits = 56 // nanoseconds since foldPhaseBase: about two year
 // so a reader never pairs one phase with another phase's start time.
 type foldPhase struct{ v atomic.Uint64 }
 
+// FoldInProgress includes segment staging, when the previous view is still
+// readable. This is a scheduling hint, not a publication or consistency check.
+func (db *AccountsDb) FoldInProgress() bool {
+	return db.foldPhase.v.Load()>>foldPhaseSinceBits != foldPhaseIdle
+}
+
 func (p *foldPhase) set(phase uint64) {
 	since := uint64(time.Since(foldPhaseBase)) & (1<<foldPhaseSinceBits - 1)
 	p.v.Store(phase<<foldPhaseSinceBits | since)

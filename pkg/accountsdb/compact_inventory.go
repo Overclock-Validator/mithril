@@ -97,8 +97,11 @@ func (db *AccountsDb) scanCompactionInventoryDir(inv *compactionInventory, dir s
 			continue
 		}
 		info, ierr := e.Info()
+		if os.IsNotExist(ierr) {
+			continue // Compaction removed the file between listing and stat.
+		}
 		if ierr != nil {
-			continue // vanished between listing and stat, as the old scan did
+			return ierr // ScanRecords must never certify an incomplete listing.
 		}
 		inv.data[name] = inventoryDataFile{slot: slot, fileId: fileId, size: info.Size(), allocated: allocatedBytesFromInfo(info)}
 	}
@@ -261,6 +264,7 @@ func (db *AccountsDb) invalidateCompactionInventoryLocked() {
 	}
 	db.compactInventory = nil
 	db.compactPinCache = nil
+	db.foldManifests.forget()
 }
 
 // verifyManifestCRC checks a manifest's whole body against its CRC trailer, as

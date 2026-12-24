@@ -59,6 +59,20 @@ func requirePinsMatchUncached(t *testing.T, db *AccountsDb, horizon uint64) {
 	require.Equal(t, freshHeaders, cachedHeaders)
 }
 
+func TestCompactionInventoryRejectsUnreadableMetadata(t *testing.T) {
+	db := &AccountsDb{AcctsDir: t.TempDir()}
+	path := db.appendVecPath(10, 1)
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	// The directory can be listed, but a listed file cannot be statted.
+	require.NoError(t, os.Chmod(db.AcctsDir, 0o400))
+	defer func() { require.NoError(t, os.Chmod(db.AcctsDir, 0o700)) }()
+	if _, err := os.Lstat(path); err == nil {
+		t.Skip("process can bypass directory search permissions")
+	}
+	_, err := db.scanCompactionInventory()
+	require.ErrorIs(t, err, os.ErrPermission, "a partial inventory would falsely certify RPC enumeration")
+}
+
 // Folds, relocation, fully-dead deletion and rewind keep the tracked
 // inventory identical to the directory, and cached pins identical to pins
 // recomputed from the manifests.

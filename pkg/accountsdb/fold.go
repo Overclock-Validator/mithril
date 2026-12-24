@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/cockroachdb/pebble/v2"
 )
 
@@ -50,7 +51,13 @@ func decodeFoldMeta(data []byte) (foldMeta, error) {
 // readFoldMeta returns the current fold watermark, or (zero, false) on a fresh
 // (never-folded) store.
 func (db *AccountsDb) readFoldMeta() (foldMeta, bool, error) {
-	val, closer, err := db.Index.Get(metaKeyLastBatch)
+	return readFoldMetaFrom(db.Index)
+}
+
+// readFoldMetaFrom reads the fold commit watermark as reader sees it, a
+// snapshot included.
+func readFoldMetaFrom(reader pebble.Reader) (foldMeta, bool, error) {
+	val, closer, err := reader.Get(metaKeyLastBatch)
 	if err != nil {
 		if err == pebble.ErrNotFound {
 			return foldMeta{}, false, nil
@@ -180,6 +187,7 @@ func (db *AccountsDb) CommitBatch(
 			return BatchCommitResult{}, err
 		}
 	}
+	db.recordHistory(deltas, throughSlot)
 
 	// Deterministic segment layout (test reproducibility + stable offsets).
 	keys := make([][32]byte, 0, len(union))
@@ -187,6 +195,20 @@ func (db *AccountsDb) CommitBatch(
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i][:], keys[j][:]) < 0 })
+
+	var finish func([]*accounts.Account, uint64, bool, bool)
+	var committedAccounts []*accounts.Account
+	committed := false
+	defer func() {
+		if finish == nil {
+			// A failed staging write still invalidates derived state.
+			finish = db.beginAccountChange()
+		}
+		if !committed {
+			db.accountForwardFold.Store(nil)
+		}
+		finish(committedAccounts, throughSlot, committed, false)
+	}()
 
 	clock.step(&timings.Dedupe)
 	// (4a) Undo pointers need only the sorted keys, and the index does not
@@ -216,7 +238,6 @@ func (db *AccountsDb) CommitBatch(
 	dataName := filepath.Join(db.AcctsDir, SegmentDataName(throughSlot, fileId))
 	// Until the commit succeeds, a failure may leave a data file or manifest
 	// that compaction's inventory does not know about: rebuild it then.
-	committed := false
 	defer func() {
 		if !committed {
 			db.invalidateCompactionInventoryLocked()
@@ -232,11 +253,16 @@ func (db *AccountsDb) CommitBatch(
 	bw := bufio.NewWriterSize(segFile, 1<<20)
 	segWriter := io.MultiWriter(bw, crc)
 	records := make([]ManifestRecord, 0, len(keys))
+	sidecar := db.keySidecars.Load().builder()
 	var dataLen uint64
 	segErr := func() error {
 		for _, k := range keys {
 			v := union[k]
-			records = append(records, ManifestRecord{Pubkey: k, Offset: dataLen, OwnerSlot: v.ownerSlot})
+			records = append(records, ManifestRecord{
+				Pubkey: k, Offset: dataLen, OwnerSlot: v.ownerSlot,
+				Vote: v.acct.Lamports > 0 && v.acct.Owner == addresses.VoteProgramAddr,
+			})
+			sidecar.add(dataLen, v.acct.Owner, v.acct.Data)
 			ava := AppendVecAccount{
 				DataLen:    uint64(len(v.acct.Data)),
 				Pubkey:     v.acct.Key,
@@ -273,6 +299,7 @@ func (db *AccountsDb) CommitBatch(
 	timings.SegmentSync = time.Since(syncStart)
 	db.foldPhase.set(foldPhaseManifest)
 	db.trackDataFileLocked(filepath.Base(dataName))
+	sidecar.write(throughSlot, fileId, dataLen)
 	fire(db.foldHooks.afterSegmentFsync)
 	dataCRC := crc.Sum32()
 
@@ -314,10 +341,25 @@ func (db *AccountsDb) CommitBatch(
 		Records:     prevs,
 		ResumeCtx:   resumeCtx,
 	}
+	// foldMu serializes writers. Staging an unreferenced segment leaves the
+	// old view intact; fence readers before the manifest can decide the fold.
+	finish = db.beginAccountChange()
+	firstSlot := throughSlot
+	if len(deltas) > 0 {
+		firstSlot = deltas[0].Slot
+	}
+	db.accountForwardFold.Store(&accountFoldRange{db.accountStateVersion.Load(), firstSlot})
 	if err := WriteSegmentManifest(db.AcctsDir, manifest); err != nil {
 		return BatchCommitResult{}, err
 	}
 	db.trackManifestLocked(segmentManifestPath(db.AcctsDir, manifest.ThroughSlot, manifest.FileId))
+	// Before the index commit: a reader that sees this batch as the head must
+	// be able to find its manifest. An entry for a batch that then fails to
+	// commit is never consulted, and the retry overwrites it.
+	db.foldManifests.note(ManifestHeader{
+		Kind: ManifestKindFold, BatchSeq: batchSeq, FromSlot: fromSlot, ThroughSlot: throughSlot, FileId: fileId,
+		DataLen: dataLen, DataCRC: dataCRC, Path: segmentManifestPath(db.AcctsDir, throughSlot, fileId),
+	})
 	fire(db.foldHooks.afterManifestRename)
 
 	clock.step(&timings.Manifest)
@@ -345,15 +387,19 @@ func (db *AccountsDb) CommitBatch(
 	fire(db.foldHooks.beforeIndexCommit)
 	db.foldPhase.set(foldPhaseIndexCommit)
 	db.readCacheEpochMu.LockAs("fold_publication")
+	previousThrough := db.publishedThrough
 	db.pendingFold = union
 	db.readCacheEpoch++
 	db.carryBatchAbsencesLocked(union)
+	db.publishedThrough = throughSlot
 	db.readCacheEpochMu.Unlock()
 	fire(db.foldHooks.afterPublicationStart)
 
 	if err := db.applyManifestToIndex(manifest); err != nil {
 		db.readCacheEpochMu.LockAs("fold_publication")
 		db.pendingFold = nil
+		db.readCacheEpoch++
+		db.publishedThrough = previousThrough
 		db.readCacheEpochMu.Unlock()
 		return BatchCommitResult{}, err
 	}
@@ -365,6 +411,9 @@ func (db *AccountsDb) CommitBatch(
 	db.foldPhase.set(foldPhaseCacheRefresh)
 	db.refreshReadCacheEntries(live)
 
+	// Advance the watermark before removing pendingFold so rooted readers keep
+	// waiting until the matching bank state is published.
+	db.durableThrough.Store(throughSlot)
 	db.readCacheEpochMu.LockAs("fold_publication")
 	db.pendingFold = nil
 	db.readCacheEpochMu.Unlock()
@@ -372,8 +421,7 @@ func (db *AccountsDb) CommitBatch(
 
 	// (8) Publish.
 	db.lastBatchSeq = batchSeq
-	db.durableThrough.Store(throughSlot)
-	committed = true
+	committedAccounts, committed = live, true
 	clock.step(&timings.CacheRefresh)
 
 	return BatchCommitResult{
@@ -401,6 +449,11 @@ func (db *AccountsDb) applyManifestToIndex(m *SegmentManifest) error {
 		entry.Marshal(&idxBuf)
 		if err := batch.Set(r.Pubkey[:], idxBuf[:], nil); err != nil {
 			return err
+		}
+		if r.Vote {
+			if err := batch.Set(voteIndexKey(r.Pubkey), nil, nil); err != nil {
+				return err
+			}
 		}
 	}
 	if err := batch.Set(metaKeyLastBatch, encodeFoldMeta(foldMeta{

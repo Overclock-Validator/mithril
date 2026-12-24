@@ -94,6 +94,9 @@ func (s *commonTierShard) remove(k solana.PublicKey, hash uint64) {
 	}
 }
 func (c *commonAccountCache) Get(k solana.PublicKey) (a *accounts.Account, ok bool) {
+	if c == nil {
+		return nil, false
+	}
 	if !c.enabled {
 		return c.large.Get(k)
 	}
@@ -131,6 +134,9 @@ func (c *commonAccountCache) Get(k solana.PublicKey) (a *accounts.Account, ok bo
 	return a, ok
 }
 func (c *commonAccountCache) Has(k solana.PublicKey) bool {
+	if c == nil {
+		return false
+	}
 	if !c.enabled {
 		return c.large.Has(k)
 	}
@@ -152,6 +158,9 @@ func (c *commonAccountCache) Has(k solana.PublicKey) bool {
 	return c.large.Has(k)
 }
 func (c *commonAccountCache) Set(k solana.PublicKey, a *accounts.Account) (ok bool) {
+	if c == nil {
+		return false
+	}
 	if !c.enabled {
 		return c.large.Set(k, a)
 	}
@@ -212,6 +221,9 @@ smallFound:
 	return true
 }
 func (c *commonAccountCache) Delete(k solana.PublicKey) {
+	if c == nil {
+		return
+	}
 	if !c.enabled {
 		c.large.Delete(k)
 		return
@@ -223,6 +235,9 @@ func (c *commonAccountCache) Delete(k solana.PublicKey) {
 	c.large.Delete(k)
 }
 func (c *commonAccountCache) Clear() {
+	if c == nil {
+		return
+	}
 	if !c.enabled {
 		c.large.Clear()
 		return

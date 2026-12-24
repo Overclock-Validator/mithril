@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/trace"
@@ -34,6 +35,18 @@ type AccountsDb struct {
 	CommonAcctsCache *commonAccountCache
 	ProgramCache     *WeightedCache[solana.PublicKey, *ProgramCacheEntry]
 
+	// Coherent, process-local derived views of committed account state.
+	accountStateMu        sync.Mutex
+	accountStateVersion   atomic.Uint64
+	accountForwardFold    atomic.Pointer[accountFoldRange]
+	accountCommittedSlot  atomic.Uint64
+	accountStateUncertain atomic.Bool
+	accountObserversMu    sync.Mutex
+	accountObservers      map[AccountStateObserver]struct{}
+
+	// keySidecars is set by EnableKeySidecars; nil writes none.
+	keySidecars atomic.Pointer[keySidecar]
+
 	// readCacheEpochMu protects the cache epoch and the pending fold view.
 	// CommitBatch publishes its immutable newest-wins union here before the
 	// Pebble index commit. Readers use that view for changed keys while the
@@ -41,6 +54,10 @@ type AccountsDb struct {
 	// this mutex and old snapshot reads still cannot publish stale cache bytes.
 	readCacheEpochMu metrics.TimedRWMutex
 	readCacheEpoch   uint64
+	// publishedThrough is the slot the visible durable state reaches. It moves
+	// with readCacheEpoch: forward when a fold installs pendingFold, backward on
+	// rewind. It can be ahead of durableThrough while the index commits.
+	publishedThrough uint64
 	pendingFold      map[[32]byte]dedupedVersion
 	commonAdmission  *commonCacheAdmission
 	batchHooks       batchReadTestHooks
@@ -94,11 +111,29 @@ type AccountsDb struct {
 	// compaction scans (nil = rebuild from the directory); compactPinCache holds
 	// pins computed from unchanged retained manifests. Both guarded by foldMu.
 	compactInventory      *compactionInventory
+	foldManifests         foldManifestDirectory
 	compactInventoryDrift uint64
 	compactPinCache       *compactionPinCache
 	compactCRCBuf         []byte // reused to stream retained manifests through their CRC
 	rewindPending         bool   // guarded by foldMu until lowered state is saved
+	rewindEpoch           atomic.Uint64
 	rewindHooks           rewindTestHooks
+
+	history historyState // optional record of past account versions, fed by folds
+}
+
+// DurableThrough returns the highest slot whose fold is fully committed.
+func (accountsDb *AccountsDb) DurableThrough() uint64 {
+	return accountsDb.durableThrough.Load()
+}
+
+// RewindEpoch returns a monotonic counter incremented on every durable rewind
+// or fold recovery so checkpoint views and kept replays detect fork replacement.
+func (accountsDb *AccountsDb) RewindEpoch() uint64 {
+	if accountsDb == nil {
+		return 0
+	}
+	return accountsDb.rewindEpoch.Load()
 }
 
 // silentLogger suppresses informational messages while retaining errors and fatal failures.
@@ -213,6 +248,7 @@ func OpenDbPaths(accountsPaths []string) (*AccountsDb, error) {
 }
 
 func (accountsDb *AccountsDb) CloseDb() {
+	accountsDb.CloseHistory()
 	mlog.Log.Infof("CloseDb: syncing and closing Index...")
 	if err := accountsDb.Index.Close(); err != nil {
 		mlog.Log.Errorf("CloseDb: Index.Close() error: %v", err)
@@ -335,10 +371,25 @@ func (accountsDb *AccountsDb) ProgramCached(pubkey solana.PublicKey) bool {
 }
 
 func (accountsDb *AccountsDb) AddProgramToCache(pubkey solana.PublicKey, programEntry *ProgramCacheEntry) {
+	if accountsDb == nil {
+		return
+	}
 	accountsDb.ProgramCache.Set(pubkey, programEntry)
 }
 
+// AddProgramToCacheIfAbsent caches the program only when the cache holds no
+// entry for it, in one step, and reports whether it did.
+func (accountsDb *AccountsDb) AddProgramToCacheIfAbsent(pubkey solana.PublicKey, programEntry *ProgramCacheEntry) bool {
+	if accountsDb == nil {
+		return false
+	}
+	return accountsDb.ProgramCache.SetIfAbsent(pubkey, programEntry)
+}
+
 func (accountsDb *AccountsDb) RemoveProgramFromCache(pubkey solana.PublicKey) {
+	if accountsDb == nil {
+		return
+	}
 	accountsDb.ProgramCache.Delete(pubkey)
 }
 
@@ -391,6 +442,10 @@ func (accountsDb *AccountsDb) getStoredAccount(slot uint64, pubkey solana.Public
 
 // getStoredAccountPinned requires appendVecReadMu to be held for reading.
 func (accountsDb *AccountsDb) getStoredAccountPinned(slot uint64, pubkey solana.PublicKey) (*accounts.Account, error) {
+	return accountsDb.getStoredAccountPinnedWithDataLimit(slot, pubkey, math.MaxUint64)
+}
+
+func (accountsDb *AccountsDb) getStoredAccountPinnedWithDataLimit(slot uint64, pubkey solana.PublicKey, maxDataBytes uint64) (*accounts.Account, error) {
 	if accountsDb.Index == nil {
 		return nil, ErrNoAccount
 	}
@@ -398,17 +453,20 @@ func (accountsDb *AccountsDb) getStoredAccountPinned(slot uint64, pubkey solana.
 	cachedAcct, hasAcct, cacheEpoch := accountsDb.getCachedAccountAndEpoch(pubkey)
 	if hasAcct {
 		r.End()
+		if cachedAcct != nil && uint64(len(cachedAcct.Data)) > maxDataBytes {
+			return nil, accountDataLimitError(uint64(len(cachedAcct.Data)), maxDataBytes)
+		}
 		return cachedAcct, nil
 	}
 	r.End()
 
 	defer trace.StartRegion(context.Background(), "GetStoredAccountDisk").End()
-	acct, err := accountsDb.readIndexedAccount(pubkey)
-	if err == ErrNoAccount {
-		return nil, ErrNoAccount
+	acct, err := accountsDb.readIndexedAccountWithDataLimit(pubkey, maxDataBytes)
+	if err == ErrNoAccount || errors.Is(err, ErrAccountDataLimit) {
+		return nil, err
 	}
 	if err != nil {
-		if acct, err = accountsDb.readIndexedAccount(pubkey); err != nil {
+		if acct, err = accountsDb.readIndexedAccountWithDataLimit(pubkey, maxDataBytes); err != nil {
 			if err == ErrNoAccount {
 				return nil, ErrNoAccount
 			}
@@ -484,6 +542,15 @@ func (accountsDb *AccountsDb) getCachedAccountAndEpoch(pubkey solana.PublicKey) 
 	return acct, ok, accountsDb.readCacheEpoch
 }
 
+// ReadPublication returns the durable read epoch and the slot visible durable
+// state reaches. A reader that sees the same epoch before and after a read
+// observed one publication; through tells it which slots that state covers.
+func (accountsDb *AccountsDb) ReadPublication() (epoch, through uint64) {
+	accountsDb.readCacheEpochMu.RLock()
+	defer accountsDb.readCacheEpochMu.RUnlock()
+	return accountsDb.readCacheEpoch, accountsDb.publishedThrough
+}
+
 // getCachedAccountLocked requires readCacheEpochMu to be held for reading or
 // writing. Keeping a whole batch's cache probes under one epoch makes its
 // cache results coherent with the Pebble snapshot created at that boundary.
@@ -491,12 +558,16 @@ func (accountsDb *AccountsDb) getCachedAccountLocked(pubkey solana.PublicKey) (*
 	if version, ok := accountsDb.pendingFold[[32]byte(pubkey)]; ok {
 		return version.acct, true, true
 	}
-	voteAcct, voteHit := accountsDb.VoteAcctCache.Get(pubkey)
-	if voteHit {
-		return voteAcct, true, false
+	if accountsDb.VoteAcctCache != nil {
+		if voteAcct, voteHit := accountsDb.VoteAcctCache.Get(pubkey); voteHit {
+			return voteAcct, true, false
+		}
 	}
-	acct, ok := accountsDb.CommonAcctsCache.Get(pubkey)
-	return acct, ok, false
+	if accountsDb.CommonAcctsCache != nil {
+		acct, ok := accountsDb.CommonAcctsCache.Get(pubkey)
+		return acct, ok, false
+	}
+	return nil, false, false
 }
 
 func (accountsDb *AccountsDb) cacheReadAccount(pubkey solana.PublicKey, acct *accounts.Account, expectedEpoch uint64) {
@@ -518,8 +589,14 @@ func (accountsDb *AccountsDb) cacheReadAccountLocked(pubkey solana.PublicKey, ac
 		return false
 	}
 	if solana.PublicKeyFromBytes(acct.Owner[:]) == addresses.VoteProgramAddr {
+		if accountsDb.VoteAcctCache == nil {
+			return false
+		}
 		accountsDb.VoteAcctCache.Set(pubkey, acct)
 	} else {
+		if accountsDb.CommonAcctsCache == nil {
+			return false
+		}
 		accountsDb.CommonAcctsCache.Set(pubkey, acct)
 	}
 	return true
@@ -569,12 +646,12 @@ func (accountsDb *AccountsDb) cacheBatchReadAccountLocked(
 		return batchCacheEpochRejected
 	}
 	if acct.Owner == [32]byte(addresses.VoteProgramAddr) {
-		if accountsDb.VoteAcctCache.Set(pubkey, acct) {
+		if accountsDb.VoteAcctCache != nil && accountsDb.VoteAcctCache.Set(pubkey, acct) {
 			return batchCacheVote
 		}
 		return batchCacheVoteSkipped
 	}
-	if admitCommon && accountsDb.CommonAcctsCache.Set(pubkey, acct) {
+	if admitCommon && accountsDb.CommonAcctsCache != nil && accountsDb.CommonAcctsCache.Set(pubkey, acct) {
 		return batchCacheCommon
 	}
 	return batchCacheCommonSkipped
@@ -587,6 +664,10 @@ func (accountsDb *AccountsDb) pendingFoldContainsLocked(pubkey solana.PublicKey)
 
 // readIndexedAccount performs one index-fetch + file-read attempt.
 func (accountsDb *AccountsDb) readIndexedAccount(pubkey solana.PublicKey) (*accounts.Account, error) {
+	return accountsDb.readIndexedAccountWithDataLimit(pubkey, math.MaxUint64)
+}
+
+func (accountsDb *AccountsDb) readIndexedAccountWithDataLimit(pubkey solana.PublicKey, maxDataBytes uint64) (*accounts.Account, error) {
 	acctIdxEntryBytes, c, err := accountsDb.Index.Get(pubkey[:])
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
@@ -613,10 +694,12 @@ func (accountsDb *AccountsDb) readIndexedAccount(pubkey solana.PublicKey) (*acco
 		return nil, fmt.Errorf("seek %s@%d: %w", appendVecFileName, acctIdxEntry.Offset, err)
 	}
 
-	acct, err := unmarshalAcctFromAppendVecAcctHeader(appendVecFile)
+	var appendVecAcct AppendVecAccount
+	err = appendVecAcct.unmarshal(appendVecFile, maxDataBytes)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal account at %s@%d: %w", appendVecFileName, acctIdxEntry.Offset, err)
 	}
+	acct := appendVecAcct.ToAccount()
 	if acct.Key != pubkey {
 		return nil, fmt.Errorf("record at %s@%d holds %s (stale index entry)", appendVecFileName, acctIdxEntry.Offset, acct.Key)
 	}
@@ -640,14 +723,24 @@ func (accountsDb *AccountsDb) refreshReadCacheEntries(accts []*accounts.Account)
 			continue
 		}
 		if acct.Lamports == 0 {
-			accountsDb.CommonAcctsCache.Delete(acct.Key)
-			accountsDb.VoteAcctCache.Delete(acct.Key)
+			if accountsDb.CommonAcctsCache != nil {
+				accountsDb.CommonAcctsCache.Delete(acct.Key)
+			}
+			if accountsDb.VoteAcctCache != nil {
+				accountsDb.VoteAcctCache.Delete(acct.Key)
+			}
 		} else if solana.PublicKeyFromBytes(acct.Owner[:]) == addresses.VoteProgramAddr {
-			accountsDb.CommonAcctsCache.Delete(acct.Key)
-			accountsDb.VoteAcctCache.Set(acct.Key, acct)
+			if accountsDb.CommonAcctsCache != nil {
+				accountsDb.CommonAcctsCache.Delete(acct.Key)
+			}
+			if accountsDb.VoteAcctCache != nil {
+				accountsDb.VoteAcctCache.Set(acct.Key, acct)
+			}
 		} else {
-			accountsDb.VoteAcctCache.Delete(acct.Key)
-			if accountsDb.CommonAcctsCache.Has(acct.Key) {
+			if accountsDb.VoteAcctCache != nil {
+				accountsDb.VoteAcctCache.Delete(acct.Key)
+			}
+			if accountsDb.CommonAcctsCache != nil && accountsDb.CommonAcctsCache.Has(acct.Key) {
 				if !accountsDb.CommonAcctsCache.Set(acct.Key, acct) {
 					// A weighted entry may outgrow Otter's per-item ceiling.
 					// Never retain the prior value when replacement is rejected.
@@ -661,9 +754,15 @@ func (accountsDb *AccountsDb) refreshReadCacheEntries(accts []*accounts.Account)
 // resetReadCachesLocked requires readCacheEpochMu for writing.
 func (accountsDb *AccountsDb) resetReadCachesLocked() {
 	clear(accountsDb.batchAbsent)
-	accountsDb.CommonAcctsCache.Clear()
-	accountsDb.VoteAcctCache.Clear()
-	accountsDb.ProgramCache.Clear()
+	if accountsDb.CommonAcctsCache != nil {
+		accountsDb.CommonAcctsCache.Clear()
+	}
+	if accountsDb.VoteAcctCache != nil {
+		accountsDb.VoteAcctCache.Clear()
+	}
+	if accountsDb.ProgramCache != nil {
+		accountsDb.ProgramCache.Clear()
+	}
 	accountsDb.commonAdmission = newCommonCacheAdmission()
 }
 
