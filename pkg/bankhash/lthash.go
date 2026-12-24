@@ -275,7 +275,7 @@ func accumulateSingleDeltaLtHash(
 
 	stats.oldDataBytes += uint64(len(previousAcct.Data))
 	stats.newDataBytes += uint64(len(modifiedAcct.Data))
-	if ltHashLargeMode != ltHashLargeOff && slotCtx.Replay && len(modifiedAcct.Data) >= ltHashCacheMinBytes &&
+	if ltHashLargeMode != ltHashLargeOff && slotCtx.Replay && !slotCtx.PrivateReplay && len(modifiedAcct.Data) >= ltHashCacheMinBytes &&
 		ltHashLarge.addDelta(ltHashLargeMode, slotCtx.Slot, previousAcct, modifiedAcct, deltaLtHash, scratch, hasher) {
 		return
 	}

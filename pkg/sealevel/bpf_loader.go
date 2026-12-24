@@ -848,7 +848,7 @@ func serializeParametersAlignedInto(execCtx *ExecutionCtx, acctsBuf []serializeA
 	}
 
 	var serializedData []byte
-	if !execCtx.IsSimulation && !execCtx.PrivateParameters && execCtx.SlotCtx.SerializedParameterArena != nil {
+	if !execCtx.PrivateParameters && execCtx.SlotCtx.SerializedParameterArena != nil {
 		arenaData, _ := execCtx.SlotCtx.SerializedParameterArena.AllocN(size)
 		serializedData = arenaData[:0]
 	} else {
@@ -1279,7 +1279,7 @@ func serializeParametersUnaligned(execCtx *ExecutionCtx) ([]byte, uint64, []seri
 	size += solana.PublicKeyLength     // program id
 
 	var serializedData []byte
-	if !execCtx.IsSimulation && !execCtx.PrivateParameters && execCtx.SlotCtx.SerializedParameterArena != nil {
+	if !execCtx.PrivateParameters && execCtx.SlotCtx.SerializedParameterArena != nil {
 		arenaData, _ := execCtx.SlotCtx.SerializedParameterArena.AllocN(size)
 		serializedData = arenaData[:0] // Use arena slice with zero length but full capacity
 	} else {
@@ -1538,6 +1538,9 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 
 	programAcct.Drop()
 
+	// The "consumed N of M" log line reports M as the budget before the heap
+	// cost is charged.
+	budgetBeforeHeap := execCtx.ComputeMeter.Remaining()
 	heapSize := execCtx.TransactionContext.ComputeBudgetLimits.UpdatedHeapBytes
 	heapCostResult := calculateHeapCost(heapSize, cu.CUHeapCostDefault)
 	err = execCtx.ComputeMeter.Consume(heapCostResult)
@@ -1605,9 +1608,14 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 	sc.interpreter.Init(program, &sc.opts)
 	execCtx.TimingRecorder.AddTimingSince(metrics.TransactionSbpfInterpreterNew, start)
 	start = time.Now()
+	available := execCtx.ComputeMeter.Remaining()
 	ret, _, runErr := sc.interpreter.Run()
 	sc.interpreter.Finish()
 	execCtx.TimingRecorder.AddTimingSince(metrics.TransactionSbpfInterpreterRun, start)
+	if execCtx.Log != nil && !execCtx.SkipStableLogs {
+		execCtx.logConsumed(programId, available-execCtx.ComputeMeter.Remaining(), budgetBeforeHeap)
+		execCtx.logReturn(programId)
+	}
 
 	// Agave depletes the remaining transaction compute budget when the VM
 	// itself fails, including an access violation. A syscall error already
@@ -1616,6 +1624,9 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		var syscallErr sbpf.ExcSyscallError
 		if !errors.As(runErr, &syscallErr) {
 			_ = execCtx.ComputeMeter.Consume(execCtx.ComputeMeter.Remaining())
+			if !execCtx.SkipStableLogs && (errors.Is(runErr, sbpf.ExcOutOfCU) || errors.Is(runErr, cu.ErrComputeExceeded)) {
+				execCtx.vmFailure = vmFailureOutOfCompute
+			}
 		}
 	}
 
@@ -1696,9 +1707,7 @@ func executeProgramFromSource(execCtx *ExecutionCtx, programAddr solana.PublicKe
 
 	entry := &accountsdb.ProgramCacheEntry{Program: program}
 	entry.BindSource(programData, &execCtx.Features)
-	if !execCtx.IsSimulation {
-		addProgramToCache(execCtx, programAddr, entry)
-	}
+	addProgramToCache(execCtx, programAddr, entry)
 
 	metrics.GlobalBlockReplay.AddProgramToCache.AddTimingSince(start)
 	if programCompileLog {
@@ -1787,12 +1796,34 @@ func PreloadSource(programKey solana.PublicKey, program *accounts.Account, slot 
 	return solana.PublicKey{}, nil, false
 }
 
+// removeProgramFromCache drops a closed program from the shared cache. A
+// speculative execution publishes nothing (loader instructions are never
+// executed early; this does not rely on that). Nor does a private replay: it
+// runs on an earlier bank, and a program closed there may be deployed again
+// and in use by the node's own replay, which would have to compile it again.
+func removeProgramFromCache(execCtx *ExecutionCtx, key solana.PublicKey) {
+	if execCtx.Speculative || execCtx.SlotCtx == nil || execCtx.SlotCtx.AccountsDb == nil || execCtx.SlotCtx.PrivateReplay {
+		return
+	}
+	execCtx.SlotCtx.AccountsDb.RemoveProgramFromCache(key)
+}
+
 // All loader cache insertions must pass through this helper. A speculative
 // stream records replacements for eviction on discard; the previous program is
 // then reloaded from authoritative account data, never retained from that stream.
 // Replay must discard its stream before executing a different bank.
 func addProgramToCache(execCtx *ExecutionCtx, programAddr solana.PublicKey, entry *accountsdb.ProgramCacheEntry) {
 	if execCtx.Speculative || execCtx.SlotCtx == nil || execCtx.SlotCtx.AccountsDb == nil {
+		return
+	}
+	// A private replay runs on an earlier bank, where a program may be an
+	// older version than the node's own replay is using. It may fill an
+	// empty slot of the shared cache, but never replaces an entry: that
+	// would make the node's replay compile its version again.
+	if execCtx.SlotCtx.PrivateReplay {
+		if execCtx.SlotCtx.AccountsDb.AddProgramToCacheIfAbsent(programAddr, entry) {
+			execCtx.SlotCtx.RecordProgramCacheAdd(programAddr)
+		}
 		return
 	}
 	execCtx.SlotCtx.AccountsDb.AddProgramToCache(programAddr, entry)
@@ -1851,6 +1882,14 @@ func mapVirtualAddressSpaceRunErr(execCtx *ExecutionCtx, err error, inputRegions
 	return err
 }
 
+// vmFailureOutOfCompute is the VM's message when a program runs out of
+// compute units between syscalls.
+const vmFailureOutOfCompute = "exceeded CUs meter at BPF instruction"
+
+// normalizeProgramRunErr maps a program's exit to an instruction error. A
+// failed cross-program call reaches here wrapped, and reports the callee's
+// custom code. This chooses the reported error only: the
+// instruction fails either way.
 func normalizeProgramRunErr(err error) error {
 	if err == nil {
 		return nil
@@ -1858,8 +1897,16 @@ func normalizeProgramRunErr(err error) error {
 	if _, ok := solanaErrCode(err); ok {
 		return err
 	}
-	if IsCustomErr(err) {
-		return err
+	// A syscall that could not pay for its work fails with the budget error.
+	// The VM running out between syscalls stays "failed to complete" below.
+	var syscallErr sbpf.ExcSyscallError
+	if errors.As(err, &syscallErr) && errors.Is(syscallErr.Err, cu.ErrComputeExceeded) {
+		return InstrErrComputationalBudgetExceeded
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if IsCustomErr(cause) {
+			return cause
+		}
 	}
 	return InstrErrProgramFailedToComplete
 }
@@ -1912,7 +1959,10 @@ func BpfLoaderProgramExecute(execCtx *ExecutionCtx) error {
 	if !programAcct.IsExecutable() {
 		return InstrErrUnsupportedProgramId
 	}
-	if programAcct.Lamports() == 0 {
+	// Before DisableAccountLoaderSpecialCase activates, the account loader
+	// passes a program that no instruction names as a metadata-only stub with
+	// zero lamports, having validated the real account itself.
+	if programAcct.Lamports() == 0 && !programAcct.Account.IsDummy {
 		return InstrErrUnsupportedProgramId
 	}
 
@@ -3167,11 +3217,7 @@ func UpgradeableLoaderClose(execCtx *ExecutionCtx, txCtx *TransactionCtx, instrC
 					if err != nil {
 						return err
 					}
-					// An early execution publishes nothing (loader instructions
-					// are never executed early; this does not rely on that).
-					if !execCtx.Speculative {
-						execCtx.SlotCtx.AccountsDb.RemoveProgramFromCache(closeKey)
-					}
+					removeProgramFromCache(execCtx, closeKey)
 				}
 
 			default:

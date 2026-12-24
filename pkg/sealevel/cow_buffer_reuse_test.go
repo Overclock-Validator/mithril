@@ -81,7 +81,7 @@ func TestPooledBufferIsCloseToAccountSize(t *testing.T) {
 	}
 }
 
-// A simulation copies to the heap and leaves the pools alone.
+// A simulation or private replay copies to the heap and leaves the pools alone.
 func TestNoPooledBuffersCopiesToTheHeap(t *testing.T) {
 	const size = 46 << 10
 	shared := &accounts.Account{Lamports: 1, Data: bytes.Repeat([]byte{7}, size)}

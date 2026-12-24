@@ -7,6 +7,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStakeHistoryLookupOwnsOnlyMatch(t *testing.T) {
+	history := make(SysvarStakeHistory, SysvarStakeHistoryMaxEntries)
+	history[len(history)-1] = StakeHistoryPair{Epoch: 1, Entry: StakeHistoryEntry{Effective: 42}}
+	var match *StakeHistoryEntry
+	allocs := testing.AllocsPerRun(10, func() { match = history.Get(1) })
+	require.LessOrEqual(t, allocs, 1.0)
+	require.Equal(t, uint64(42), match.Effective)
+	match.Effective = 0
+	require.Equal(t, uint64(42), history.Get(1).Effective)
+	require.Nil(t, history.Get(2))
+}
+
 func TestStakeStatusV2UsesExactCooldown(t *testing.T) {
 	delegation := Delegation{StakeLamports: 13, ActivationEpoch: 5, DeactivationEpoch: 10}
 	history := SysvarStakeHistory{{Epoch: 10, Entry: StakeHistoryEntry{Effective: 500, Deactivating: 45}}}

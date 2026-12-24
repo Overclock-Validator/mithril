@@ -18,6 +18,13 @@ import (
 
 const recordVersion = 1
 
+const RewardTypeDeactivatedStake rpc.RewardType = "DeactivatedStake"
+
+// IsStakingReward includes payouts that arrive after the stake finished cooling.
+func IsStakingReward(kind rpc.RewardType) bool {
+	return kind == rpc.RewardTypeStaking || kind == RewardTypeDeactivatedStake
+}
+
 // Record describes one account's inflation reward for an epoch.
 type Record struct {
 	Epoch         uint64 `json:"epoch"`
@@ -184,7 +191,7 @@ func (s *Store) RecordBlock(block *b.Block) error {
 	defer s.mu.Unlock()
 	var captured []Record
 	for _, reward := range block.Rewards {
-		if reward.Lamports < 0 || (reward.RewardType != rpc.RewardTypeVoting && reward.RewardType != rpc.RewardTypeStaking) {
+		if reward.Lamports < 0 || (reward.RewardType != rpc.RewardTypeVoting && !IsStakingReward(reward.RewardType)) {
 			continue
 		}
 		address := reward.Pubkey.String()
@@ -586,6 +593,11 @@ func readBatch(path string) (batch, error) {
 	}
 	if value.Version != recordVersion {
 		return batch{}, fmt.Errorf("unsupported epoch reward version %d", value.Version)
+	}
+	for _, record := range value.Records {
+		if record.EffectiveSlot > value.Through {
+			return batch{}, fmt.Errorf("invalid epoch reward record in batch %d: effective slot %d", value.Through, record.EffectiveSlot)
+		}
 	}
 	seen := make(map[coverageKey]bool, len(value.Coverage))
 	for _, event := range value.Coverage {

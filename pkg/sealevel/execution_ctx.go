@@ -2,6 +2,7 @@ package sealevel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,12 @@ type ExecutionCtx struct {
 	TimingRecorder *metrics.TransactionTimings
 	// SkipTimingMetrics disables instruction-dispatch timing collection for
 	// leader execution; it never changes instruction validation or CU charging.
-	SkipTimingMetrics        bool
+	SkipTimingMetrics bool
+	// SkipStableLogs avoids formatting messages when the caller discards logs.
+	SkipStableLogs bool
+	// vmFailure is the VM's own description of the fault that ended the
+	// program now returning, for its failure log line; empty otherwise.
+	vmFailure                string
 	Log                      Logger
 	Accounts                 accounts.Accounts
 	TransactionContext       *TransactionCtx
@@ -33,10 +39,11 @@ type ExecutionCtx struct {
 	PrevLamportsPerSignature uint64
 	SlotCtx                  *SlotCtx
 	ModifiedVoteStates       map[solana.PublicKey]*VoteStateVersions
-	IsSimulation             bool
-	// Speculative marks an execution whose result may be discarded: it never
-	// publishes to the shared program cache; its program cache misses compile a
-	// private entry.
+	// Speculative marks an execution that publishes nothing: an early
+	// execution whose result may be discarded, or an RPC simulation. It never
+	// inserts into or removes from the shared program cache; its program cache
+	// misses compile a private entry. This is the only such mode the runtime
+	// knows; callers that differ in what they report do so outside it.
 	Speculative bool
 	// SpeculativeCancel is private to an attempt already rejected by replay.
 	SpeculativeCancel *atomic.Bool
@@ -53,6 +60,11 @@ type ExecutionCtx struct {
 	RecordInnerInstructions bool
 	currentTopLevelInstrIdx uint8
 	InnerInstrs             []RecordedInnerInstr
+	// InnerInstructionsCaptureError marks an unavailable optional capture,
+	// independently of the instruction's execution result.
+	InnerInstructionsCaptureError error
+	boundedInnerInstructions      bool
+	innerInstructionBytes         int
 
 	serializedAccountMetadataStack [][]serializedAcctMetadata
 }
@@ -117,6 +129,7 @@ type SlotCtx struct {
 	EpochsAcctHash            []byte
 	Replay                    bool
 	LamportsBurnt             uint64
+	RPCSupplyUncertain        bool
 	TotalComputeUnitsConsumed uint64
 	EahWorkaroundBankhash     []byte
 	HasEahWorkaround          bool
@@ -143,11 +156,17 @@ type SlotCtx struct {
 	// Ordered replay acceptance publishes them together; discarded banks cannot
 	// affect global execution state or another bank at the same slot.
 	DeferVoteCachePublication bool
-	PendingVoteCacheMu        sync.Mutex
-	PendingVoteCache          map[solana.PublicKey]*VoteStateVersions
-	PendingVoteCacheDeletes   map[solana.PublicKey]struct{}
-	PendingStakePubkeys       map[solana.PublicKey]struct{}
-	VoteStakeDirty            bool
+	// PrivateReplay marks a bank replayed on the side from an earlier
+	// checkpoint (see block.Block.PrivateReplay): it publishes nothing.
+	PrivateReplay bool
+	// ReplayHints is owned by package replay: a recorder while the node
+	// replays a block, the block's stored hints during a private replay.
+	ReplayHints             any
+	PendingVoteCacheMu      sync.Mutex
+	PendingVoteCache        map[solana.PublicKey]*VoteStateVersions
+	PendingVoteCacheDeletes map[solana.PublicKey]struct{}
+	PendingStakePubkeys     map[solana.PublicKey]struct{}
+	VoteStakeDirty          bool
 	// TrackProgramCacheAdds records every program-cache insertion made while
 	// executing this bank so a discarded bank can evict them again (eviction
 	// only forces a reload from account data, so it is always safe).
@@ -327,25 +346,19 @@ func (execCtx *ExecutionCtx) ProcessInstruction(instrData []byte, instructionAcc
 	// Capture this invocation as an inner instruction when nested under
 	// an active top-level frame and recording is enabled. Stack height
 	// before Push reflects parent depth: 0 = top-level, >=1 = CPI.
+	recordedInner := false
 	if execCtx.RecordInnerInstructions && len(programIndices) > 0 && execCtx.StackHeight() >= 1 {
-		acctIdxs := make([]uint8, 0, len(instructionAccts))
-		for _, ia := range instructionAccts {
-			acctIdxs = append(acctIdxs, uint8(ia.IndexInTransaction))
-		}
-		dataCopy := make([]byte, len(instrData))
-		copy(dataCopy, instrData)
-		execCtx.InnerInstrs = append(execCtx.InnerInstrs, RecordedInnerInstr{
-			TopLevelIdx:    execCtx.currentTopLevelInstrIdx,
-			StackHeight:    uint8(execCtx.StackHeight() + 1),
-			ProgramIdIndex: uint8(programIndices[0]),
-			Accounts:       acctIdxs,
-			Data:           dataCopy,
-		})
+		recordedInner = execCtx.recordInnerInstruction(instrData, instructionAccts, uint8(programIndices[0]))
 	}
 
 	start = metrics.StartTiming(!execCtx.SkipTimingMetrics)
 	err = execCtx.Push()
 	if err != nil {
+		// A bounded capture lists only invocations that started. The
+		// unbounded simulation capture keeps its attempted entry.
+		if recordedInner && execCtx.boundedInnerInstructions {
+			execCtx.dropLastInnerInstruction()
+		}
 		return err
 	}
 	execCtx.TimingRecorder.AddTimingSince(metrics.TransactionIxPush, start)
@@ -415,8 +428,32 @@ func (execCtx *ExecutionCtx) ExecuteInstruction() error {
 	}
 	execCtx.TimingRecorder.AddTimingSince(metrics.TransactionExecIxResolveNativeProgram, start)
 
+	var programKey solana.PublicKey
+	recordLogs := execCtx.Log != nil && !execCtx.SkipStableLogs
+	if recordLogs {
+		var keyErr error
+		programKey, keyErr = instrCtx.LastProgramKey(txCtx)
+		recordLogs = keyErr == nil && !isPrecompile(programKey) && programKey != a.Secp256r1PrecompileAddr
+		if recordLogs {
+			execCtx.Log.Log(fmt.Sprintf("Program %s invoke [%d]", programKey, execCtx.StackHeight()))
+		}
+	}
 	start = metrics.StartTiming(!execCtx.SkipTimingMetrics)
 	err = nativeProgramFn(execCtx)
+	if recordLogs {
+		if err == nil {
+			execCtx.Log.Log(fmt.Sprintf("Program %s success", programKey))
+		} else {
+			message := instructionErrorLogMessage(err)
+			// A fault of the VM itself is logged in the VM's words, though
+			// the instruction's error is still "failed to complete".
+			if execCtx.vmFailure != "" && errors.Is(err, InstrErrProgramFailedToComplete) {
+				message = execCtx.vmFailure
+			}
+			execCtx.Log.Log(fmt.Sprintf("Program %s failed: %s", programKey, message))
+		}
+		execCtx.vmFailure = ""
+	}
 	switch nativeProgramStr {
 	case a.SystemProgramAddrStr:
 		execCtx.TimingRecorder.AddTimingSince(metrics.TransactionExecIxNativeProgramSystem, start)

@@ -454,6 +454,9 @@ func (voteState *VoteState0_23_5) UnmarshalWithDecoder(decoder *bin.Decoder) err
 	if err != nil {
 		return err
 	}
+	if numLockouts > uint64(decoder.Remaining()/12) {
+		return InstrErrInvalidAccountData
+	}
 
 	if err = checkCountFitsRemaining(numLockouts, voteLockoutSize, decoder); err != nil {
 		return err
@@ -485,6 +488,9 @@ func (voteState *VoteState0_23_5) UnmarshalWithDecoder(decoder *bin.Decoder) err
 	numEpochCredits, err := decoder.ReadUint64(bin.LE)
 	if err != nil {
 		return err
+	}
+	if numEpochCredits > uint64(decoder.Remaining()/24) {
+		return InstrErrInvalidAccountData
 	}
 
 	for count := uint64(0); count < numEpochCredits; count++ {
@@ -780,6 +786,9 @@ func (voteState *VoteState1_14_11) UnmarshalWithDecoder(decoder *bin.Decoder) er
 	if err != nil {
 		return err
 	}
+	if numLockouts > uint64(decoder.Remaining()/12) {
+		return InstrErrInvalidAccountData
+	}
 
 	if err = checkCountFitsRemaining(numLockouts, voteLockoutSize, decoder); err != nil {
 		return err
@@ -821,6 +830,9 @@ func (voteState *VoteState1_14_11) UnmarshalWithDecoder(decoder *bin.Decoder) er
 	numEpochCredits, err := decoder.ReadUint64(bin.LE)
 	if err != nil {
 		return err
+	}
+	if numEpochCredits > uint64(decoder.Remaining()/24) {
+		return InstrErrInvalidAccountData
 	}
 
 	for count := uint64(0); count < numEpochCredits; count++ {
@@ -930,6 +942,9 @@ func (voteState *VoteState) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	if err != nil {
 		return err
 	}
+	if numLockouts > uint64(decoder.Remaining()/13) {
+		return InstrErrInvalidAccountData
+	}
 
 	if err = checkCountFitsRemaining(numLockouts, landedVoteSize, decoder); err != nil {
 		return err
@@ -971,6 +986,9 @@ func (voteState *VoteState) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	numEpochCredits, err := decoder.ReadUint64(bin.LE)
 	if err != nil {
 		return err
+	}
+	if numEpochCredits > uint64(decoder.Remaining()/24) {
+		return InstrErrInvalidAccountData
 	}
 
 	if err = checkCountFitsRemaining(numEpochCredits, epochCreditsSize, decoder); err != nil {
@@ -1123,6 +1141,9 @@ func (voteState *VoteState4) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	if err != nil {
 		return err
 	}
+	if numLockouts > uint64(decoder.Remaining()/13) {
+		return InstrErrInvalidAccountData
+	}
 
 	if err = checkCountFitsRemaining(numLockouts, landedVoteSize, decoder); err != nil {
 		return err
@@ -1159,6 +1180,9 @@ func (voteState *VoteState4) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	numEpochCredits, err := decoder.ReadUint64(bin.LE)
 	if err != nil {
 		return err
+	}
+	if numEpochCredits > uint64(decoder.Remaining()/24) {
+		return InstrErrInvalidAccountData
 	}
 
 	if err = checkCountFitsRemaining(numEpochCredits, epochCreditsSize, decoder); err != nil {

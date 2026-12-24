@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	//"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -51,7 +52,7 @@ func SyscallLog64Impl(vm sbpf.VM, r1, r2, r3, r4, r5 uint64) (uint64, error) {
 	}
 
 	if !execCtx.logsDiscarded() {
-		msg := fmt.Sprintf("Program log: %#x, %#x, %#x, %#x, %#x\n", r1, r2, r3, r4, r5)
+		msg := fmt.Sprintf("Program log: %#x, %#x, %#x, %#x, %#x", r1, r2, r3, r4, r5)
 		execCtx.Log.Log(msg)
 	}
 	return syscallSuccess(0)
@@ -126,7 +127,9 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 	// Every charge and translation below happens whether or not the line is
 	// kept; only its encoding is skipped.
 	discard := execCtx.logsDiscarded()
-	msg := ""
+	// Stable program data log: "Program data: " and each field in base64, joined
+	// by single spaces.
+	var fields []string
 
 	var data []byte
 	reader := bytes.NewReader(mem)
@@ -150,13 +153,11 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 		if discard {
 			continue
 		}
-		encodedStr := base64.StdEncoding.EncodeToString(data)
-
-		msg += fmt.Sprintf("%s ", encodedStr)
+		fields = append(fields, base64.StdEncoding.EncodeToString(data))
 	}
 
 	if !discard {
-		execCtx.Log.Log("Program log: " + msg)
+		execCtx.Log.Log("Program data: " + strings.Join(fields, " "))
 	}
 
 	return syscallSuccess(0)

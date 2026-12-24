@@ -2,6 +2,7 @@ package block
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -105,7 +106,20 @@ type Block struct {
 	FeeRateGovernor                     *sealevel.FeeRateGovernor
 	FromLiveStream                      bool
 	FromLocalProduction                 bool
-	IsSkipped                           bool // True for slots that were skipped by the leader
+	// PrivateReplay marks a block being replayed on the side, from an earlier
+	// checkpoint, while the node's own replay runs. Executing it publishes
+	// nothing process-wide: no sysvar cache, parameter arena, worker arena,
+	// transaction count, vote cache, work-ahead state or metric is touched.
+	PrivateReplay bool
+	// PrivateNoBankhash, for a private replay, says the bank it runs on has
+	// no running account hash (it was rebuilt from account history), so the
+	// bank hash it computes is not the block's and is not compared with the
+	// footer. The caller checks the run another way.
+	PrivateNoBankhash bool
+	// ReplayHints, for a private replay, are this node's stored hints for
+	// the block (package replay); nil replays it as declared.
+	ReplayHints any
+	IsSkipped   bool // True for slots that were skipped by the leader
 	// transactionDerivedState contains only trusted, nonserialized data derived
 	// from this exact in-memory block (and is shared by its shallow copies).
 	transactionDerivedState *transactionDerivedState
@@ -135,6 +149,22 @@ type Block struct {
 	RepairedShreds         int // data shreds obtained via repair rather than turbine
 	RecoveredShreds        int // data shreds rebuilt from coding shreds
 	DataShreds             int // data shreds in the block (last index + 1); zero when unknown
+}
+
+// RewardPartitions normalizes the missing-value sentinel used by block feeds.
+func (b *Block) RewardPartitions() uint64 {
+	if b.NumRewardPartitions == math.MaxUint64 {
+		return 0
+	}
+	return b.NumRewardPartitions
+}
+
+// HistoryTime is the recorded block time in seconds, or zero if unknown.
+func (b *Block) HistoryTime() int64 {
+	if b.UnixTimestamp != 0 {
+		return b.UnixTimestamp
+	}
+	return int64(b.FooterProducerTimeNanos / 1_000_000_000)
 }
 
 // MarkTransactionSignaturesVerified records that every transaction signature

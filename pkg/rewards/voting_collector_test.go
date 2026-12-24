@@ -142,6 +142,10 @@ func TestVotingRewardStorageFailureDoesNotBecomeUnpaidCommission(t *testing.T) {
 	f := features.NewFeaturesDefault()
 	f.EnableFeature(features.CustomCommissionCollector, 0)
 	storageError := errors.New("damaged account storage")
+	require.PanicsWithError(t, "reward worker panicked at slot 42", func() {
+		DistributeVotingRewards(nil, map[solana.PublicKey]*atomic.Uint64{key: reward}, 42,
+			func(solana.PublicKey) (*accounts.Account, error) { panic("vote read") })
+	})
 	require.PanicsWithError(t, "load voting reward collector "+key.String()+" at slot 42: damaged account storage", func() {
 		DistributeVotingRewards(nil, map[solana.PublicKey]*atomic.Uint64{key: reward}, 42,
 			func(solana.PublicKey) (*accounts.Account, error) { return nil, storageError },

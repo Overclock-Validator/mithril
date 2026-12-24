@@ -87,3 +87,31 @@ func TestLogSyscallsWithDiscardingLoggerMatchRecording(t *testing.T) {
 		}
 	}
 }
+
+// The lines sol_log_data and sol_log_64 write are Solana's stable log lines,
+// which tools parse: "Program data:" with base64 fields joined by one space
+// and nothing after them, and five hex values with no line ending.
+func TestLogDataAndLog64LinesMatchTheStableLog(t *testing.T) {
+	vm := newBls12_381SyscallTestVM(256)
+	vm.ctx.ComputeMeter = cu.NewComputeMeter(1_000_000)
+	copy(vm.mem[0:], "hello, log")
+	copy(vm.mem[32:], "second")
+	for i, d := range [][2]uint64{{0, 10}, {32, 6}} {
+		binary.LittleEndian.PutUint64(vm.mem[96+16*i:], d[0])
+		binary.LittleEndian.PutUint64(vm.mem[96+16*i+8:], d[1])
+	}
+	_, err := SyscallLogDataImpl(vm, 96, 2)
+	require.NoError(t, err)
+	_, err = SyscallLogDataImpl(vm, 96, 1)
+	require.NoError(t, err)
+	_, err = SyscallLogDataImpl(vm, 96, 0)
+	require.NoError(t, err)
+	_, err = SyscallLog64Impl(vm, 1, 2, 3, 0x4e0, 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"Program data: aGVsbG8sIGxvZw== c2Vjb25k",
+		"Program data: aGVsbG8sIGxvZw==",
+		"Program data: ",
+		"Program log: 0x1, 0x2, 0x3, 0x4e0, 0x0",
+	}, vm.ctx.Log.(*LogRecorder).Logs)
+}

@@ -42,13 +42,20 @@ type GlobalCtx struct {
 	slotsConfirmed             map[uint64]struct{}
 	leaderSchedule             *leaderschedule.LeaderSchedule // compatibility schedule installed by SetLeaderSchedule
 	leaderSchedules            map[uint64]*leaderschedule.LeaderSchedule
+	leaderScheduleGeneration   uint64
 	calcUnixTimeForClockSysvar bool
 	manageLeaderSchedule       bool
 	pendingStakeMutex          sync.Mutex // Protects pendingNewStakePubkeys
-	voteCacheMutex             sync.RWMutex
-	slotsConfirmedMutex        sync.Mutex
-	leaderScheduleMutex        sync.RWMutex
-	mu                         sync.Mutex
+	// stakeIndexFileMutex serializes every read and write of the stake pubkey
+	// index file with the cache made from it: an append, a rewrite and a load
+	// each hold it from start to finish, so a load never parses a file that
+	// is being appended to, nor caches one that an append is about to change.
+	// It is taken before pendingStakeMutex.
+	stakeIndexFileMutex sync.Mutex
+	voteCacheMutex      sync.RWMutex
+	slotsConfirmedMutex sync.Mutex
+	leaderScheduleMutex sync.RWMutex
+	mu                  sync.Mutex
 }
 
 var instance = GlobalCtx{epochStakes: epochstakes.NewEpochStakesCache()}
@@ -325,6 +332,7 @@ func ManageLeaderSchedule() bool {
 func SetLeaderSchedule(ls *leaderschedule.LeaderSchedule) {
 	instance.leaderScheduleMutex.Lock()
 	defer instance.leaderScheduleMutex.Unlock()
+	instance.leaderScheduleGeneration++
 
 	instance.leaderSchedule = ls
 	instance.leaderSchedules = nil
@@ -337,6 +345,7 @@ func SetLeaderSchedule(ls *leaderschedule.LeaderSchedule) {
 func SetLeaderScheduleForEpoch(epoch uint64, ls *leaderschedule.LeaderSchedule) {
 	instance.leaderScheduleMutex.Lock()
 	defer instance.leaderScheduleMutex.Unlock()
+	instance.leaderScheduleGeneration++
 
 	// Epoch-aware production callers supersede the legacy single-schedule API.
 	instance.leaderSchedule = nil
@@ -497,6 +506,8 @@ func FlushPendingStakePubkeys(accountsDbDir string) (int, error) {
 // Each pubkey is appended once per flush, retaining its latest available
 // location hint from an eligible slot. Returns the number of entries flushed.
 func FlushPendingStakePubkeysThrough(accountsDbDir string, through uint64, committed ...solana.PublicKey) (int, error) {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
 	instance.pendingStakeMutex.Lock()
 	var pending []accountsdb.StakeIndexEntry
 	seen := make(map[solana.PublicKey]int, len(committed))
@@ -608,6 +619,8 @@ const compactThreshold = 1000
 // Only triggers when at least compactThreshold entries have been appended since last compaction.
 // Should be called at epoch boundary when the cache is already populated.
 func CompactStakePubkeyIndex(accountsDbDir string) error {
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
 	instance.pendingStakeMutex.Lock()
 	flushed := instance.entriesFlushedSinceCompact
 	cached := instance.cachedStakeEntries
@@ -641,6 +654,18 @@ func CompactStakePubkeyIndex(accountsDbDir string) error {
 // Legacy format: 32-byte pubkeys with no location hints (FileId=0, Offset=0).
 // Current format: 8-byte header ("STKI" + version) + 48-byte records (pubkey + fileId + offset).
 func LoadStakePubkeyIndex(accountsDbDir string) ([]accountsdb.StakeIndexEntry, error) {
+	instance.pendingStakeMutex.Lock()
+	if instance.cachedStakeEntries != nil {
+		cached := instance.cachedStakeEntries
+		instance.pendingStakeMutex.Unlock()
+		return cached, nil
+	}
+	instance.pendingStakeMutex.Unlock()
+
+	// Read and cache under the file lock; another loader may have finished
+	// while this one waited for it.
+	instance.stakeIndexFileMutex.Lock()
+	defer instance.stakeIndexFileMutex.Unlock()
 	instance.pendingStakeMutex.Lock()
 	if instance.cachedStakeEntries != nil {
 		cached := instance.cachedStakeEntries

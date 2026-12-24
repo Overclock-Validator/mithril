@@ -38,8 +38,8 @@ type TransactionAccounts struct {
 	// Originals[idx]: the shared account idx referred to before its first write,
 	// kept only when RecordWriteOriginals is set (nil otherwise).
 	Originals []*accounts.Account
-	// NoPooledBuffers makes writes copy to the heap. A simulation sets it: it
-	// gives no buffer back, so it would empty the pools replay uses.
+	// NoPooledBuffers makes writes copy to the heap. Simulations and private
+	// replays set it, so they do not empty the pools the node's replay uses.
 	NoPooledBuffers bool
 	// pooledCowBufs tracks >=32 KiB COW buffers allocated from cowBufPools so
 	// failed transactions can recycle them without zeroing or GC churn.

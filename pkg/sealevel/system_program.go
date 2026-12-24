@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"unicode/utf8"
 
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
@@ -832,7 +833,7 @@ func SystemProgramExecute(execCtx *ExecutionCtx) error {
 				return err
 			}
 
-			err = SystemProgramCreateAccount(execCtx, toAddr, createAcctWithSeed.Lamports, createAcctWithSeed.Space, createAcctWithSeed.Owner, signers)
+			err = SystemProgramCreateAccount(execCtx, toAddr, createAcctWithSeed.Lamports, createAcctWithSeed.Space, createAcctWithSeed.Owner, signers, createAcctWithSeed.Base)
 		}
 
 	case SystemProgramInstrTypeAdvanceNonceAccount:
@@ -1027,7 +1028,7 @@ func SystemProgramExecute(execCtx *ExecutionCtx) error {
 			if err != nil {
 				return err
 			}
-			err = SystemProgramAllocateAndAssign(execCtx, acct, addr, allocateWithSeed.Space, allocateWithSeed.Owner, signers)
+			err = SystemProgramAllocateAndAssign(execCtx, acct, addr, allocateWithSeed.Space, allocateWithSeed.Owner, signers, allocateWithSeed.Base)
 		}
 
 	case SystemProgramInstrTypeAssignWithSeed:
@@ -1141,7 +1142,10 @@ func SystemProgramExecute(execCtx *ExecutionCtx) error {
 	return err
 }
 
-func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, lamports uint64, space uint64, owner solana.PublicKey, signers []solana.PublicKey) error {
+// base, when given, is the base key the account's address was derived from
+// with a seed; it only appears in log lines. toAddr is then that base too, as
+// the key that must sign.
+func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, lamports uint64, space uint64, owner solana.PublicKey, signers []solana.PublicKey, base ...solana.PublicKey) error {
 	txCtx := execCtx.TransactionContext
 	instrCtx, err := txCtx.CurrentInstructionCtx()
 	if err != nil {
@@ -1155,10 +1159,13 @@ func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, 
 	defer toAcct.Drop()
 
 	if toAcct.Lamports() > 0 {
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.logMessage("Create Account: account " + systemAddressDebug(toAcct.Key(), base) + " already in use")
+		}
 		return SystemProgErrAccountAlreadyInUse
 	}
 
-	err = SystemProgramAllocateAndAssign(execCtx, toAcct, toAddr, space, owner, signers)
+	err = SystemProgramAllocateAndAssign(execCtx, toAcct, toAddr, space, owner, signers, base...)
 	if err != nil {
 		return err
 	}
@@ -1167,8 +1174,8 @@ func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, 
 	return SystemProgramTransfer(execCtx, 0, 1, lamports)
 }
 
-func SystemProgramAllocateAndAssign(execCtx *ExecutionCtx, toAcct *BorrowedAccount, toAddr solana.PublicKey, space uint64, owner solana.PublicKey, signers []solana.PublicKey) error {
-	err := SystemProgramAllocate(execCtx, toAcct, toAddr, space, signers)
+func SystemProgramAllocateAndAssign(execCtx *ExecutionCtx, toAcct *BorrowedAccount, toAddr solana.PublicKey, space uint64, owner solana.PublicKey, signers []solana.PublicKey, base ...solana.PublicKey) error {
+	err := SystemProgramAllocate(execCtx, toAcct, toAddr, space, signers, base...)
 	if err != nil {
 		return err
 	}
@@ -1176,7 +1183,7 @@ func SystemProgramAllocateAndAssign(execCtx *ExecutionCtx, toAcct *BorrowedAccou
 	return SystemProgramAssign(execCtx, toAcct, toAddr, owner, signers)
 }
 
-func SystemProgramAllocate(execCtx *ExecutionCtx, acct *BorrowedAccount, address solana.PublicKey, space uint64, signers []solana.PublicKey) error {
+func SystemProgramAllocate(execCtx *ExecutionCtx, acct *BorrowedAccount, address solana.PublicKey, space uint64, signers []solana.PublicKey, base ...solana.PublicKey) error {
 	var isSigner bool
 	for _, signer := range signers {
 		if address == signer {
@@ -1190,6 +1197,9 @@ func SystemProgramAllocate(execCtx *ExecutionCtx, acct *BorrowedAccount, address
 	}
 
 	if len(acct.Data()) != 0 || acct.Owner() != a.SystemProgramAddr {
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.logMessage("Allocate: account " + systemAddressDebug(acct.Key(), base) + " already in use")
+		}
 		return SystemProgErrAccountAlreadyInUse
 	}
 
@@ -1317,10 +1327,18 @@ func transferInternal(execCtx *ExecutionCtx, fromAcctIdx uint64, toAcctIdx uint6
 	defer from.Drop()
 
 	if len(from.Data()) != 0 {
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.logMessage("Transfer: `from` must not carry data")
+		}
 		return InstrErrInvalidArgument
 	}
 
 	if lamports > from.Lamports() {
+		// Checked here as well as in logMessage, so the line is not
+		// formatted when nobody records it.
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.logMessage(fmt.Sprintf("Transfer: insufficient lamports %d, need %d", from.Lamports(), lamports))
+		}
 		return SystemProgErrResultWithNegativeLamports
 	}
 
@@ -1470,6 +1488,7 @@ func SystemProgramWithdrawNonceAccount(execCtx *ExecutionCtx, instrCtx *Instruct
 		if lamports == from.Lamports() {
 			durableNonce := durableNonce(execCtx.SlotCtx.LastBlockhash)
 			if durableNonce == state.DurableNonce {
+				execCtx.logMessage("Withdraw nonce account: nonce can only advance once per slot")
 				return SystemProgErrNonceBlockhashNotExpired
 			}
 			nonceStateVersions.Deinitialize()
@@ -1553,6 +1572,7 @@ func SystemProgramAdvanceNonceAccount(execCtx *ExecutionCtx, acct *BorrowedAccou
 	rbh := execCtx.SlotCtx.LastBlockhash
 	nextDurableNonce := durableNonce(rbh)
 	if state.DurableNonce == nextDurableNonce {
+		execCtx.logMessage("Advance nonce account: nonce can only advance once per slot")
 		return SystemProgErrNonceBlockhashNotExpired
 	}
 
@@ -1578,4 +1598,15 @@ func SystemProgramAdvanceNonceAccount(execCtx *ExecutionCtx, acct *BorrowedAccou
 
 	execCtx.TransactionContext.NonceAcctAdvanced = true
 	return nil
+}
+
+// systemAddressDebug renders an address in the Solana system program log format
+// (the Debug form of its Address struct): base is the key the address was
+// derived from with a seed, if it was.
+func systemAddressDebug(address solana.PublicKey, base []solana.PublicKey) string {
+	from := "None"
+	if len(base) > 0 {
+		from = "Some(" + base[0].String() + ")"
+	}
+	return "Address { address: " + address.String() + ", base: " + from + " }"
 }

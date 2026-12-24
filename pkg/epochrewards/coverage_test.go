@@ -93,6 +93,14 @@ func TestEpochCoverageDoesNotInferSnapshotHistory(t *testing.T) {
 }
 
 func TestEpochCoverageRejectsMalformedBatches(t *testing.T) {
+	t.Run("payout beyond fold", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := Open(dir, 512)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(store.batchPath(150), []byte(`{"version":1,"through":150,"records":[{"epoch":0,"effectiveSlot":151,"address":"11111111111111111111111111111111","amount":7,"postBalance":107}]}`), 0o600))
+		_, err = Open(dir, 512)
+		require.ErrorContains(t, err, "invalid epoch reward record")
+	})
 	for _, coverage := range []string{
 		`[{"epoch":0,"slot":151,"boundarySlot":128,"complete":true}]`,
 		`[{"epoch":0,"slot":150,"boundarySlot":151,"complete":true}]`,

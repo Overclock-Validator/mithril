@@ -50,6 +50,7 @@ var derivedSlotCtxFields = map[string]string{
 	"EpochsAcctHash":            "unset",
 	"Replay":                    "shared",
 	"LamportsBurnt":             "unset",
+	"RPCSupplyUncertain":        "unset",
 	"TotalComputeUnitsConsumed": "unset",
 	"EahWorkaroundBankhash":     "unset",
 	"HasEahWorkaround":          "unset",
@@ -58,6 +59,8 @@ var derivedSlotCtxFields = map[string]string{
 	"bankSysvars":               "shared",
 	"TraceCtx":                  "shared",
 	"DeferVoteCachePublication": "private",
+	"ReplayHints":               "private", // hints belong to the block being replayed, not to a derived context
+	"PrivateReplay":             "private", // a derived context publishes nothing in any case
 	"PendingVoteCacheMu":        "private",
 	"PendingVoteCache":          "private",
 	"PendingVoteCacheDeletes":   "private",

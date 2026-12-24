@@ -87,6 +87,18 @@ func EstimatePreparedTransactionCost(tx *solana.Transaction, instrs []sealevel.I
 	}
 }
 
+// ExecutedCostUnits prices a sanitized, resolved transaction. The receipt
+// charges actual usage, not the maximum reservation used for admission.
+func ExecutedCostUnits(tx *solana.Transaction, instrs []sealevel.Instruction, feats *features.Features, units uint64, loaded uint32) uint64 {
+	h := tx.Message.Header
+	locks := len(tx.Message.AccountKeys) - int(h.NumReadonlySignedAccounts) - int(h.NumReadonlyUnsignedAccounts)
+	for _, lookup := range tx.Message.AddressTableLookups {
+		locks -= len(lookup.ReadonlyIndexes)
+	}
+	return signatureCost(tx, instrs, feats) + writeLockCost(uint64(locks)) +
+		instructionDataCost(tx) + units + loadedAccountsDataSizeCost(loaded)
+}
+
 func signatureCost(tx *solana.Transaction, instrs []sealevel.Instruction, feats *features.Features) uint64 {
 	cost := uint64(len(tx.Signatures)) * SignatureCost
 	ed25519Cost := uint64(Ed25519VerifyCost)

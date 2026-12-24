@@ -116,9 +116,11 @@ func (sh *SysvarStakeHistory) MustUnmarshalWithDecoder(decoder *bin.Decoder) {
 }
 
 func (sh *SysvarStakeHistory) Get(epoch uint64) *StakeHistoryEntry {
-	for _, pair := range *sh {
-		if pair.Epoch == epoch {
-			return &pair.Entry
+	for i := range *sh {
+		if (*sh)[i].Epoch == epoch {
+			// Return an owned copy without allocating for every skipped epoch.
+			entry := (*sh)[i].Entry
+			return &entry
 		}
 	}
 	return nil
