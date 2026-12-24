@@ -82,10 +82,10 @@ checked-in record and need no Rust installation. Agave remains a development ora
 Both databases close and reopen with the original slot-0 bank verified unchanged.
 The four child banks remain in separate unrooted tails. This milestone adds no
 durable child-bank promotion, finality certificates, live consensus startup,
-gossip/TPU integration or snapshot production. For a live network see
+gossip/TPU integration or snapshot writing. For a live network see
 [independent-network.md](independent-network.md).
 
 The follow-up [checkpoint/resume fixture](genesis-checkpoint-resume.md) now
 persists the receiver at slot 2, reopens it at slot 3 and continues to matching
-slot-4 state. It uses an explicit offline trust policy and keeps the bank/account
-boundary coherent for future snapshot work.
+slot-4 state. It uses an explicit offline trust policy and keeps the bank and
+accounts at the same slot.

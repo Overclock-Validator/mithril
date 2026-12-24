@@ -3,7 +3,7 @@
 These commands create a deterministic Solana-format genesis and a verified,
 reopenable AccountsDB containing the completed slot-0 bank. `mithril run` starts
 from that database; see [independent-network.md](independent-network.md) to run
-a network from it. Snapshot production remains separate work.
+a network from it.
 
 ```sh
 go build -o mithril ./cmd/mithril
@@ -85,8 +85,7 @@ The epoch length and `[[programs]]` are explicit and covered by the same pinned 
 `genesis.bin`, deterministic `genesis.tar.bz2` and `genesis-summary.json`.
 Accounts are ordered by raw public-key bytes; the genesis hash is SHA-256 of
 the exact canonical genesis bytes. The archive contains `genesis.bin`, not an
-Agave RocksDB ledger. This milestone does not provide an Agave validator launch
-bundle; slot-0 ledger/network startup belongs to the next milestone.
+Agave RocksDB ledger, so an Agave validator cannot start from this archive alone.
 Archive input verifies the complete compression stream, bounds unpacked data
 to Agave's default 10 MiB, and reads members without extracting paths.
 
@@ -170,15 +169,13 @@ baseline failures, including missing fixtures in the currently pinned corpus.
 
 The deterministic first-block replay test now also has a signed-shred/UDP-ingress
 path. See [genesis-first-replay.md](genesis-first-replay.md) for the four slots,
-independent Agave bank and wire comparisons, rejection cases, and the remaining
-work before a live validator/full-node cluster.
+independent Agave bank and wire comparisons, and the rejection cases.
 
 The [native production fixture](genesis-native-production.md) also drives the real
 leader loop, producing its own four banks and signed shreds into an independently
 initialized, non-voting replay instance. Both agree with Agave. The
 [checkpoint/resume follow-up](genesis-checkpoint-resume.md) persists completed
-child banks and verifies continued replay after restart. Live startup remains
-separate work.
+child banks and verifies continued replay after restart.
 
 Genesis databases must use the supported storage format and state schema.
 Incompatible database formats are rejected without implicit conversion. Existing

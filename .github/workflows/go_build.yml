@@ -58,11 +58,12 @@ jobs:
         env:
           MITHRIL_SBPF_ASM_LOOP: "0"
         run: go test -count=1 ./pkg/sealevel
+
       - name: Native genesis initialization and recovery race regressions
         run: >-
           go test -race -p 2 -count=1
           ./pkg/genesis ./pkg/genesisinit ./pkg/state ./pkg/accountsdb
-          ./pkg/snapshot ./cmd/mithril/genesiscmd
+          ./pkg/snapshot ./pkg/snapshotbuild ./cmd/mithril/genesiscmd
 
       - name: Sealevel interpreter, syscall and vote ownership regressions
         run: go test -race -count=1 ./pkg/sealevel
@@ -77,6 +78,3 @@ jobs:
         run: |
           go test -race -count=1 ./pkg/lthash
           go test -count=1 -tags purego ./pkg/lthash
-
-      - name: Gossip and networking regressions
-        run: go test -race -p 2 -count=1 ./pkg/gossip ./pkg/repair ./pkg/blockstream

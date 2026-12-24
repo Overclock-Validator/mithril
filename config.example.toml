@@ -997,8 +997,9 @@ name = "mithril"
     # low-priority thread, outside the page cache, in the idle time between
     # blocks. A node that is catching up has none, so there it only trickles.
     #
-    # These are read by Mithril. They keep no stake delegations, so an Agave
-    # validator cannot start from them.
+    # Mithril reads them, and so do the ledger tool of Agave 4.5.0 and the
+    # loading code of Firedancer 26.12.1. Starting a whole Agave or Firedancer
+    # validator from one has not been tried.
     [snapshot.build]
         # Slots between full snapshots. 0 = none, and then no incremental ones
         # either. A full snapshot is about as large as the accounts it holds.

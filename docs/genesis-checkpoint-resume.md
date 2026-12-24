@@ -153,9 +153,8 @@ and existing full-suite failures.
 
 This checkpoint deliberately performs a full streaming integrity scan. It is a
 correctness milestone, not a claim of mainnet checkpoint throughput. Account and
-bank metadata now share one durable boundary that future full/incremental snapshot
-export can consume. Snapshot generation still needs generation pinning/retention,
-archive serialization, incremental-base identity and concurrent replay validation.
+bank metadata now share one durable boundary, which the snapshot writer uses; see
+[independent-network.md](independent-network.md).
 
 Further coverage should include nonzero reward credits and payouts, multiple
 validators, skipped slots, and persistence/reconstruction inside a multi-partition

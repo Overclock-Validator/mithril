@@ -107,10 +107,8 @@ Production genesis commands run entirely in Mithril.
 
 These checks establish functional parity and recovery, not a storage performance
 comparison. The epoch fixture exercises empty reward partitions, not nonzero
-validator payouts. Live startup, consensus-based root selection, voting and full/
-incremental snapshot production remain future work. The receiver does not vote.
-Complete bank metadata and the coherent account/checkpoint boundary remain
-available to the future snapshot exporter.
+validator payouts. The receiver does not vote. Live startup, voting and snapshots
+are described in [independent-network.md](independent-network.md).
 
 ## Review against the October 8 development base
 

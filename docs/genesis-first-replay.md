@@ -85,7 +85,7 @@ the bank/profile and shred-codec oracle, not proof of live consensus compatibili
 The database's durable root remains slot 0 while the four child banks use the
 existing unrooted overlay. Reopening verifies the original initial bank unchanged.
 The transaction-status checkpoint is round-tripped separately; no claim is made
-that the complete slot-4 bank is persisted or that snapshots are produced yet.
+here that the complete slot-4 bank is persisted.
 
 The [native producer integration](genesis-native-production.md) now creates its
 own entries and footer and sends them through this path into independent replay.
@@ -94,12 +94,6 @@ The test retains Agave's 64 sleep-mode ticks, including a final tick with
 `num_hashes=0`; it uses `BroadcastComponent` to preserve that tick. The native
 producer's `BroadcastEndingTickLast` convenience method emits `num_hashes=1`;
 the native producer fixture now verifies that behavior independently with Agave.
-
-Full and incremental snapshots remain a later requirement. Keep the account root,
-bank metadata, epoch stakes, recent-blockhash/status history and snapshot cut at
-the same rooted bank when adding persistence and snapshot generation. The verified
-slot-0 seed and the transaction-status regression tests provide reusable pieces,
-not a substitute for a full replay-checkpoint implementation.
 
 ## Signed shreds and non-voting ingress
 
