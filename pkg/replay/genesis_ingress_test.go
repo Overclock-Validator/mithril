@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,12 +107,15 @@ type genesisIngressFixture struct {
 	wire                 bytes.Buffer
 	batches              uint32
 	sent                 uint64
+	// session, once set, names the leaders in place of the genesis bootstrap. The
+	// receiver reads it while running, so a test can reopen its session.
+	session atomic.Pointer[GenesisReplay]
 }
 
-func startGenesisIngress(t *testing.T, seed *GenesisReplayBootstrap, version uint16) (*turbine.UDPReceiver, *turbine.UDPBroadcaster) {
+func startGenesisIngress(t *testing.T, leaders turbine.LeaderForSlotFunc, version uint16) (*turbine.UDPReceiver, *turbine.UDPBroadcaster) {
 	t.Helper()
 	r := turbine.NewUDPReceiver("127.0.0.1:0")
-	r.SetLeaderForSlot(seed.LeaderForSlot)
+	r.SetLeaderForSlot(leaders)
 	r.SetShredVersion(version)
 	require.Nil(t, r.LocalAddr())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -153,7 +157,12 @@ func newGenesisIngressFixture(t *testing.T, g *genesis.Genesis, seed *GenesisRep
 		leader:  solana.PrivateKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))),
 		version: turbine.ShredVersionFromGenesisHash(hash),
 	}
-	f.receiver, f.sender = startGenesisIngress(t, seed, f.version)
+	f.receiver, f.sender = startGenesisIngress(t, func(slot uint64) (solana.PublicKey, bool) {
+		if s := f.session.Load(); s != nil {
+			return s.LeaderForSlot(slot)
+		}
+		return seed.LeaderForSlot(slot)
+	}, f.version)
 	// Reproduce Agave create_new_ledger's slot-0 tick stream and chained root.
 	// This is a transport anchor, not a fabricated slot-0 consensus block ID.
 	ticks := make([]turbine.Entry, seed.metadata.TicksPerSlot)

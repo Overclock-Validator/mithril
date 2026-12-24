@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,10 +131,7 @@ func testGenesisFastEpochs(t *testing.T, profile, agaveRevision, fixture string)
 	require.NoError(t, err)
 	t.Cleanup(global.InvalidateStakePubkeyIndexCache)
 	ingress := newGenesisIngressFixture(t, g, seed)
-	// The callback follows the current session after each reopen.
-	var active atomic.Pointer[GenesisReplay]
-	active.Store(s)
-	ingress.receiver.SetLeaderForSlot(func(slot uint64) (solana.PublicKey, bool) { return active.Load().LeaderForSlot(slot) })
+	ingress.session.Store(s)
 	current := make(map[solana.PublicKey]*accounts.Account)
 	for _, a := range oracle.Genesis.Accounts {
 		key := solana.MustPublicKeyFromBase58(a.Pubkey)
@@ -152,7 +148,7 @@ func testGenesisFastEpochs(t *testing.T, profile, agaveRevision, fixture string)
 		reflect.ValueOf(&sealevel.SysvarCache).Elem().SetZero()
 		s, err = OpenGenesisReplay(t.Context(), root)
 		require.NoError(t, err)
-		active.Store(s)
+		ingress.session.Store(s)
 		require.Equal(t, next, s.NextReplaySlot())
 	}
 	for i, expected := range oracle.Blocks {
