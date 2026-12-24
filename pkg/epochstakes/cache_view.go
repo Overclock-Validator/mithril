@@ -6,6 +6,18 @@ type CacheView struct {
 	epochs []Snapshot
 }
 
+func (view CacheView) Empty() bool { return len(view.epochs) == 0 }
+
+// Snapshot returns the immutable generation captured with this bank.
+func (view CacheView) Snapshot(epoch uint64) (Snapshot, bool) {
+	for _, snapshot := range view.epochs {
+		if snapshot.Epoch == epoch {
+			return snapshot, true
+		}
+	}
+	return Snapshot{}, false
+}
+
 func (cache *EpochStakesCache) CaptureView() CacheView {
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()

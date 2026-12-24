@@ -118,16 +118,24 @@ func (r *Reader) ReadU64() (uint64, error) {
 }
 
 func (r *Reader) ReadBytes(n int) ([]byte, error) {
-	if n < 0 {
-		return nil, fmt.Errorf("wincode: negative byte count %d", n)
-	}
-	if err := r.require(n); err != nil {
+	view, err := r.ReadView(n)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]byte, n)
-	copy(out, r.data[r.off:r.off+n])
-	r.off += n
+	copy(out, view)
 	return out, nil
+}
+
+// ReadView advances by n bytes and returns a read-only view of the input.
+// Use ReadBytes when the caller needs its own copy.
+func (r *Reader) ReadView(n int) ([]byte, error) {
+	if err := r.require(n); err != nil {
+		return nil, err
+	}
+	start := r.off
+	r.off += n
+	return r.data[start:r.off:r.off], nil
 }
 
 func (r *Reader) ReadByteVec(maxLen uint64) ([]byte, error) {

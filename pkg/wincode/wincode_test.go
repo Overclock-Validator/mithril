@@ -50,6 +50,25 @@ func TestWriterReaderPrimitives(t *testing.T) {
 	}
 }
 
+func TestReaderViewAndCopy(t *testing.T) {
+	data := []byte{1, 2}
+	r := NewReader(data)
+	for _, n := range []int{-1, 3} {
+		if _, err := r.ReadView(n); err == nil || r.Offset() != 0 {
+			t.Fatalf("invalid length %d accepted or consumed input", n)
+		}
+	}
+	view, err := r.ReadView(1)
+	if err != nil || len(view) != 1 || cap(view) != 1 || &view[0] != &data[0] {
+		t.Fatalf("expected a bounded view, got %v, %v", view, err)
+	}
+	owned, err := r.ReadBytes(1)
+	clear(data)
+	if err != nil || !bytes.Equal(owned, []byte{2}) || r.Remaining() != 0 {
+		t.Fatalf("expected an independent copy, got %v, %v", owned, err)
+	}
+}
+
 func TestReaderRejectsOversizedByteVec(t *testing.T) {
 	w := NewWriter(0)
 	w.WriteByteVec([]byte{0xaa, 0xbb})
