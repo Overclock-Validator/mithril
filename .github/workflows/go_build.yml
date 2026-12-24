@@ -39,7 +39,13 @@ jobs:
         run: >-
           go test -race -p 2 -count=1
           ./pkg/alpenglow ./pkg/consensus ./pkg/replay ./pkg/rewards
-          ./pkg/rpcserver ./pkg/epochrewards
+          ./pkg/rpcserver ./pkg/epochrewards ./pkg/transactionhistory
+          ./pkg/txstatus ./pkg/accounts ./pkg/accountsdb ./pkg/statsd
+          ./pkg/bankview ./pkg/blockhistory ./pkg/blockstream ./pkg/history
+          ./pkg/gossip ./pkg/rent ./pkg/wincode ./pkg/snapshot
+          ./pkg/state ./pkg/global ./pkg/block ./pkg/epochstakes
+          ./pkg/fees ./pkg/costmodel ./pkg/bankhash
+          ./pkg/rpcdb ./pkg/rpcindex ./pkg/watch
           ./pkg/turbine ./pkg/shredcap ./pkg/sigverify ./pkg/blockprod/...
           ./cmd/mithril/node ./cmd/mithril/configcmd
 

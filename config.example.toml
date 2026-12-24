@@ -111,8 +111,15 @@ name = "mithril"
     # time as ONE union-deduped sequential segment with ONE fsync. Larger K =
     # fewer, larger writes (less NVMe wear: hot accounts written once per K
     # slots instead of once per slot) but more RAM for the unrooted tail and a
-    # longer bounded re-execution window after a hard crash. Range 32..512.
+    # longer bounded re-execution window after a hard crash. Range 32..1024;
+    # above 512, enable working_set_compaction so the unfolded tail stays small.
     fold_batch_slots = 128
+
+    # Keep superseded versions of finalized, not yet folded slots as XOR
+    # differences from the next newer version instead of full copies. Values
+    # are unchanged; the unfolded tail then holds about one full copy per
+    # account, which is what makes larger folds affordable in RAM.
+    # working_set_compaction = false
 
     # Fold sooner when retained account versions reach this byte target (MiB).
     # Slot versions are indivisible, so the final slot may overshoot the target.
@@ -139,6 +146,32 @@ name = "mithril"
     # compaction. At K=128 slots/batch, 64 batches =~ 55 minutes of chain.
     rewind_horizon_batches = 64
     # Byte-triggered smaller folds shorten the corresponding slot/time span.
+
+    # Kept blocks: the node's shred spool holds only a window around replay
+    # and deletes slots behind it. With block_retention_slots set, the shred
+    # files (data and coding shreds, as received) of the last N slots replay
+    # has passed are kept instead, abandoned forks included, and older ones
+    # are deleted. RPC queries about past slots that execute a block again
+    # (getBlock, getTransaction, simulateTransaction on a past slot, with
+    # rpc.account_history) read them from here; without it they cover only
+    # the slots still in the spool. At roughly 0.55 MB of received shreds per
+    # mainnet slot, 8192 slots (about 55 minutes) uses about 4.5 GiB.
+    # The default is 8192; 0 keeps nothing. An offline replay keeps nothing
+    # unless this is set. MITHRIL_SHRED_ARCHIVE_DIR, when set, wins and keeps
+    # everything.
+    # block_retention_slots = 8192
+    # block_retention_dir = "<shredstore>/blocks"
+
+    # Older blocks, compact: a slot leaving the raw window above is kept as
+    # its data shreds only, compressed (~19% of raw size, roughly 0.1 MB per
+    # slot or ~22 GB/day), instead of being deleted, until the directory holds
+    # block_archive_max_mb; the oldest slots then go first. Size it to the disk
+    # you want to spend: past-slot queries reach as far back as it holds. A compact block can be
+    # executed again but cannot answer a repair request for a coding shred.
+    # Slots that never assembled (abandoned forks) are not kept. Needs
+    # block_retention_slots. 0 (default) keeps nothing past the raw window.
+    # block_archive_max_mb = 40000
+    # block_archive_dir = "<shredstore>/blocks-compact"
 
     # Background compaction: reclaims dead bytes from out-of-horizon segments
     # and bootstrap appendvecs (folds never overwrite, so superseded account
@@ -587,8 +620,9 @@ name = "mithril"
 # [rpc] - Mithril RPC Server
 # ============================================================================
 #
-# Mithril exposes a Solana-compatible JSON-RPC interface,
-# allowing other tools to query Mithril's account state directly.
+# Mithril exposes a Solana-compatible JSON-RPC interface, allowing other tools
+# to query Mithril's account state directly. Admin calls never use this port;
+# they go through the Unix socket <ledger>/admin.rpc (mode 0600).
 #
 # Query with: curl http://localhost:8899 -X POST -H "Content-Type: application/json" \
 #   -d '{"jsonrpc":"2.0","id":1,"method":"getBlockHeight"}'
@@ -596,16 +630,121 @@ name = "mithril"
 [rpc]
     # Port for Mithril's RPC interface (0 = disabled)
     port = 8899
-    # Literal IP for the shared HTTP/WebSocket listener (default: all interfaces).
-    # Use 127.0.0.1 for a private local RPC endpoint.
+    # This IP also binds WebSocket subscriptions on port + 1 (8899 -> 8900),
+    # unless port is 65535. Use 127.0.0.1 to keep both listeners local.
     bind_address = "0.0.0.0"
+    # What the RPC answers. Each level includes the ones before it:
+    #   none     - disables RPC service
+    #   accounts - account reads, simulation and sendTransaction (default)
+    #   blocks   - adds rooted block summaries (getBlock, getBlocks)
+    #   wallet   - adds signature outcomes and prioritization fees for send
+    #              and confirm. Set watch or index_wallets for address
+    #              history and token accounts.
+    #   history  - adds transaction history (getTransaction)
+    # Individual switches (block_history, signature_statuses, transaction_history)
+    # can also enable features above a lower serve level.
+    # serve = "accounts"
+    # Retention and storage budgets when transaction history is enabled:
+    # transaction_history_slots = 16384
+    # transaction_history_max_mib = 1024
+    # transaction_history_reserve_mib = 2048
+    # sendTransaction needs explicit network.rpc or --rpc for leader
+    # discovery. Offline replay never forwards. With signature statuses
+    # enabled, a healthy node can retry; maxRetries: 0 sends only once.
+    # Enable logsSubscribe on the next port. Requires verifying mode,
+    # enables at least wallet service and records logs even without clients.
+    # log_subscriptions = false
+    # Stream finalized blocks on the same subscription port. Requires
+    # serve = "history" without watch. Retains up to 64 banks / 128 MiB
+    # of live receipts plus one pending capture, even without clients.
+    # block_subscriptions = false
+    # Wallets this node indexes at wallet level, and the only transactions
+    # history records at history level. Other transactions cost one lookup.
+    # History is bound to the watch list (order does not matter). When
+    # changing it, stop the node and set aside rpc-watched-transaction-history
+    # before restarting.
+    # watch = ["<wallet address>"]
+    # Instead of watch, index wallets without filtering any blocks.
+    # Compatible with block_subscriptions at the history level.
+    # index_wallets = ["<wallet address>"]
+    # wallet_index_dir = "<accounts>/rpc-wallet-index"
+    # Optional keys for getProgramAccounts, getTokenAccountsByDelegate and
+    # getTokenLargestAccounts. A complete mint index can also answer owner
+    # and delegate queries filtered by that mint. Use base58 addresses.
+    # account_index = ["program:<program>", "delegate:<delegate>", "mint:<mint>"]
+    # Add "supply" for getSupply or "largest:<minimum lamports>" for
+    # getLargestAccounts. Use a floor of 1 only on small ledgers. Larger
+    # floors require 20 qualifying accounts at or above the floor, even
+    # after filtering. All programs are scanned when "largest" is enabled.
+    # Starts one background scan per replay run. Select small sets: up to
+    # 100,000 candidate keys total, including earlier versions. Each query
+    # can read up to 64 MiB of candidate data before filtering. Incomplete
+    # or oversized selections return an error, never a partial list.
 
-    # The largest HTTP body or WebSocket message, in MiB, and the most calls in one HTTP
-    # batch. The defaults (0) are 16 MiB and 100 calls, far below what an
-    # unbounded server would read. Agave accepts 50 KiB; lower these on a
-    # node open to others. -1 removes a limit, for a node only you call.
+    # Account history: each fold records the account versions of its slots
+    # (XOR differences plus a full copy per account per segment, zstd), so
+    # getAccountInfo, getBalance and getMultipleAccounts accept a "slot" field
+    # in their config to read an account as it was at the end of that past slot
+    # (a Mithril extension). Requires consensus.mode = "verifying". A segment is
+    # 64 folds (8,192 slots at 128-slot folds); 48 segments covers roughly 1 day
+    # on mainnet (~20 GiB/day). Zero or negative selects the 48-segment default.
+    # account_history = false
+    # account_history_dir = "<accounts>/rpc-account-history"
+    # account_history_segments = 48
+
+    # With account history, the node also records for each block what every
+    # transaction did (failed or not, compute used, accounts changed): about
+    # 3.7 KB a block, some 0.8 GB a day, stored with the history. A query
+    # about one past transaction then runs only the transactions it depends
+    # on (a few milliseconds) and a status lookup runs nothing. Without them
+    # such a query executes a whole block, or for an older block a whole
+    # fold, which takes seconds. On by default when account_history is on;
+    # false turns it off. Blocks recorded while it was off keep the slow
+    # path: hints are not added later. The environment variable
+    # MITHRIL_REPLAY_HINTS (0 or 1) overrides this setting.
+    # replay_hints = true
+
+    # Account-data read limit in MiB for getMultipleAccounts (and cumulatively
+    # across batched account reads in one HTTP request). jsonParsed responses
+    # also enforce 2x this limit on encoded output (128 MiB default). Zero
+    # selects the 64 MiB default; raise or set -1 on private nodes, or lower on
+    # public endpoints. Requests exceeding the limit return an error.
+    # multiple_accounts_max_mib = 0
+
+    # Warm stake totals and vote records in the background for getVoteAccounts.
+    # Leave off to avoid the initial scan on nodes that never serve it.
+    # warm_vote_accounts = false
+
+    # Max body or message size on the base RPC port in MiB, and calls per HTTP
+    # batch. The separate subscription port limits requests to 64 KiB.
+    # Zero selects 16 MiB and 100 calls; -1 disables a base port limit.
     # max_request_mb = 0
     # max_batch_calls = 0
+
+    # Historical replay query settings below apply when account_history = true
+    # and stored transaction_history is disabled.
+    #
+    # Threads one whole-block query may use (getBlock with transactions or
+    # rewards, which replays the block). Clamped to 1..64; 0 selects 1 so
+    # queries take at most one core from node replay. Higher values speed up
+    # whole-block queries at the cost of replay CPU headroom.
+    # block_replay_workers = 0
+
+    # Concurrent executing queries allowed (getTransaction, getBlock with
+    # transactions or rewards, replayBlockTransaction, and uncached position
+    # simulations). Clamped to 1..64; 0 selects 1, serializing executing
+    # queries. Account reads, ordinary simulations, block times, and headers do
+    # not take a turn. Leave both this and block_replay_workers at 0 (default 1)
+    # unless the host has spare cores beyond replay.
+    # concurrent_replays = 0
+
+    # In historical simulations, "position" selects the state before a
+    # transaction within "slot". The first call replays dependencies.
+    # Background replay shares the query concurrency limit and caches
+    # per-transaction writes. The cache defaults to 256 MiB; a negative
+    # limit disables it. Disable neighbors to cache only requested blocks.
+    # simulate_block_memory_mb = 0
+    # simulate_block_neighbors = true
 
 # ============================================================================
 # [metrics] - Prometheus HTTP Server

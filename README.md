@@ -198,9 +198,9 @@ You can also specify a config file explicitly:
 4. Replay catches up toward the tip with RPC `getBlock` calls, then hands off to live blocks reconstructed from native turbine shreds (which carry the Alpenglow block ids and footer certificates)
 5. Blocks execute the moment they are assembled; Alpenglow certificates drive fork choice and gate what is promoted to durable storage, and a trailing verifier cross-checks execution results against finalized RPC blocks
 
-### Mithril's Simple RPC Server
+### Mithril RPC Server
 
-Mithril includes a basic RPC server implementation that exposes a subset of Solana-compatible JSON-RPC methods. This is still under active development and not yet feature-complete.
+Mithril includes a Solana-compatible JSON-RPC HTTP server, a WebSocket PubSub listener (`port + 1`), and stateless pinned historical endpoints (`/at/<slot>`, with `[rpc].account_history = true`), configured through `[rpc].serve` levels (`none`, `accounts`, `blocks`, `wallet`, `history`).
 
 To enable it, set the port in your config:
 
@@ -223,13 +223,18 @@ curl http://YOUR_MITHRIL_IP:8899 -X POST -H "Content-Type: application/json" -d 
 '
 ```
 
-**Currently supported RPC methods:**
-- `getAccountInfo` - Get account data and lamports
-- `getBankHash` - Get bankhash for a slot (Mithril extension, not standard Solana RPC)
-- `getBlockHeight` - Get current block height
-- `getEpochInfo` - Get current epoch info
-- `getInflationReward` - Get retained inflation rewards for an epoch
-- `getLatestBlockhash` - Get recent blockhash
+**RPC availability**
+
+The [service level](docs/transaction-history.md) controls which methods can
+answer. Account reads, wallet indexes, retained blocks and full transaction
+history have different storage requirements. Use `getHistoryCoverage` to
+check the local window before scanning. See [query limits](docs/rpc-queries.md)
+for batching, admission and recovery behavior.
+
+This node does not run a faucet (`requestAirdrop`) or stream pre-consensus
+gossip votes (`voteSubscribe`). Alpenglow votes do not use that gossip feed.
+The separate subscription listener supports account, program, block, logs,
+root, signature, slot and slot-update subscriptions when configured.
 
 On Alpenglow, `getInflationReward` can publish verified canonical rewards before
 the account checkpoint reaches disk. `confirmed` and `finalized` share that view;
@@ -242,7 +247,13 @@ Credited rewards are readable while other staking partitions are still pending.
 Requests for pending partitions return `-32017` with verified distribution
 progress; pruned history returns `-32001`, and unknown history returns `-32004`.
 
-We're actively expanding RPC method coverage. Upcoming methods include transaction simulation, send transaction, and get leader schedule.
+`getSlot` accepts an optional config object with `commitment` and `minContextSlot`.
+On Alpenglow, `processed` uses the live replay slot; `confirmed` and `finalized`
+use the published finalized slot. If that slot is below `minContextSlot`, the request
+returns error `-32016` with the available slot in `data.contextSlot`.
+
+Additional RPC guides: [rooted stake cache](docs/rooted-stake-rpc-cache.md) and
+[transaction metadata capture](docs/transaction-metadata.md).
 
 ### Current Limitations
 
@@ -313,7 +324,7 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for supported networks and feature gate
 - Consensus verification implementation (landed on this branch: the Alpenglow certificate engine drives fork choice and durable-state promotion).
 - Direct shred replay support (landed on this branch: native turbine is the default Alpenglow block source; classic clusters default to RPC).
 - Achieve multi-epoch runs without bugs (e.g. bankhash mismatches with mainnet)
-- Transaction simulation and transaction sending
+- Transaction simulation and transaction sending (`simulateTransaction`, `simulateTransactions`, and `sendTransaction` with TPU QUIC forwarding and retry tracking).
 - Earlier testing on testnet environments.
 - **Target**: More polished release midway through Q1 2026.
 
@@ -321,7 +332,6 @@ See [COMPATIBILITY.md](COMPATIBILITY.md) for supported networks and feature gate
 - Complete Alpenglow validator mode: add the voting engine (Votor event loop, BLS vote signing, durable vote history), versioned-transaction TPU handling, epoch-transition/reward production, repair serving, and Rotor relay duty on top of the existing fork choice and block producer.
 - Add Agave ledger-tool type features for Mithril
 - gRPC interface support.
-- Expanded RPC feature set.
 - Implementation of 'archival node' features including historical replay compatibility.
 - Ongoing performance improvements and any bug fixes.
 - We welcome community suggestions - please open an issue or join our Discord to discuss ideas!
