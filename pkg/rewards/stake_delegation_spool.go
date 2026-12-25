@@ -15,15 +15,15 @@ import (
 
 // StakeAccountVisitor consumes a delegation during a scan. The pointer is only
 // valid for the call; streams may invoke the visitor concurrently.
-type StakeAccountVisitor = func(solana.PublicKey, *sealevel.Delegation, uint64)
+type StakeAccountVisitor = func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved, accountLamports, dataLen uint64)
 
 // StakeAccountStream must read one coherent parent account view. Capturing a
 // stream does not make a concurrently changing AccountsDB view coherent.
 type StakeAccountStream func(StakeAccountVisitor) (int, error)
 
-// The temporary format retains every Delegation field and the account's separate
-// credits-observed value. It is not an on-disk AccountsDB or snapshot format.
-const stakeDelegationRecordSize = 112
+// This scratch record retains the delegation, credits and account information
+// needed for rent adjustment. It is never persisted in AccountsDB or snapshots.
+const stakeDelegationRecordSize = 128
 
 // StakeDelegationSpool is an immutable, repeatable stake scan. Epoch transitions
 // need the completed history before they can calculate entering-epoch weights,
@@ -55,7 +55,7 @@ func CaptureStakeDelegations(dir string, source StakeAccountStream, visit StakeA
 	writer := bufio.NewWriterSize(file, 256*1024)
 	var mu sync.Mutex
 	var writeErr error
-	_, err = source(func(pk solana.PublicKey, delegation *sealevel.Delegation, credits uint64) {
+	_, err = source(func(pk solana.PublicKey, delegation *sealevel.Delegation, credits, lamports, dataLen uint64) {
 		var record [stakeDelegationRecordSize]byte
 		copy(record[:32], pk[:])
 		copy(record[32:64], delegation.VoterPubkey[:])
@@ -65,6 +65,8 @@ func CaptureStakeDelegations(dir string, source StakeAccountStream, visit StakeA
 		binary.LittleEndian.PutUint64(record[88:96], math.Float64bits(delegation.WarmupCooldownRate))
 		binary.LittleEndian.PutUint64(record[96:104], delegation.CreditsObserved)
 		binary.LittleEndian.PutUint64(record[104:112], credits)
+		binary.LittleEndian.PutUint64(record[112:120], lamports)
+		binary.LittleEndian.PutUint64(record[120:128], dataLen)
 		mu.Lock()
 		if writeErr == nil {
 			_, writeErr = writer.Write(record[:])
@@ -72,7 +74,7 @@ func CaptureStakeDelegations(dir string, source StakeAccountStream, visit StakeA
 		}
 		mu.Unlock()
 		if visit != nil {
-			visit(pk, delegation, credits)
+			visit(pk, delegation, credits, lamports, dataLen)
 		}
 	})
 	if err != nil {
@@ -114,7 +116,8 @@ func (s *StakeDelegationSpool) Stream(visit StakeAccountVisitor) (int, error) {
 			CreditsObserved:    binary.LittleEndian.Uint64(record[96:104]),
 		}
 		copy(delegation.VoterPubkey[:], record[32:64])
-		visit(pk, &delegation, binary.LittleEndian.Uint64(record[104:112]))
+		visit(pk, &delegation, binary.LittleEndian.Uint64(record[104:112]),
+			binary.LittleEndian.Uint64(record[112:120]), binary.LittleEndian.Uint64(record[120:128]))
 	}
 	return s.count, nil
 }

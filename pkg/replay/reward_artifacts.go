@@ -147,7 +147,40 @@ func writeEpochBoundaryCalculatedRewards(logDir string, epoch uint64, slot uint6
 	var stakingCreditsOnlyCount uint64
 	var stakingLamports uint64
 
+	writeStakingRow := func(partition uint64, stakePk, votePk string, rewardLamports, stakeLamports, creditsObs uint64) error {
+		recordType := rewardArtifactRecordTypeReward
+		if rewardLamports == 0 {
+			recordType = rewardArtifactRecordTypeCreditsUpdateOnly
+			stakingCreditsOnlyCount++
+		} else {
+			stakingRewardCount++
+			stakingLamports += rewardLamports
+		}
+		stakingRecordCount++
+
+		return csvw.Write([]string{
+			recordType,
+			rewards.RewardTypeStaking,
+			stakePk,
+			votePk,
+			strconv.FormatUint(rewardLamports, 10),
+			strconv.FormatUint(stakeLamports, 10),
+			strconv.FormatUint(creditsObs, 10),
+			strconv.FormatUint(partition, 10),
+		})
+	}
+
 	for partition := uint64(0); partition < streamResult.NumPartitions; partition++ {
+		if streamResult.Partitions != nil && int(partition) < len(streamResult.Partitions) {
+			for i := range streamResult.Partitions[partition] {
+				rec := &streamResult.Partitions[partition][i]
+				if err := writeStakingRow(partition, rec.StakePubkey.String(), rec.VotePubkey.String(), rec.RewardLamports, rec.StakeLamports, rec.CreditsObserved); err != nil {
+					file.Close()
+					return nil, "", fmt.Errorf("writing staking reward artifact row: %w", err)
+				}
+			}
+			continue
+		}
 		reader, err := rewards.NewPartitionReader(streamResult.SpoolDir, streamResult.SpoolSlot, uint32(partition))
 		if err != nil {
 			file.Close()
@@ -168,26 +201,7 @@ func writeEpochBoundaryCalculatedRewards(logDir string, epoch uint64, slot uint6
 				return nil, "", fmt.Errorf("reading partition %d reward spool: %w", partition, err)
 			}
 
-			recordType := rewardArtifactRecordTypeReward
-			if rec.RewardLamports == 0 {
-				recordType = rewardArtifactRecordTypeCreditsUpdateOnly
-				stakingCreditsOnlyCount++
-			} else {
-				stakingRewardCount++
-				stakingLamports += rec.RewardLamports
-			}
-			stakingRecordCount++
-
-			if err := csvw.Write([]string{
-				recordType,
-				rewards.RewardTypeStaking,
-				rec.StakePubkey.String(),
-				rec.VotePubkey.String(),
-				strconv.FormatUint(rec.RewardLamports, 10),
-				strconv.FormatUint(rec.StakeLamports, 10),
-				strconv.FormatUint(rec.CreditsObserved, 10),
-				strconv.FormatUint(partition, 10),
-			}); err != nil {
+			if err := writeStakingRow(partition, rec.StakePubkey.String(), rec.VotePubkey.String(), rec.RewardLamports, rec.StakeLamports, rec.CreditsObserved); err != nil {
 				reader.Close()
 				file.Close()
 				return nil, "", fmt.Errorf("writing staking reward artifact row: %w", err)
