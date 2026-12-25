@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -266,6 +267,16 @@ func loadRewardAccount(acctsDb *accountsdb.AccountsDb, slot uint64, loader Rewar
 	return acctsDb.GetAccount(slot, pubkey)
 }
 
+// joinRewardWorker ends one reward worker's task. The worker pool recovers a
+// panic by itself and only logs it, so without this the caller would wait,
+// see no failure and accept a distribution with that payment missing.
+func joinRewardWorker(wg *sync.WaitGroup, recordFailure func(error), slot uint64) {
+	if r := recover(); r != nil {
+		recordFailure(fmt.Errorf("reward worker panicked at slot %d: %v\n%s", slot, r, debug.Stack()))
+	}
+	wg.Done()
+}
+
 // VotingRewardDistributionConfig carries the distribution bank's collector
 // rules. SelfCollectorRewards retains reward provenance: a vote account may
 // collect its own commission while being an invalid external collector for a
@@ -313,7 +324,7 @@ func DistributeVotingRewards(acctsDb *accountsdb.AccountsDb, validatorRewards ma
 
 	size := runtime.GOMAXPROCS(0) * 2
 	workerPool, _ := ants.NewPoolWithFunc(size, func(i interface{}) {
-		defer wg.Done()
+		defer joinRewardWorker(&wg, recordFailure, slot)
 
 		r := i.(idxAndRewardNew)
 		reward := r.reward
@@ -416,13 +427,17 @@ type StakeRewardDistributionConfig struct {
 	RewardedEpoch            uint64
 }
 
-func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir string, spoolSlot uint64, partitionIdx uint64, currentSlot uint64, loader RewardAccountLoader, voteCommissions map[solana.PublicKey]uint8, config StakeRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64, uint64, map[solana.PublicKey]uint8) {
+// DistributeStakingRewardsFromSpool pays one partition. A reward is burned only
+// where the protocol burns it (missing account, not a stake, unpayable); a
+// failure to read an account or the spool fails the whole partition, since a
+// payment left out would only show up later as a bank hash mismatch.
+func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir string, spoolSlot uint64, partitionIdx uint64, currentSlot uint64, loader RewardAccountLoader, voteCommissions map[solana.PublicKey]uint8, config StakeRewardDistributionConfig) ([]*accounts.Account, []*accounts.Account, uint64, uint64, map[solana.PublicKey]uint8, error) {
 	reader, err := NewPartitionReader(spoolDir, spoolSlot, uint32(partitionIdx))
 	if err != nil {
-		panic(fmt.Sprintf("unable to open partition %d spool for distribution: %s", partitionIdx, err))
+		return nil, nil, 0, 0, nil, fmt.Errorf("open reward partition %d spool: %w", partitionIdx, err)
 	}
 	if reader == nil {
-		return nil, nil, 0, 0, nil
+		return nil, nil, 0, 0, nil, nil
 	}
 	defer reader.Close()
 
@@ -433,13 +448,13 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 			break
 		}
 		if err != nil {
-			panic(fmt.Sprintf("unable to read partition %d spool record: %s", partitionIdx, err))
+			return nil, nil, 0, 0, nil, fmt.Errorf("read reward partition %d spool: %w", partitionIdx, err)
 		}
 		records = append(records, rec)
 	}
 
 	if len(records) == 0 {
-		return nil, nil, 0, 0, nil
+		return nil, nil, 0, 0, nil, nil
 	}
 
 	var stakeCommissions map[solana.PublicKey]uint8
@@ -458,8 +473,12 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 	var burnedLamports atomic.Uint64
 
 	var wg sync.WaitGroup
-	workerPool, _ := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
-		defer wg.Done()
+	var failure error
+	var failureOnce sync.Once
+	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
+
+	workerPool, err := ants.NewPoolWithFunc(runtime.GOMAXPROCS(0)*8, func(i interface{}) {
+		defer joinRewardWorker(&wg, recordFailure, currentSlot)
 		idx := i.(int)
 		rec := records[idx]
 
@@ -476,8 +495,13 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 				burnedLamports.Add(rec.RewardLamports)
 				return
 			}
-			// Storage/IO error — hard fail, do not burn
-			panic(fmt.Sprintf("spool distribution: GetAccount failed for %s in slot %d: %v", rec.StakePubkey, currentSlot, err))
+			// Storage/IO error: fail the partition, do not burn.
+			recordFailure(fmt.Errorf("load staking reward account %s at slot %d: %w", rec.StakePubkey, currentSlot, err))
+			return
+		}
+		if stakeAcct == nil {
+			recordFailure(fmt.Errorf("nil staking reward account %s at slot %d", rec.StakePubkey, currentSlot))
+			return
 		}
 		// See DistributeVotingRewards: the speculative parent is immutable.
 		stakeAcct = stakeAcct.Clone()
@@ -535,15 +559,25 @@ func DistributeStakingRewardsFromSpool(acctsDb *accountsdb.AccountsDb, spoolDir 
 		accts[idx] = stakeAcct
 		distributedLamports.Add(rec.RewardLamports)
 	})
+	if err != nil {
+		return nil, nil, 0, 0, nil, fmt.Errorf("create reward workers at slot %d: %w", currentSlot, err)
+	}
 
 	for idx := range records {
 		wg.Add(1)
-		workerPool.Invoke(idx)
+		if err := workerPool.Invoke(idx); err != nil {
+			wg.Done()
+			recordFailure(fmt.Errorf("schedule staking reward for %s at slot %d: %w", records[idx].StakePubkey, currentSlot, err))
+			break
+		}
 	}
 	wg.Wait()
 	workerPool.Release()
+	if failure != nil {
+		return nil, nil, 0, 0, nil, failure
+	}
 
-	return accts, parentAccts, distributedLamports.Load(), burnedLamports.Load(), stakeCommissions
+	return accts, parentAccts, distributedLamports.Load(), burnedLamports.Load(), stakeCommissions, nil
 }
 
 func minimumStakeDelegation(slotCtx *sealevel.SlotCtx) uint64 {

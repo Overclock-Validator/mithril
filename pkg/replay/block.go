@@ -1440,7 +1440,10 @@ func setupInitialVoteAcctsAndStakeAccts(acctsDb *accountsdb.AccountsDb, block *b
 	voteAcctStakes := delegationStakes(totals)
 
 	// Load vote accounts from AccountsDB into vote cache
-	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); err != nil {
+	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); errors.Is(err, errVoteAccountRead) {
+		mlog.Log.Errorf("FATAL: %v", err)
+		os.Exit(1)
+	} else if err != nil {
 		mlog.Log.Warnf("vote cache rebuild had errors: %v", err)
 	}
 

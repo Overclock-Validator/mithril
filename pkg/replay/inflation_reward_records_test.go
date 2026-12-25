@@ -268,11 +268,12 @@ func TestInflationRewardRecordsUseCalculationTimeCommission(t *testing.T) {
 			stakeState.Stake.Stake.Delegation.VoterPubkey = solana.PublicKey{84}
 			currentStake := stakeAccount.Clone()
 			require.NoError(t, sealevel.MarshalStakeStakeInto(&stakeState, currentStake.Data))
-			staking, stakeParents, stakingAmount, burned, stakeCommissions := rewards.DistributeStakingRewardsFromSpool(
+			staking, stakeParents, stakingAmount, burned, stakeCommissions, err := rewards.DistributeStakingRewardsFromSpool(
 				db, calculated.SpoolDir, slot, 0, slot+1, func(key solana.PublicKey) (*accounts.Account, error) {
 					require.Equal(t, stake, key)
 					return currentStake, nil
 				}, calculated.VoteCommissions, rewards.StakeRewardDistributionConfig{})
+			require.NoError(t, err)
 			require.Zero(t, burned)
 			wantStakingAmount, wantRecords := uint64(1_000)-tc.wantVotingRewards, 2
 			if tc.disabledInflation {

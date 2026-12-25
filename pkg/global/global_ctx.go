@@ -4,11 +4,13 @@ package global
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -789,6 +791,9 @@ func StreamStakeAccounts(
 	var unmarshalErrors atomic.Int64
 	var statusNotStake atomic.Int64
 	var notStakeAcct atomic.Int64
+	var failure error
+	var failureOnce sync.Once
+	recordFailure := func(err error) { failureOnce.Do(func() { failure = err }) }
 	var wg sync.WaitGroup
 
 	totalEntries := len(stakeEntries)
@@ -797,15 +802,26 @@ func StreamStakeAccounts(
 	const maxBatchSize = 2000
 	workerPool, err := ants.NewPoolWithFunc(runtime.NumCPU()*2, func(i interface{}) {
 		defer wg.Done()
+		// The pool only logs a panic, which would drop the rest of this batch.
+		defer func() {
+			if r := recover(); r != nil {
+				recordFailure(fmt.Errorf("stake account scan panicked at slot %d: %v\n%s", slot, r, debug.Stack()))
+			}
+		}()
 
 		batch := i.([]accountsdb.StakeIndexEntry)
 
 		for _, entry := range batch {
 			// Read stake account from AccountsDB
 			stakeAcct, err := acctsDb.GetAccount(slot, entry.Pubkey)
-			if err != nil {
+			if errors.Is(err, accountsdb.ErrNoAccount) {
 				getAccountErrors.Add(1)
 				continue // Account not found or closed
+			}
+			if err != nil {
+				// The epoch's stakes must not silently miss an account.
+				recordFailure(fmt.Errorf("reading stake account %s at slot %d: %w", entry.Pubkey, slot, err))
+				return
 			}
 
 			if stakeAcct.Owner != a.StakeProgramAddr || stakeAcct.Lamports == 0 {
@@ -860,6 +876,9 @@ func StreamStakeAccounts(
 
 	if invokeErr != nil {
 		return 0, invokeErr
+	}
+	if failure != nil {
+		return 0, failure
 	}
 
 	// Log diagnostic counters for debugging stake account streaming

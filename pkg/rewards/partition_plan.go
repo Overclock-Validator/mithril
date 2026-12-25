@@ -84,8 +84,7 @@ func (p *PartitionedRewardPlan) Distribute(db *accountsdb.AccountsDb, index, slo
 	if stat.Size() != p.fileSizes[index] {
 		return nil, nil, 0, 0, nil, fmt.Errorf("reward partition %d spool changed after calculation", index)
 	}
-	updated, parents, paid, burned, commissions := DistributeStakingRewardsFromSpool(db, p.spoolDir, p.spoolSlot, index, slot, loader, p.commissions, config)
-	return updated, parents, paid, burned, commissions, nil
+	return DistributeStakingRewardsFromSpool(db, p.spoolDir, p.spoolSlot, index, slot, loader, p.commissions, config)
 }
 
 // Retire is valid only after a completion bank is durable: no retained fork

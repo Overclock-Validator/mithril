@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -194,6 +195,10 @@ func rebuildVoteCacheFromAccountsDBWithMetadata(
 	return metadata, err
 }
 
+// errVoteAccountRead marks a vote account that may exist but could not be read.
+// Unlike a closed one, it must not be left out of an epoch's stakes.
+var errVoteAccountRead = errors.New("cannot read vote account")
+
 func rebuildVoteCacheFromAccountsDB(
 	acctsDb *accountsdb.AccountsDb,
 	slot uint64,
@@ -238,6 +243,9 @@ func rebuildVoteCacheFromAccountsDB(
 	var firstError error
 	var firstErrorOnce sync.Once
 
+	var readFailure error
+	var readFailureOnce sync.Once
+
 	// Create worker pool
 	var wg sync.WaitGroup
 	pool, err := ants.NewPoolWithFunc(maxConcurrency, func(i interface{}) {
@@ -250,6 +258,12 @@ func rebuildVoteCacheFromAccountsDB(
 
 		// Read vote account from AccountsDB
 		voteAcct, err := acctsDb.GetAccount(slot, item.pk)
+		if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
+			readFailureOnce.Do(func() {
+				readFailure = fmt.Errorf("%w: %s at slot %d: %w", errVoteAccountRead, item.pk, slot, err)
+			})
+			return
+		}
 		if err != nil {
 			global.DeleteVoteCacheItem(item.pk)
 			missingCount.Add(1)
@@ -364,6 +378,9 @@ func rebuildVoteCacheFromAccountsDB(
 
 	// Wait for all workers to complete
 	wg.Wait()
+	if readFailure != nil {
+		return readFailure
+	}
 
 	duration := time.Since(startTime)
 
