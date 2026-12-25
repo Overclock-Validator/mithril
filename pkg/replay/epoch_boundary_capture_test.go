@@ -57,7 +57,7 @@ func TestCapturedAGEpoch35BoundaryMatchesClusterSchedule(t *testing.T) {
 	db := capturedEpochBoundaryDB(t, fixture.BoundarySlot, fixture.Delegations)
 	f := features.NewFeaturesDefault()
 	f.EnableFeature(features.ReduceStakeWarmupCooldown, fixture.EpochSchedule.FirstSlotInEpoch(fixture.NewRateActivationEpoch))
-	got := scanStakesForEpochBoundary(replayEpochBoundary(db), fixture.BoundarySlot, fixture.OutgoingEpoch,
+	got := scanStakesForEpochBoundary(db, fixture.BoundarySlot, fixture.OutgoingEpoch,
 		fixture.EnteringEpoch, &fixture.History, &fixture.EpochSchedule, f)
 
 	votes := make(map[solana.PublicKey]*sealevel.VoteStateVersions, len(fixture.VoteAccounts))

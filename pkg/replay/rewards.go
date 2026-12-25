@@ -2,11 +2,13 @@ package replay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -15,7 +17,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/features"
-	"github.com/Overclock-Validator/mithril/pkg/fees"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
@@ -434,6 +435,93 @@ func epochRewardAccountLoader(acctsDb *accountsdb.AccountsDb, slot uint64, paren
 	}
 }
 
+// boundaryRewardRent resolves the distribution bank's Rent. The feature scan
+// runs before reward calculation but its writes are staged on the block later.
+// Without a child update the same loader reads the selected parent's bank or
+// durable state on restart, never another fork's global sysvar cache.
+func (ctx *ReplayCtx) boundaryRewardRent(slot uint64, staged []*accounts.Account, explicit *sealevel.SysvarRent, loader rewards.RewardAccountLoader) (sealevel.SysvarRent, error) {
+	if !slices.ContainsFunc(staged, func(acct *accounts.Account) bool {
+		return acct != nil && acct.Key == sealevel.SysvarRentAddr
+	}) {
+		if explicit != nil {
+			return *explicit, nil
+		}
+		if activation := ctx.activatedRent; activation != nil && activation.slot == slot {
+			return activation.rent, nil
+		}
+	}
+	acct, err := loader(sealevel.SysvarRentAddr)
+	if err != nil {
+		return sealevel.SysvarRent{}, fmt.Errorf("load boundary Rent at slot %d: %w", slot, err)
+	}
+	if acct == nil {
+		return sealevel.SysvarRent{}, fmt.Errorf("missing boundary Rent at slot %d", slot)
+	}
+	var rent sealevel.SysvarRent
+	if err := rent.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)); err != nil {
+		return sealevel.SysvarRent{}, fmt.Errorf("decode boundary Rent at slot %d: %w", slot, err)
+	}
+	return rent, nil
+}
+
+// epochRewardAccountBatchLoader resolves a partition's stake keys in a single
+// batched read over the same staged + parent-overlay view as epochRewardAccountLoader.
+func epochRewardAccountBatchLoader(acctsDb *accountsdb.AccountsDb, slot uint64, parentCtx *sealevel.SlotCtx, staged []*accounts.Account) rewards.RewardAccountBatchLoader {
+	stagedByKey := make(map[solana.PublicKey]*accounts.Account, len(staged))
+	for _, acct := range staged {
+		if acct != nil {
+			stagedByKey[acct.Key] = acct
+		}
+	}
+	var batchSrc interface {
+		GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+	}
+	if parentCtx != nil && parentCtx.UnrootedRead != nil {
+		if s, ok := parentCtx.UnrootedRead.(interface {
+			GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+		}); ok {
+			batchSrc = s
+		}
+	}
+	if batchSrc == nil && (parentCtx == nil || parentCtx.UnrootedRead == nil) && acctsDb != nil && acctsDb.Index != nil {
+		batchSrc = acctsDb
+	}
+	if batchSrc == nil {
+		return nil
+	}
+	readSlot := slot
+	if parentCtx != nil {
+		readSlot = parentCtx.Slot
+	}
+	return func(keys []solana.PublicKey) ([]*accounts.Account, error) {
+		out := make([]*accounts.Account, len(keys))
+		var missKeys []solana.PublicKey
+		var missIdx []int
+		for i, pk := range keys {
+			if acct := stagedByKey[pk]; acct != nil {
+				out[i] = acct.Clone()
+				continue
+			}
+			missKeys = append(missKeys, pk)
+			missIdx = append(missIdx, i)
+		}
+		if len(missKeys) == 0 {
+			return out, nil
+		}
+		loaded, err := batchSrc.GetAccountsBatchShared(context.Background(), readSlot, missKeys)
+		if err != nil {
+			return nil, err
+		}
+		if len(loaded) != len(missKeys) {
+			return nil, fmt.Errorf("batch reward account load returned %d accounts for %d keys", len(loaded), len(missKeys))
+		}
+		for j, acct := range loaded {
+			out[missIdx[j]] = acct
+		}
+		return out, nil
+	}
+}
+
 // capitalizingEpochRewards mirrors Bank::begin_partitioned_rewards' return
 // value: commissions paid now plus all calculated staker rewards paid by the
 // upcoming partitions. EpochInflationAccountState uses that full eventual
@@ -477,6 +565,21 @@ func newEpochRewardsForDistribution(block *block.Block, totalRewards uint64, res
 }
 
 func beginPartitionedEpochRewardsDistribution(bank *epochBoundaryBank, slotCtx *sealevel.SlotCtx, stakeHistory *sealevel.SysvarStakeHistory, epochCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, block *block.Block, f *features.Features, epoch uint64, slot uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, mode rewards.RewardCalculationMode, stagedEpochAccts []*accounts.Account, stakeSources ...rewards.StakeAccountStream) (*rewards.PartitionedRewardDistributionInfo, []*accounts.Account, []*accounts.Account, uint64) {
+	return beginPartitionedEpochRewardsDistributionCore(
+		bank, slotCtx, stakeHistory, epochCtx, epochSchedule,
+		block, f, epoch, slot, rpcc, dbgOpts, mode, stagedEpochAccts, nil, stakeSources...,
+	)
+}
+
+func beginPartitionedEpochRewardsDistributionFromShards(bank *epochBoundaryBank, slotCtx *sealevel.SlotCtx, stakeHistory *sealevel.SysvarStakeHistory, epochCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, block *block.Block, f *features.Features, epoch uint64, slot uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, mode rewards.RewardCalculationMode, stagedEpochAccts []*accounts.Account, shards [][]rewards.StakeDelegationRecord) (*rewards.PartitionedRewardDistributionInfo, []*accounts.Account, []*accounts.Account, uint64) {
+	mode.InMemory = true
+	return beginPartitionedEpochRewardsDistributionCore(
+		bank, slotCtx, stakeHistory, epochCtx, epochSchedule,
+		block, f, epoch, slot, rpcc, dbgOpts, mode, stagedEpochAccts, shards,
+	)
+}
+
+func beginPartitionedEpochRewardsDistributionCore(bank *epochBoundaryBank, slotCtx *sealevel.SlotCtx, stakeHistory *sealevel.SysvarStakeHistory, epochCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, block *block.Block, f *features.Features, epoch uint64, slot uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions, mode rewards.RewardCalculationMode, stagedEpochAccts []*accounts.Account, shards [][]rewards.StakeDelegationRecord, stakeSources ...rewards.StakeAccountStream) (*rewards.PartitionedRewardDistributionInfo, []*accounts.Account, []*accounts.Account, uint64) {
 	partitionedRewardsInfo := rewards.DeterminePartitionedStakingRewardsInfo(epochSchedule, &epochCtx.Inflation, epochCtx.Capitalization, epoch, epoch-1, slot, epochCtx.SlotsPerYear, f)
 	totalRewards, err := partitionedRewardsBudget(
 		slotCtx, epochSchedule, f, epoch-1, partitionedRewardsInfo.TotalStakingRewards,
@@ -484,13 +587,18 @@ func beginPartitionedEpochRewardsDistribution(bank *epochBoundaryBank, slotCtx *
 	if err != nil {
 		panic(err)
 	}
-	// Keep the distribution descriptor and PointValue/EpochRewards sysvar on
-	// the same recorded ceiling.  The calculated stake and voting payouts may
-	// be smaller, but they must never redefine the epoch's original budget.
-	partitionedRewardsInfo.TotalStakingRewards = totalRewards
+	acctsDb := bank.db
+	rewardLoader := epochRewardAccountLoader(acctsDb, slot, slotCtx, stagedEpochAccts)
+	var rent sealevel.SysvarRent
+	if f.IsActive(features.CustomCommissionCollector) || f.IsActive(features.RelaxPostExecMinBalanceCheck) {
+		rent, err = epochCtx.boundaryRewardRent(slot, stagedEpochAccts, mode.BoundaryRent, rewardLoader)
+		if err != nil {
+			panic(err)
+		}
+		mode.BoundaryRent = &rent
+	}
 
 	newWarmupCooldownRateEpoch := newWarmupCooldownRateEpoch(epochSchedule, f)
-	acctsDb := bank.db
 	voteCacheSnapshot := bank.votes()
 	if f.IsActive(features.ValidatorAdmissionTicket) {
 		admitted := bank.stakes(epochSchedule.LeaderScheduleEpoch(block.Slot))
@@ -503,9 +611,17 @@ func beginPartitionedEpochRewardsDistribution(bank *epochBoundaryBank, slotCtx *
 
 	mode.EpochStakes = bank.epochStakesSnapshot
 	pointValue := rewards.PointValue{Rewards: totalRewards, Points: wide.Uint128{}}
-	streamResult, streamErr := rewards.CalculateRewardsStreaming(
-		acctsDb, slot, stakeHistory, newWarmupCooldownRateEpoch,
-		voteCacheSnapshot, pointValue, epoch-1, slotCtx.Blockhash, slotCtx, f, epochSchedule, mode, stakeSources...)
+	var streamResult *rewards.StreamingRewardsResult
+	var streamErr error
+	if shards != nil {
+		streamResult, streamErr = rewards.CalculateRewardsFromShards(
+			acctsDb, slot, stakeHistory, newWarmupCooldownRateEpoch,
+			voteCacheSnapshot, pointValue, epoch-1, slotCtx.Blockhash, slotCtx, f, epochSchedule, mode, shards)
+	} else {
+		streamResult, streamErr = rewards.CalculateRewardsStreaming(
+			acctsDb, slot, stakeHistory, newWarmupCooldownRateEpoch,
+			voteCacheSnapshot, pointValue, epoch-1, slotCtx.Blockhash, slotCtx, f, epochSchedule, mode, stakeSources...)
+	}
 	if streamErr != nil {
 		panic(fmt.Sprintf("streaming rewards calculation failed: %s", streamErr))
 	}
@@ -517,34 +633,33 @@ func beginPartitionedEpochRewardsDistribution(bank *epochBoundaryBank, slotCtx *
 		panic("streaming rewards calculation returned zero partitions")
 	}
 
+	// Use the calculator's PointValue for both the descriptor and sysvar.
+	// Only a Tower epoch with no points drops the original reward ceiling.
+	partitionedRewardsInfo.TotalStakingRewards = streamResult.RewardBudget
 	partitionedRewardsInfo.SpoolDir = streamResult.SpoolDir
 	partitionedRewardsInfo.SpoolSlot = streamResult.SpoolSlot
 	partitionedRewardsInfo.VoteCommissions = streamResult.VoteCommissions
 	partitionedRewardsInfo.NumRewardPartitionsRemaining = streamResult.NumPartitions
-	// Pinned Agave's calculate_validator_rewards returns None when there are
-	// no points, and unwrap_or_default supplies a zero PointValue (including
-	// rewards). Later Alpenglow profiles retain a recorded inflation ceiling.
-	if genesisV1AlpenglowMetadata([]*features.Features{f}) && streamResult.TotalPoints.Eq(wide.Uint128{}) {
-		totalRewards = 0
-		partitionedRewardsInfo.TotalStakingRewards = 0
-	}
 
 	maybeDumpEpochCalculatedRewards(dbgOpts, epoch, slot, streamResult)
 	maybeDumpEpochVotingRewardDiff(dbgOpts, rpcc, block, epoch, slot, streamResult.ValidatorRewards)
 
-	newEpochRewards, err := newEpochRewardsForDistribution(block, totalRewards, streamResult)
+	newEpochRewards, err := newEpochRewardsForDistribution(block, streamResult.RewardBudget, streamResult)
 	if err != nil {
 		panic(fmt.Errorf("initialize epoch rewards for epoch %d at slot %d (rewarded epoch %d): %w", epoch, slot, epoch-1, err))
 	}
-	rewardLoader := epochRewardAccountLoader(acctsDb, slot, slotCtx, stagedEpochAccts)
 	updatedAccts, parentUpdatedAccts, voteRewardsDistributed := rewards.DistributeVotingRewards(acctsDb, streamResult.ValidatorRewards, slot, rewardLoader,
-		rewards.VotingRewardDistributionConfig{Features: f, Rent: fees.RentForSlot(slotCtx), VoteAccounts: voteCacheSnapshot, SelfCollectorRewards: streamResult.SelfCollectorRewards})
+		rewards.VotingRewardDistributionConfig{Features: f, Rent: rent, VoteAccounts: voteCacheSnapshot, SelfCollectorRewards: streamResult.SelfCollectorRewards})
 	capitalizingVotingRewards := capitalizingVotingRewardDeposits(updatedAccts, parentUpdatedAccts, voteRewardsDistributed)
 	if err := replaceInflationRewardRecords(block, updatedAccts, parentUpdatedAccts, rpc.RewardTypeVoting, streamResult.VoteCommissions); err != nil {
 		panic(err)
 	}
 
-	partitionedRewardsInfo.Plan, err = rewards.NewPartitionedRewardPlan(streamResult.SpoolDir, streamResult.SpoolSlot, newEpochRewards, streamResult.VoteCommissions)
+	if mode.InMemory {
+		partitionedRewardsInfo.Plan, err = rewards.NewInMemoryPartitionedRewardPlan(streamResult.Partitions, newEpochRewards, streamResult.VoteCommissions)
+	} else {
+		partitionedRewardsInfo.Plan, err = rewards.NewPartitionedRewardPlan(streamResult.SpoolDir, streamResult.SpoolSlot, newEpochRewards, streamResult.VoteCommissions)
+	}
 	if err != nil {
 		panic(fmt.Sprintf("create partitioned reward plan: %s", err))
 	}
@@ -586,7 +701,8 @@ func distributePartitionedEpochRewardsForSlot(acctsDb *accountsdb.AccountsDb, pa
 			panic(fmt.Sprintf("create reward plan: %s", err))
 		}
 	}
-	result, err := distributeBankRewardPartition(acctsDb, loader, info.Plan, epochCtx.CurrentFeatures, currentSlot, currentBlockHeight, currentEpoch)
+	batchLoader := epochRewardAccountBatchLoader(acctsDb, currentSlot, parentCtx, stagedEpochAccts)
+	result, err := distributeBankRewardPartitionWithBatch(acctsDb, loader, batchLoader, info.Plan, epochCtx.CurrentFeatures, currentSlot, currentBlockHeight, currentEpoch)
 	if err != nil {
 		panic(err)
 	}

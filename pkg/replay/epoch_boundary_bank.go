@@ -1,6 +1,8 @@
 package replay
 
 import (
+	"context"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"sync"
@@ -9,6 +11,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/global"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/rewards"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
@@ -23,8 +26,15 @@ import (
 // accepted, so it reads the parent's state and keeps every change to itself.
 type epochBoundaryBank struct {
 	db *accountsdb.AccountsDb
-	// reader resolves the parent bank's accounts.
+	// ctx ends the transition's scans early.
+	ctx context.Context
+	// reader resolves the parent bank's accounts. tail is the part of them
+	// that AccountsDB does not have yet, nil when it has them all.
 	reader sealevel.AccountReader
+	tail   *unrootedTail
+	// stakesCache holds the parent's stake accounts. Without one, the
+	// transition scans them.
+	stakesCache *StakesCache
 	// private holds the leader's changes; nil for ordered replay.
 	private *privateEpochState
 }
@@ -39,19 +49,29 @@ type privateEpochState struct {
 // replayEpochBoundary is ordered replay's boundary: accounts come from
 // AccountsDB, and changes go to the process-wide caches.
 func replayEpochBoundary(db *accountsdb.AccountsDb) *epochBoundaryBank {
-	return &epochBoundaryBank{db: db, reader: db}
+	return &epochBoundaryBank{db: db, ctx: context.Background(), reader: db}
+}
+
+// readThrough makes the parent's accounts the tail's, for a parent that is not
+// in AccountsDB yet.
+func (e *epochBoundaryBank) readThrough(tail *unrootedTail) {
+	e.reader, e.tail = tail, tail
 }
 
 // leaderEpochBoundary reads the replay tip's caches and changes none of them.
 // The caller must check afterwards that replay has not moved on meanwhile.
-func leaderEpochBoundary(db *accountsdb.AccountsDb, reader sealevel.AccountReader) *epochBoundaryBank {
+func leaderEpochBoundary(ctx context.Context, db *accountsdb.AccountsDb, reader *leaderBoundaryReader) *epochBoundaryBank {
 	votes := global.VoteCacheSnapshot()
 	if votes == nil {
 		votes = make(map[solana.PublicKey]*sealevel.VoteStateVersions)
 	}
-	return &epochBoundaryBank{db: db, reader: reader, private: &privateEpochState{
+	bank := &epochBoundaryBank{db: db, ctx: ctx, reader: reader, private: &privateEpochState{
 		votes: votes, epochStakes: epochstakes.NewEpochStakesCache(),
 	}}
+	if tail, ok := reader.reader.(*unrootedTail); ok {
+		bank.tail, bank.stakesCache = tail, tail.stakesCache
+	}
+	return bank
 }
 
 func (e *epochBoundaryBank) GetAccount(slot uint64, pubkey solana.PublicKey) (*accounts.Account, error) {
@@ -63,8 +83,51 @@ func (e *epochBoundaryBank) scratchDir() string {
 	return filepath.Join(e.db.AcctsDir, "..")
 }
 
-func (e *epochBoundaryBank) streamStakes(slot uint64, visit rewards.StakeAccountVisitor) (int, error) {
-	return global.StreamStakeAccountsFrom(e.scratchDir(), e.reader, slot, visit)
+// accountsBatch returns the account of every key, with nil or an empty account
+// where there is none. It returns nil when they cannot be read together: the
+// caller then reads one at a time, which reports each failure.
+func (e *epochBoundaryBank) accountsBatch(slot uint64, keys []solana.PublicKey) []*accounts.Account {
+	reader, ok := e.reader.(interface {
+		GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+	})
+	if !ok || e.db == nil || e.db.Index == nil || len(keys) == 0 {
+		return nil
+	}
+	batch, err := reader.GetAccountsBatchShared(e.ctx, slot, keys)
+	if err != nil || len(batch) != len(keys) {
+		return nil
+	}
+	return batch
+}
+
+// stakeShards returns the parent's delegated stake accounts, and whether they
+// came from the stakes cache rather than a scan.
+func (e *epochBoundaryBank) stakeShards(slot uint64) ([][]rewards.StakeDelegationRecord, bool, error) {
+	if e.stakesCache != nil {
+		err := e.stakesCache.waitHydrated(e.ctx)
+		if err == nil {
+			var shards [][]rewards.StakeDelegationRecord
+			if shards, err = e.stakesCache.SnapshotShards(slot); err == nil {
+				return shards, true, nil
+			}
+		}
+		if e.ctx.Err() != nil {
+			return nil, false, e.ctx.Err()
+		}
+		mlog.Log.Warnf("epoch boundary: stakes cache unavailable (%v), falling back to a scan of the stake accounts", err)
+	}
+	shards, err := e.scanStakeShards(slot)
+	return shards, false, err
+}
+
+func (e *epochBoundaryBank) scanStakeShards(slot uint64) ([][]rewards.StakeDelegationRecord, error) {
+	if e.db == nil {
+		return nil, fmt.Errorf("no AccountsDB to scan for stake accounts")
+	}
+	if e.tail == nil {
+		return collectStakeShards(e.ctx, e.db, nil, slot)
+	}
+	return collectStakeShards(e.ctx, e.db, e.tail.overlay, slot)
 }
 
 func (e *epochBoundaryBank) epochStakesSnapshot(epoch uint64) (epochstakes.Snapshot, bool) {

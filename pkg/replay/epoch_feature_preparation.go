@@ -43,6 +43,7 @@ func prepareEpochBoundaryFeatureScan(ctx *ReplayCtx, parentCapitalization, paren
 		return fmt.Errorf("decode epoch feature parent %d Rent: %w", parentSlot, err)
 	}
 	ctx.Capitalization = parentCapitalization
+	ctx.activatedRent = nil
 	bank.setRent(&rent, rentAccount)
 	return nil
 }

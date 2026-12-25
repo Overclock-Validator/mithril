@@ -171,7 +171,7 @@ func TestStreamingVotingRewardsRetainsMixedCollectorProvenance(t *testing.T) {
 				visit(solana.PublicKey{byte(100 + i)}, &sealevel.Delegation{
 					VoterPubkey: vote, StakeLamports: 100, ActivationEpoch: math.MaxUint64,
 					DeactivationEpoch: math.MaxUint64,
-				}, 0)
+				}, 0, 3_000_100, 200)
 			}
 			return 2, nil
 		})

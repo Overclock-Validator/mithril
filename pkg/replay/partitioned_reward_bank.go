@@ -37,6 +37,10 @@ func RewardPlanForDistribution(info *rewards.PartitionedRewardDistributionInfo) 
 // reads are selected-parent reads, all writes are owned return values, and the
 // immutable plan can be reused for sibling banks and abandoned leader attempts.
 func distributeBankRewardPartition(db *accountsdb.AccountsDb, loader rewards.RewardAccountLoader, plan *rewards.PartitionedRewardPlan, f *features.Features, slot, height, epoch uint64) (*bankRewardDistribution, error) {
+	return distributeBankRewardPartitionWithBatch(db, loader, nil, plan, f, slot, height, epoch)
+}
+
+func distributeBankRewardPartitionWithBatch(db *accountsdb.AccountsDb, loader rewards.RewardAccountLoader, batchLoader rewards.RewardAccountBatchLoader, plan *rewards.PartitionedRewardPlan, f *features.Features, slot, height, epoch uint64) (*bankRewardDistribution, error) {
 	acct, err := loader(sealevel.SysvarEpochRewardsAddr)
 	if err != nil {
 		return nil, fmt.Errorf("load bank EpochRewards: %w", err)
@@ -63,7 +67,10 @@ func distributeBankRewardPartition(db *accountsdb.AccountsDb, loader rewards.Rew
 	if index >= sysvar.NumPartitions {
 		return nil, fmt.Errorf("active bank EpochRewards partition %d beyond %d partitions", index, sysvar.NumPartitions)
 	}
-	config := rewards.StakeRewardDistributionConfig{RewardedEpoch: safemath.SaturatingSubU64(epoch, 1)}
+	config := rewards.StakeRewardDistributionConfig{
+		RewardedEpoch: safemath.SaturatingSubU64(epoch, 1),
+		BatchLoader:   batchLoader,
+	}
 	if f != nil && f.IsActive(features.RelaxPostExecMinBalanceCheck) {
 		rent, err := loader(sealevel.SysvarRentAddr)
 		if err != nil || rent == nil {
@@ -120,7 +127,8 @@ func PrepareLeaderEpochRewards(slotCtx *sealevel.SlotCtx, block *b.Block, plan *
 	if !present || !sysvar.Active {
 		return nil, nil
 	}
-	result, err := distributeBankRewardPartition(slotCtx.AccountsDb, slotCtx.GetAccountFromAccountsDb, plan, slotCtx.Features, block.Slot, block.BlockHeight, block.Epoch)
+	batchLoader := epochRewardAccountBatchLoader(slotCtx.AccountsDb, block.Slot, slotCtx, nil)
+	result, err := distributeBankRewardPartitionWithBatch(slotCtx.AccountsDb, slotCtx.GetAccountFromAccountsDb, batchLoader, plan, slotCtx.Features, block.Slot, block.BlockHeight, block.Epoch)
 	if err != nil {
 		return nil, fmt.Errorf("prepare leader epoch rewards: %w", err)
 	}

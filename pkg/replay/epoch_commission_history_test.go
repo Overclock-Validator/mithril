@@ -94,7 +94,7 @@ func TestEpochBoundaryDelayedCommissionForReactivatedStake(t *testing.T) {
 			boundary := func(epoch uint64) *BoundaryStakeScanResult {
 				t.Helper()
 				slot := epoch * slotsPerEpoch
-				scan := scanStakesForEpochBoundary(replayEpochBoundary(db), slot-1, epoch-1, epoch, &history, schedule, f)
+				scan := scanStakesForEpochBoundary(db, slot-1, epoch-1, epoch, &history, schedule, f)
 				b := &block.Block{Slot: slot}
 				updateEpochStakesAndRefreshVoteCache(epoch+1, b, replayEpochBoundary(db), slot-1, scan, f, schedule)
 				// Retained zero-effective-stake metadata must not change any

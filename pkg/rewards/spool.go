@@ -106,8 +106,9 @@ func (p *PartitionedSpoolWriters) WriteRecord(rec *SpoolRecord) error {
 		if err != nil {
 			return fmt.Errorf("creating partition %d spool file: %w", partition, err)
 		}
-		// 1MB buffer for efficient sequential writes
-		w = &partitionWriter{file: f, bufw: bufio.NewWriterSize(f, 1<<20)}
+		// 64 KiB buffer per partition keeps aggregate write-buffer memory bounded
+		// (~20-40 MiB across 330-660 mainnet partitions instead of 330-660 MiB).
+		w = &partitionWriter{file: f, bufw: bufio.NewWriterSize(f, 64<<10)}
 		p.writers[partition] = w
 	}
 
@@ -121,7 +122,10 @@ func (p *PartitionedSpoolWriters) WriteRecord(rec *SpoolRecord) error {
 	return nil
 }
 
-// Close flushes buffers, syncs, and closes all partition files.
+// Close flushes buffers and closes all partition files.
+// NOTE: No Sync() — partition spools are ephemeral in-process scratch files;
+// durable promotion is held below the boundary slot (rewardsHoldBelowSlot)
+// until distribution completes, so crash recovery always re-runs the boundary.
 // Returns the first error encountered.
 func (p *PartitionedSpoolWriters) Close() error {
 	p.mu.Lock()
@@ -137,10 +141,6 @@ func (p *PartitionedSpoolWriters) Close() error {
 		// Flush buffer first
 		if err := w.bufw.Flush(); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("flushing partition %d: %w", partition, err)
-		}
-		// Sync to disk
-		if err := w.file.Sync(); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("syncing partition %d: %w", partition, err)
 		}
 		// Close file
 		if err := w.file.Close(); err != nil && firstErr == nil {
@@ -216,18 +216,6 @@ func CleanupPartitionedSpoolFiles(baseDir string, slot uint64, numPartitions uin
 		path := partitionFilePath(baseDir, slot, uint32(p))
 		os.Remove(path) // Ignore errors - file may not exist
 	}
-}
-
-// A restart may re-execute an uncheckpointed boundary. Writers create only
-// nonempty partitions, so remove this attempt's old files before calculating a
-// replacement; otherwise an empty partition could consume stale rewards.
-func resetPartitionedSpoolFiles(baseDir string, slot, numPartitions uint64) error {
-	for p := uint64(0); p < numPartitions; p++ {
-		if err := os.Remove(partitionFilePath(baseDir, slot, uint32(p))); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("reset reward partition %d at slot %d: %w", p, slot, err)
-		}
-	}
-	return nil
 }
 
 // TempSpoolWriter writes reward records to a single temp file (no partition separation).

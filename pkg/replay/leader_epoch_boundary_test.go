@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -170,10 +171,13 @@ func newLeaderBoundaryFixture(t *testing.T, pending ...features.FeatureGate) *le
 }
 
 // replayTransition crosses the boundary the way ordered replay does.
-func (fx *leaderBoundaryFixture) replayTransition(t *testing.T, reader sealevel.AccountReader) (*b.Block, *ReplayCtx) {
+func (fx *leaderBoundaryFixture) replayTransition(t *testing.T) (*b.Block, *ReplayCtx) {
 	t.Helper()
 	bank := replayEpochBoundary(fx.db)
-	bank.reader = reader
+	if tail, ok := fx.parent.UnrootedRead.(*unrootedTail); ok {
+		bank.readThrough(tail)
+		bank.stakesCache = tail.stakesCache
+	}
 	schedule, _ := fx.parent.BankSysvars.EpochSchedule()
 	parentCtx, err := leaderBoundaryParentCtx(fx.db, bank, fx.parent, boundaryTestEpoch)
 	require.NoError(t, err)
@@ -206,26 +210,51 @@ func (fx *leaderBoundaryFixture) rewardPlans(t *testing.T) int {
 	return count
 }
 
+// The parent's last changes are in AccountsDB or still in memory, and the stake
+// accounts come from the stakes cache or a scan. None of it may change the
+// epoch's first block, or make the leader's differ from replay's.
 func TestLeaderEpochBoundaryMatchesReplay(t *testing.T) {
-	for _, unrooted := range []bool{false, true} {
-		name := "durable parent"
-		if unrooted {
-			name = "unrooted parent"
-		}
-		t.Run(name, func(t *testing.T) {
+	oldVerify := verifyEpochStakesCache
+	verifyEpochStakesCache = true // replay also compares the cache with a scan
+	t.Cleanup(func() { verifyEpochStakesCache = oldVerify })
+
+	var want *b.Block
+	for _, tc := range []struct {
+		name          string
+		folded, cache bool
+	}{
+		{"folded parent, scan", true, false},
+		{"folded parent, stakes cache", true, true},
+		{"unfolded parent, scan", false, false},
+		{"unfolded parent, stakes cache", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fx := newLeaderBoundaryFixture(t, features.SetLamportsPerByteTo1322)
-			if unrooted {
-				// The parent changed one stake and created another, and
-				// neither is in AccountsDB yet.
-				tail := newUnrootedTail(fx.db, fx.db, 512, 64, fx.dir)
-				changed, created := solana.PublicKey{0xa0, 1}, solana.PublicKey{0xa1, 1}
-				tail.Add(boundaryTestParent, []*accounts.Account{
-					boundaryStakeAccount(t, changed, fx.votes[0], 90_000_000_000),
-					boundaryStakeAccount(t, created, fx.votes[1], 80_000_000_000),
-				}, make([]byte, 32))
-				global.EnqueuePendingStakePubkey(boundaryTestParent, created)
-				fx.parent.UnrootedRead = tail
+			tail := newUnrootedTail(fx.db, fx.db, 512, 64, fx.dir)
+			if tc.cache {
+				tail.initStakesCache(context.Background(), fx.db)
+				t.Cleanup(tail.closeStakesCache)
+				require.NoError(t, tail.stakesCache.WaitHydrated())
 			}
+			created := solana.PublicKey{0xa1, 1}
+			changes := []*accounts.Account{
+				boundaryStakeAccount(t, solana.PublicKey{0xa0, 1}, fx.votes[0], 90_000_000_000),
+				boundaryStakeAccount(t, created, fx.votes[1], 80_000_000_000),
+				{Key: solana.PublicKey{0xa0, 2}, Owner: addresses.SystemProgramAddr},
+				{Key: solana.PublicKey{0xa0, 3}, Owner: solana.PublicKey{0x77}, Lamports: 5},
+			}
+			global.EnqueuePendingStakePubkey(boundaryTestParent, created)
+			tail.recordStakeChange(&sealevel.SlotCtx{Slot: boundaryTestParent}, changes)
+			if tc.folded {
+				_, err := global.FlushPendingStakePubkeys(fx.dir)
+				require.NoError(t, err)
+				seedDurableAccounts(t, fx.db, changes, boundaryTestParent)
+				tail.stakesCache.CommitThrough(boundaryTestParent)
+			} else {
+				tail.Add(boundaryTestParent, changes, make([]byte, 32))
+			}
+			fx.parent.UnrootedRead = tail
+
 			votes := global.VoteCacheSnapshot()
 			epochs := global.GetAllCachedEpochs()
 			cache := sealevel.SysvarCache
@@ -241,7 +270,7 @@ func TestLeaderEpochBoundaryMatchesReplay(t *testing.T) {
 			require.Equal(t, runtime, *fx.parent.Runtime)
 			require.Zero(t, fx.rewardPlans(t), "the leader's reward plan must be deleted")
 
-			block, _ := fx.replayTransition(t, fx.parent.UnrootedRead)
+			block, _ := fx.replayTransition(t)
 			require.True(t, global.HasEpochStakes(boundaryTestEpoch+2), "replay publishes the next epoch's stakes")
 			require.NotEmpty(t, block.Rewards)
 			require.True(t, leader.features.IsActive(features.SetLamportsPerByteTo1322))
@@ -250,11 +279,31 @@ func TestLeaderEpochBoundaryMatchesReplay(t *testing.T) {
 			require.Equal(t, block.TotalEpochStake, leader.totalStake)
 			require.ElementsMatch(t, block.Rewards, leader.receipt.records)
 			require.NoError(t, leader.receipt.validate(block))
-			if unrooted {
-				require.Greater(t, leader.stakes[fx.votes[1]], uint64(80_000_000_000), "the uncommitted stake must count")
+			require.Greater(t, leader.stakes[fx.votes[1]], uint64(80_000_000_000), "the parent's new stake must count")
+
+			if want == nil {
+				want = block
+				return
 			}
+			require.Equal(t, want.EpochStakesPerVoteAcct, block.EpochStakesPerVoteAcct)
+			require.ElementsMatch(t, want.Rewards, block.Rewards)
+			require.ElementsMatch(t, want.EpochUpdatedAccts, block.EpochUpdatedAccts)
+			require.ElementsMatch(t, want.ParentEpochUpdatedAccts, block.ParentEpochUpdatedAccts)
 		})
 	}
+}
+
+// A leader starts while the stakes cache still loads, and gives up its slot
+// before the load ends.
+func TestLeaderEpochBoundaryStopsWaitingForStakesCache(t *testing.T) {
+	fx := newLeaderBoundaryFixture(t)
+	tail := newUnrootedTail(fx.db, fx.db, 512, 64, fx.dir)
+	tail.stakesCache = newStakesCache() // never hydrated
+	fx.parent.UnrootedRead = tail
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := PrepareLeaderEpochBoundary(ctx, fx.db, fx.parent, boundaryTestSlot)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestLeaderEpochBoundaryReceiptIgnoresOrderAndCatchesChanges(t *testing.T) {

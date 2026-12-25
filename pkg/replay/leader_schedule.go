@@ -241,18 +241,38 @@ func rebuildVoteCacheFromAccountsDB(
 	var firstError error
 	var firstErrorOnce sync.Once
 
+	type voteItem struct {
+		pk        solana.PublicKey
+		stake     uint64
+		preloaded *accounts.Account
+	}
+	items := make([]voteItem, 0, nonZeroAccounts)
+	keys := make([]solana.PublicKey, 0, nonZeroAccounts)
+	for pk, stake := range voteAcctStakes {
+		if stake == 0 {
+			continue // Skip zero-stake accounts
+		}
+		items = append(items, voteItem{pk: pk, stake: stake})
+		keys = append(keys, pk)
+	}
+	for i, preloaded := range bank.accountsBatch(slot, keys) {
+		items[i].preloaded = preloaded
+	}
+
 	// Create worker pool
 	var wg sync.WaitGroup
 	pool, err := ants.NewPoolWithFunc(maxConcurrency, func(i interface{}) {
 		defer wg.Done()
 
-		item := i.(struct {
-			pk    solana.PublicKey
-			stake uint64
-		})
+		item := i.(voteItem)
 
-		// Read vote account from AccountsDB
-		voteAcct, err := bank.GetAccount(slot, item.pk)
+		// Prefer the batch-preloaded live account; fall back to GetAccount for
+		// missing/placeholder records to preserve exact error classification.
+		voteAcct := item.preloaded
+		var err error
+		if voteAcct == nil || (voteAcct.Lamports == 0 && voteAcct.Owner == addresses.SystemProgramAddr && len(voteAcct.Data) == 0) {
+			voteAcct, err = bank.GetAccount(slot, item.pk)
+		}
 		if err != nil {
 			bank.deleteVote(item.pk)
 			missingCount.Add(1)
@@ -350,15 +370,8 @@ func rebuildVoteCacheFromAccountsDB(
 	defer pool.Release()
 
 	// Submit all vote accounts to the pool
-	for pk, stake := range voteAcctStakes {
-		if stake == 0 {
-			continue // Skip zero-stake accounts
-		}
+	for _, item := range items {
 		wg.Add(1)
-		item := struct {
-			pk    solana.PublicKey
-			stake uint64
-		}{pk: pk, stake: stake}
 		if err := pool.Invoke(item); err != nil {
 			wg.Done()
 			return fmt.Errorf("failed to submit work to pool: %w", err)

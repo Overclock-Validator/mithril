@@ -115,13 +115,35 @@ func (sh *SysvarStakeHistory) MustUnmarshalWithDecoder(decoder *bin.Decoder) {
 	}
 }
 
-// Get returns the epoch's entry, or nil. The entry belongs to the history; do
-// not change it. Epoch boundaries call this for every stake account, so it must
-// not copy the entries it passes over: each copy is a heap allocation.
 func (sh *SysvarStakeHistory) Get(epoch uint64) *StakeHistoryEntry {
-	for i := range *sh {
-		if (*sh)[i].Epoch == epoch {
-			return &(*sh)[i].Entry
+	entries := *sh
+	n := len(entries)
+	if n == 0 {
+		return nil
+	}
+	first := entries[0].Epoch
+	if epoch > first {
+		return nil
+	}
+	// O(1) fast path for the canonical contiguous descending Solana layout.
+	if idx := first - epoch; idx < uint64(n) && entries[idx].Epoch == epoch {
+		return &entries[idx].Entry
+	}
+	if epoch < entries[n-1].Epoch {
+		return nil
+	}
+	// Descending binary search for gapped histories (matches Agave's StakeHistory::get).
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		e := entries[mid].Epoch
+		if e == epoch {
+			return &entries[mid].Entry
+		}
+		if e > epoch {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
 	return nil

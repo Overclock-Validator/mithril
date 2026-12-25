@@ -1,10 +1,10 @@
 package global
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -142,12 +142,13 @@ func TestStakeScanBesideFlushMissesNothing(t *testing.T) {
 		}
 		flushed <- nil
 	}()
+	db := &accountsdb.AccountsDb{AcctsDir: filepath.Join(dir, "accounts")}
 	for scans := 0; ; scans++ {
-		reader := &recordingStakeReader{seen: make(map[solana.PublicKey]int)}
-		_, err := StreamStakeAccountsFrom(dir, reader, total, func(solana.PublicKey, *sealevel.Delegation, uint64) {})
+		looked := &recordingUnfoldedAccounts{seen: make(map[solana.PublicKey]int)}
+		_, err := StreamStakeAccountsFrom(context.Background(), db, looked, total, func(solana.PublicKey, *sealevel.Delegation, uint64, uint64, uint64) {})
 		require.NoError(t, err)
-		require.Len(t, reader.seen, total, "scan %d", scans)
-		for k, n := range reader.seen {
+		require.Len(t, looked.seen, total, "scan %d", scans)
+		for k, n := range looked.seen {
 			require.Equal(t, 1, n, "scan %d read %s more than once", scans, k)
 		}
 		select {
@@ -160,14 +161,10 @@ func TestStakeScanBesideFlushMissesNothing(t *testing.T) {
 	}
 }
 
-type recordingStakeReader struct {
-	mu   sync.Mutex
-	seen map[solana.PublicKey]int
-}
+type recordingUnfoldedAccounts struct{ seen map[solana.PublicKey]int }
 
-func (r *recordingStakeReader) GetAccount(_ uint64, key solana.PublicKey) (*accounts.Account, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.seen[key]++
-	return nil, accountsdb.ErrNoAccount
+func (r *recordingUnfoldedAccounts) LookupBatch(keys []solana.PublicKey, _ []*accounts.Account) {
+	for _, key := range keys {
+		r.seen[key]++
+	}
 }

@@ -189,7 +189,7 @@ func (s *GenesisReplay) prepareEpoch(ctx context.Context, block *b.Block, schedu
 	s.runtime.CurrentFeatures = s.seed.features.Clone() // no automatic profile upgrades
 	previousEpoch := schedule.GetEpoch(s.height)
 	if block.Epoch != previousEpoch {
-		global.InvalidateStakePubkeyIndexCache()
+		global.ResetStakePubkeyIndexCache()
 		// This adapter owns its schedules. Keep the shared transition from publishing
 		// a process-wide schedule that could replace another ingress's schedule.
 		managed := global.ManageLeaderSchedule()

@@ -47,7 +47,7 @@ func TestEpochBoundaryStakesCompletesHistoryBeforeWarmupAndCooldown(t *testing.T
 			history := sealevel.SysvarStakeHistory{{Epoch: oldEpoch - 1, Entry: sealevel.StakeHistoryEntry{Effective: 2_000}}}
 			parentHistory := append(sealevel.SysvarStakeHistory(nil), history...)
 
-			got := scanStakesForEpochBoundary(replayEpochBoundary(db), parentSlot, oldEpoch, newEpoch, &history, schedule, f)
+			got := scanStakesForEpochBoundary(db, parentSlot, oldEpoch, newEpoch, &history, schedule, f)
 
 			// The completed epoch had 2,000 effective lamports, 1,000 warming
 			// and 1,000 cooling. Each transition gets its share of the epoch's
@@ -82,7 +82,7 @@ func TestEpochBoundaryStakesUsesEnteredEpochAcrossScheduleOffsets(t *testing.T) 
 			schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: slotsPerEpoch, LeaderScheduleSlotOffset: offset}
 			newEpoch := schedule.GetEpoch(boundarySlot)
 			history := sealevel.SysvarStakeHistory{{Epoch: newEpoch - 2, Entry: sealevel.StakeHistoryEntry{Effective: 2_000}}}
-			got := scanStakesForEpochBoundary(replayEpochBoundary(db), boundarySlot-1, newEpoch-1, newEpoch, &history, schedule, features.NewFeaturesDefault())
+			got := scanStakesForEpochBoundary(db, boundarySlot-1, newEpoch-1, newEpoch, &history, schedule, features.NewFeaturesDefault())
 
 			// This is the epoch-34 stake distribution even when saved for a
 			// leader schedule in epoch 35 or 36. Stake activated in epoch 34
@@ -227,7 +227,7 @@ func TestEpochBoundaryRebuildsCompleteButStaleCandidateStakes(t *testing.T) {
 			}
 
 			history := sealevel.SysvarStakeHistory{}
-			scan := scanStakesForEpochBoundary(replayEpochBoundary(db), slot-1, newEpoch-1, newEpoch, &history, schedule, f)
+			scan := scanStakesForEpochBoundary(db, slot-1, newEpoch-1, newEpoch, &history, schedule, f)
 			require.Equal(t, correctedStake, scan.TotalEffectiveStake)
 			b := &block.Block{Slot: slot, Epoch: newEpoch}
 			updateEpochStakesAndRefreshVoteCache(cacheEpoch, b, replayEpochBoundary(db), slot-1, scan, f, schedule)

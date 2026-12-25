@@ -2426,6 +2426,7 @@ func ReplayBlocks(
 			applyFoldOutcome(promoter.drain())
 		}
 		promoter.stop()
+		unrootedTailState.closeStakesCache()
 	}()
 	if mithrilState.IsGenesisLive() {
 		identity := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // genesis: both zero
@@ -2434,7 +2435,7 @@ func ReplayBlocks(
 			identity.AlpenglowChainedMerkleRoot, identity.HasAlpenglowChainedMerkleRoot = resumeState.ParentAlpenglowChainedMerkleRoot, resumeState.HasParentAlpenglowChainedMerkleRoot
 		}
 		fork := captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots)
-		lastSlotCtx, err = openStartParentBank(acctsDb, resumeState, mithrilState, epochSchedule, unrootedTailState, fork, replayCtx)
+		lastSlotCtx, err = openStartParentBank(ctx, acctsDb, resumeState, mithrilState, epochSchedule, unrootedTailState, fork, replayCtx)
 		if err != nil {
 			result.Error = fmt.Errorf("open start bank: %w", err)
 			return result
@@ -3762,6 +3763,7 @@ func ReplayBlocks(
 		}
 		if initialBlockConfigured && unrootedTailState != nil {
 			unrootedTailState.initStakeTotals(acctsDb, configuredStakeTotals)
+			unrootedTailState.initStakesCache(ctx, acctsDb)
 			initialForkState := captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots)
 			if err := seedInitialRootAnchor(unrootedTailState, acctsDb, block, resumeState, mithrilState, initialForkState); err != nil {
 				result.Error = fmt.Errorf("seed initial fork parent: %w", err)
@@ -3808,6 +3810,9 @@ func ReplayBlocks(
 				unrootedBoundary = nil
 			}
 			boundaryBank := replayEpochBoundary(acctsDb)
+			if unrootedTailState != nil {
+				boundaryBank.stakesCache = unrootedTailState.stakesCache
+			}
 			parentDurable := true
 			if err := requireDurableEpochBoundaryParent(block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot); err != nil {
 				if lastSlotCtx == nil {
@@ -3819,7 +3824,7 @@ func ReplayBlocks(
 				// arrive in a later block's footer, so waiting for it could
 				// wait forever. Read the parent through the unrooted tail.
 				parentDurable = false
-				boundaryBank.reader = unrootedTailState
+				boundaryBank.readThrough(unrootedTailState)
 				mlog.Log.Infof("epoch boundary at slot %d: parent %d is not final yet (durable through %d); reading it from memory", block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot)
 			} else {
 				mlog.Log.FileOnlyf("epoch boundary: settled rooted parent %d into AccountsDB before epoch-wide scans", boundaryParentSlot)

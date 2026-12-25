@@ -2,15 +2,18 @@ package replay
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/features"
@@ -31,6 +34,10 @@ type ReplayCtx struct {
 	SlotsPerYear      float64
 	EpochAcctsHash    []byte
 	HasEpochAcctsHash bool
+
+	// Newly activated Rent is used for rewards before feature writes are
+	// appended to the block. Each feature scan replaces this pending update.
+	activatedRent *rentActivation
 }
 
 // requireDurableEpochBoundaryParent protects the AccountsDB-wide epoch scans
@@ -153,16 +160,16 @@ type BoundaryStakeScanResult struct {
 // uses that history to calculate effective stakes in newEpoch. The future
 // leader-schedule epoch is only the key under which that distribution is saved.
 // A compact temporary stream avoids rereading AccountsDB for the second pass.
-func scanStakesForEpochBoundary(bank *epochBoundaryBank, slot uint64, targetEpoch uint64, newEpoch uint64, stakeHistory *sealevel.SysvarStakeHistory, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features) *BoundaryStakeScanResult {
-	result, spool := captureStakesForEpochBoundary(bank, slot, targetEpoch, newEpoch, stakeHistory, epochSchedule, f)
+func scanStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, targetEpoch uint64, newEpoch uint64, stakeHistory *sealevel.SysvarStakeHistory, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features) *BoundaryStakeScanResult {
+	result, spool := captureStakesForEpochBoundary(acctsDb, slot, targetEpoch, newEpoch, stakeHistory, epochSchedule, f)
 	defer spool.Close()
 	return result
 }
 
 // captureStakesForEpochBoundary returns the immutable parent delegation stream
 // as well, so reward points can reuse it. The caller owns the scratch file.
-func captureStakesForEpochBoundary(bank *epochBoundaryBank, slot uint64, targetEpoch uint64, newEpoch uint64, stakeHistory *sealevel.SysvarStakeHistory, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features) (*BoundaryStakeScanResult, *rewards.StakeDelegationSpool) {
-	newRateActivationEpoch := newWarmupCooldownRateEpoch(epochSchedule, f)
+func captureStakesForEpochBoundary(acctsDb *accountsdb.AccountsDb, slot uint64, targetEpoch uint64, newEpoch uint64, stakeHistory *sealevel.SysvarStakeHistory, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features) (*BoundaryStakeScanResult, *rewards.StakeDelegationSpool) {
+	activation := sealevel.NewStakeActivationParams(f, newWarmupCooldownRateEpoch(epochSchedule, f))
 
 	// Stake history accumulators (atomic — high contention from worker pool)
 	var shEffective atomic.Uint64
@@ -178,14 +185,14 @@ func captureStakesForEpochBoundary(bank *epochBoundaryBank, slot uint64, targetE
 	var rewardEpochEffectiveStakesMu sync.Mutex
 	var totalEffectiveStake atomic.Uint64
 
-	spool, err := rewards.CaptureStakeDelegations(bank.scratchDir(),
+	spool, err := rewards.CaptureStakeDelegations(filepath.Join(acctsDb.AcctsDir, ".."),
 		func(visit rewards.StakeAccountVisitor) (int, error) {
-			return bank.streamStakes(slot, visit)
+			return global.StreamStakeAccountsWithMeta(context.Background(), acctsDb, slot, visit)
 		},
-		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs uint64) {
+		func(_ solana.PublicKey, delegation *sealevel.Delegation, _, _, _ uint64) {
 			// --- Stake history accumulation ---
 			if delegation.StakeLamports > 0 {
-				entry := delegation.StakeActivatingAndDeactivating(targetEpoch, stakeHistory, newRateActivationEpoch)
+				entry := activation.Status(delegation, targetEpoch, stakeHistory)
 				shEffective.Add(entry.Effective)
 				shActivating.Add(entry.Activating)
 				shDeactivating.Add(entry.Deactivating)
@@ -224,8 +231,8 @@ func captureStakesForEpochBoundary(bank *epochBoundaryBank, slot uint64, targetE
 	})
 
 	_, err = spool.Stream(
-		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs uint64) {
-			effectiveStake := delegation.Stake(newEpoch, &newStakeHistory, newRateActivationEpoch)
+		func(_ solana.PublicKey, delegation *sealevel.Delegation, _, _, _ uint64) {
+			effectiveStake := activation.Status(delegation, newEpoch, &newStakeHistory).Effective
 			if effectiveStake > 0 {
 				effectiveStakesMu.Lock()
 				effectiveStakes[delegation.VoterPubkey] += effectiveStake
@@ -281,12 +288,9 @@ func updateStakeHistorySysvar(bank *epochBoundaryBank, block *block.Block, prevS
 	return &stakeHistory
 }
 
-func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool, prevSlotCtx *sealevel.SlotCtx, replayCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features, block *block.Block, epoch uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions) *rewards.PartitionedRewardDistributionInfo {
-	// No pre-scan index flush: StreamStakeAccounts merges the RAM-pending
-	// stake entries (slots not yet folded) with the file-backed index, so the
-	// scan is complete without durably writing entries for slots a fork
-	// switch could still unwind. Entries reach the file only at fold time.
+var stakeIndexCompacting atomic.Bool
 
+func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool, prevSlotCtx *sealevel.SlotCtx, replayCtx *ReplayCtx, epochSchedule *sealevel.SysvarEpochSchedule, f *features.Features, block *block.Block, epoch uint64, rpcc *rpcclient.RpcClient, dbgOpts *DebugOptions) *rewards.PartitionedRewardDistributionInfo {
 	// Load stake history (used by both scan and rewards)
 	var stakeHistory sealevel.SysvarStakeHistory
 	stakeHistoryAcct, err := prevSlotCtx.GetAccount(sealevel.SysvarStakeHistoryAddr)
@@ -305,8 +309,25 @@ func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool
 
 	// Complete the old epoch's history before calculating the new epoch's stakes.
 	t0 := time.Now()
-	scanResult, stakeSpool := captureStakesForEpochBoundary(bank, prevSlotCtx.Slot, epoch, newEpoch, &stakeHistory, epochSchedule, f)
-	defer stakeSpool.Close()
+	shards, cached, err := bank.stakeShards(prevSlotCtx.Slot)
+	if err != nil {
+		panic(fmt.Sprintf("error scanning stake accounts at epoch boundary: %s", err))
+	}
+	scanResult := scanStakesFromShards(shards, epoch, newEpoch, &stakeHistory, epochSchedule, f)
+	if cached && bank.private == nil && verifyEpochStakesCache {
+		dbShards, dbErr := bank.scanStakeShards(prevSlotCtx.Slot)
+		if dbErr != nil {
+			panic(fmt.Sprintf("stakes cache verification DB scan failed: %s", dbErr))
+		}
+		if err := verifyStakeRecords(shards, dbShards); err != nil {
+			panic(fmt.Sprintf("FATAL: StakesCache records differ from the parent's accounts at slot %d: %v", block.Slot, err))
+		}
+		dbResult := scanStakesFromShards(dbShards, epoch, newEpoch, &stakeHistory, epochSchedule, f)
+		if diff := diffBoundaryStakeScanResult(scanResult, dbResult); diff != "" {
+			panic(fmt.Sprintf("FATAL: StakesCache diverged from the parent's accounts at epoch %d->%d slot %d: %s", epoch, newEpoch, block.Slot, diff))
+		}
+		mlog.Log.Infof("stakes cache: shadow-verified identical to the account scan at epoch %d->%d slot %d", epoch, newEpoch, block.Slot)
+	}
 	t1 := time.Now()
 
 	updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch, block, bank, prevSlotCtx.Slot, scanResult, f, epochSchedule)
@@ -371,9 +392,9 @@ func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool
 
 		var updated, parents []*accounts.Account
 		var epochRewardsCapitalizationIncrease uint64
-		partitionedRewardsInfo, updated, parents, epochRewardsCapitalizationIncrease = beginPartitionedEpochRewardsDistribution(
+		partitionedRewardsInfo, updated, parents, epochRewardsCapitalizationIncrease = beginPartitionedEpochRewardsDistributionFromShards(
 			bank, prevSlotCtx, &stakeHistory, replayCtx, epochSchedule,
-			block, f, newEpoch, block.Slot, rpcc, dbgOpts, mode, block.EpochUpdatedAccts, stakeSpool.Stream,
+			block, f, newEpoch, block.Slot, rpcc, dbgOpts, mode, block.EpochUpdatedAccts, shards,
 		)
 		block.EpochUpdatedAccts = append(block.EpochUpdatedAccts, updated...)
 		block.ParentEpochUpdatedAccts = append(block.ParentEpochUpdatedAccts, parents...)
@@ -400,21 +421,25 @@ func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool
 	updateStakeHistorySysvar(bank, block, prevSlotCtx, epoch, scanResult)
 	t5 := time.Now()
 
-	// Compact stake index at epoch boundary — removes duplicates from appends
-	// (rewrites from the file-backed cache only; RAM-pending entries for
-	// unfolded slots are untouched and flush at their own fold).
-	if bank.private == nil {
-		if err := global.CompactStakePubkeyIndex(bank.scratchDir()); err != nil {
-			mlog.Log.Errorf("failed to compact stake pubkey index: %v", err)
-		}
-	}
-
 	if bank.private != nil {
 		return partitionedRewardsInfo
 	}
-	mlog.Log.Infof("Timing: scan=%.1fs epochStakes=%.1fs leaderSched=%.1fs rewards=%.1fs stakeHistory=%.1fs total=%.1fs",
+	// Compact stake index asynchronously off the epoch-boundary critical path.
+	// CompactStakePubkeyIndex writes via atomic tmp+rename, leaving RAM-pending
+	// unfolded entries untouched.
+	if bank.db.AcctsDir != "" && global.NeedsStakePubkeyIndexCompaction() && stakeIndexCompacting.CompareAndSwap(false, true) {
+		indexDir := bank.scratchDir()
+		go func() {
+			defer stakeIndexCompacting.Store(false)
+			if err := global.CompactStakePubkeyIndex(indexDir); err != nil {
+				mlog.Log.Errorf("failed to compact stake pubkey index: %v", err)
+			}
+		}()
+	}
+
+	mlog.Log.Infof("Timing: scan=%.3fs epochStakes=%.3fs leaderSched=%.3fs rewards=%.3fs stakeHistory=%.3fs total=%.3fs (stakesCache=%t)",
 		t1.Sub(t0).Seconds(), t2.Sub(t1).Seconds(), t3.Sub(t2).Seconds(),
-		t4.Sub(t3).Seconds(), t5.Sub(t4).Seconds(), t5.Sub(t0).Seconds())
+		t4.Sub(t3).Seconds(), t5.Sub(t4).Seconds(), t5.Sub(t0).Seconds(), cached)
 	mlog.Log.Infof("=======================")
 
 	return partitionedRewardsInfo
@@ -422,14 +447,14 @@ func handleEpochTransition(bank *epochBoundaryBank, partitionedEpochRewards bool
 
 // updateEpochStakesAndRefreshVoteCache applies pre-computed vote/effective stake data
 // from the boundary scan to refresh the vote cache and store epoch stakes.
-func updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch uint64, b *block.Block, bank *epochBoundaryBank, slot uint64, scanResult *BoundaryStakeScanResult, f *features.Features, epochSchedule *sealevel.SysvarEpochSchedule) {
+func updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch uint64, b *block.Block, bank *epochBoundaryBank, parentSlot uint64, scanResult *BoundaryStakeScanResult, f *features.Features, epochSchedule *sealevel.SysvarEpochSchedule) {
 	// A failed boundary can persist this candidate generation before the bank
 	// is accepted. Rebuild it from the already-completed durable-parent scan:
 	// populated cache metadata does not establish that its weights are correct.
 	// Historical generations are untouched; this is only the generation selected
 	// by the boundary being executed.
 	cachedEpochStakes, hasEpochStakes := bank.epochStakesSnapshot(leaderScheduleEpoch)
-	voteMetadata, rebuildErr := rebuildVoteCacheFromAccountsDBWithMetadata(bank, slot, scanResult.VoteAcctStakes, 0)
+	voteMetadata, rebuildErr := rebuildVoteCacheFromAccountsDBWithMetadata(bank, parentSlot, scanResult.VoteAcctStakes, 0)
 	if rebuildErr != nil {
 		mlog.Log.Errorf("failed to rebuild vote cache at epoch boundary: %v", rebuildErr)
 	}
@@ -440,13 +465,15 @@ func updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch uint64, b *block.B
 	// epoch-stakes boundary rather than only in certificate verification.
 	voteCache := bank.votes()
 	effectiveStakes := scanResult.EffectiveStakes
-	totalEffectiveStake := scanResult.TotalEffectiveStake
+	var totalEffectiveStake uint64
 	if vatActive {
-		minimumBalance, err := minimumVoteAccountBalanceForVAT(bank.rent(), f, epochSchedule, slot)
+		// Vote balances come from the parent. Admission and the VAT burn both
+		// use the child bank's slot parameters, including across skipped slots.
+		minimumBalance, err := minimumVoteAccountBalanceForVAT(bank.rent(), f, epochSchedule, b.Slot)
 		if err != nil {
 			panic(err)
 		}
-		effectiveStakes, totalEffectiveStake = filterEpochStakesForVAT(effectiveStakes, voteCache, voteMetadata, minimumBalance)
+		effectiveStakes, _ = filterEpochStakesForVAT(effectiveStakes, voteCache, voteMetadata, minimumBalance)
 		mlog.Log.FileOnlyf("VAT epoch stakes: admitted=%d/%d minimum_vote_balance=%d", len(effectiveStakes), len(scanResult.EffectiveStakes), minimumBalance)
 	}
 	epochStakes := make(map[solana.PublicKey]uint64, len(effectiveStakes))
@@ -472,7 +499,11 @@ func updateEpochStakesAndRefreshVoteCache(leaderScheduleEpoch uint64, b *block.B
 				executable = 1
 			}
 			if hasEffectiveStake {
+				// The epoch-stake syscall exposes the sum of the published
+				// vote weights. Delegations to missing voters still count in
+				// stake history, but have no corresponding vote weight.
 				epochStakes[votePk] = stake
+				totalEffectiveStake += stake
 			}
 			collector := voteAcct.BlockRevenueCollector()
 			commission := voteAcct.InflationRewardsCommissionBps()

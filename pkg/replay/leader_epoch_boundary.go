@@ -66,6 +66,18 @@ func (r *leaderBoundaryReader) GetAccount(slot uint64, pubkey solana.PublicKey) 
 	return acct, err
 }
 
+// GetAccountsBatchShared fails when the parent cannot read in batches. The
+// caller then uses GetAccount, which records why.
+func (r *leaderBoundaryReader) GetAccountsBatchShared(_ context.Context, slot uint64, keys []solana.PublicKey) ([]*accounts.Account, error) {
+	batch, ok := r.reader.(interface {
+		GetAccountsBatchShared(context.Context, uint64, []solana.PublicKey) ([]*accounts.Account, error)
+	})
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return batch.GetAccountsBatchShared(r.ctx, slot, keys)
+}
+
 // PrepareLeaderEpochBoundary computes the epoch transition for a block at slot
 // on parent, with the code ordered replay uses. It changes no shared state:
 // replay computes the transition again when the block reaches it, and adopts
@@ -108,7 +120,7 @@ func PrepareLeaderEpochBoundary(ctx context.Context, db *accountsdb.AccountsDb, 
 	}()
 
 	started := time.Now()
-	bank := leaderEpochBoundary(db, reader)
+	bank := leaderEpochBoundary(ctx, db, reader)
 	if err := refuseProgramMigrations(bank, slot); err != nil {
 		return nil, err
 	}

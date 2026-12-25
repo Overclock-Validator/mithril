@@ -121,9 +121,16 @@ func applyAlpenglowBoundaryVAT(
 	keys := sortedPubkeys(admitted)
 	updated := make([]*accounts.Account, 0, len(keys)+1)
 	parents := make([]*accounts.Account, 0, len(keys)+1)
+	preloaded := bank.accountsBatch(readSlot, keys)
 	var totalVAT uint64
-	for _, key := range keys {
-		parent, err := bank.GetAccount(readSlot, key)
+	for i, key := range keys {
+		var parent *accounts.Account
+		var err error
+		if preloaded != nil && preloaded[i] != nil && preloaded[i].Lamports > 0 {
+			parent = preloaded[i]
+		} else {
+			parent, err = bank.GetAccount(readSlot, key)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("load VAT vote account %s: %w", key, err)
 		}

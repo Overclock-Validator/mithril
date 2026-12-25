@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"fmt"
 	"sync/atomic"
 
@@ -66,7 +67,7 @@ func (g *GenesisReplayBootstrap) voteTimestamps() map[solana.PublicKey]sealevel.
 //
 // It returns nil while epoch rewards are being paid out: the first block's own
 // setup decides whether such a start is possible.
-func openStartParentBank(acctsDb *accountsdb.AccountsDb, resume *ResumeState, persisted *state.MithrilState, schedule *sealevel.SysvarEpochSchedule, tail *unrootedTail, fork *replayForkState, ctx *ReplayCtx) (*sealevel.SlotCtx, error) {
+func openStartParentBank(ctx context.Context, acctsDb *accountsdb.AccountsDb, resume *ResumeState, persisted *state.MithrilState, schedule *sealevel.SysvarEpochSchedule, tail *unrootedTail, fork *replayForkState, runtime *ReplayCtx) (*sealevel.SlotCtx, error) {
 	genesis := startingGenesisParent(resume, persisted)
 	first := &b.Block{}
 	if resume != nil {
@@ -88,6 +89,8 @@ func openStartParentBank(acctsDb *accountsdb.AccountsDb, resume *ResumeState, pe
 		}
 	}
 	tail.initStakeTotals(acctsDb, configuredStakeTotals)
+	// Before the bank is published: a leader reads the cache from the tail.
+	tail.initStakesCache(ctx, acctsDb)
 	if err := seedInitialRootAnchor(tail, acctsDb, first, resume, persisted, fork); err != nil {
 		return nil, err
 	}
