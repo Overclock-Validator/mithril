@@ -1,6 +1,8 @@
 package accountsdb
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,11 +111,22 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) er
 			continue
 		}
 		path := filepath.Join(db.AcctsDir, name)
+		dataName := strings.TrimSuffix(name, segManifestRewoundSuffix)
 		m, rerr := ReadSegmentManifest(path)
-		if rerr != nil || m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
+		if rerr != nil {
+			// Only undone folds are parked, and the index is already back at the
+			// boundary: all that is lost is which bank hashes this one wrote.
+			slot, _, ok := parseDataFileName(dataName)
+			if !ok || slot <= throughSlot {
+				continue
+			}
+			mlog.Log.Warnf("accountsdb: rewind finalize: parked manifest %s is unreadable (%v); removing every bank hash above slot %d", name, rerr, throughSlot)
+			if err := db.deleteBankhashesAbove(throughSlot); err != nil {
+				return err
+			}
+		} else if m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
 			continue // keep anything at/below the boundary
-		}
-		if err := db.deleteUndoneBankhashes(throughSlot, m); err != nil {
+		} else if err := db.deleteUndoneBankhashes(throughSlot, m); err != nil {
 			return err // still parked, so the next attempt finds it
 		}
 		if !madeDir {
@@ -122,7 +135,6 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) er
 			}
 			madeDir = true
 		}
-		dataName := SegmentDataName(m.ThroughSlot, m.FileId)
 		for src, dst := range map[string]string{
 			filepath.Join(db.AcctsDir, dataName): filepath.Join(rewoundDir, dataName),
 			path:                                 filepath.Join(rewoundDir, name),
@@ -163,6 +175,29 @@ func (db *AccountsDb) deleteUndoneBankhashes(throughSlot uint64, undone ...*Segm
 	}
 	if err := batch.Commit(pebble.Sync); err != nil {
 		return fmt.Errorf("accountsdb: rewind: delete undone bank hashes: %w", err)
+	}
+	return nil
+}
+
+// deleteBankhashesAbove removes every bank hash above throughSlot. It reads
+// the whole store: keys are little-endian, so slots are not in order.
+func (db *AccountsDb) deleteBankhashesAbove(throughSlot uint64) error {
+	iter, err := db.BankHashStore.NewIter(nil)
+	if err != nil {
+		return fmt.Errorf("accountsdb: rewind: read bank hashes: %w", err)
+	}
+	batch := db.BankHashStore.NewBatch()
+	defer batch.Close()
+	for ok := iter.First(); ok && err == nil; ok = iter.Next() {
+		if key := iter.Key(); len(key) == 8 && binary.LittleEndian.Uint64(key) > throughSlot {
+			err = batch.Delete(key, nil)
+		}
+	}
+	if err = errors.Join(err, iter.Error(), iter.Close()); err == nil && !batch.Empty() {
+		err = batch.Commit(pebble.Sync)
+	}
+	if err != nil {
+		return fmt.Errorf("accountsdb: rewind: delete bank hashes above slot %d: %w", throughSlot, err)
 	}
 	return nil
 }

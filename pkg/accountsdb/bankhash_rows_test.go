@@ -3,6 +3,7 @@ package accountsdb
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -163,4 +164,42 @@ func TestRecoveryReportsUnwritableBankhashStore(t *testing.T) {
 	db.BankHashStore = store
 	_, err = db.RecoverFoldState()
 	require.ErrorIs(t, err, pebble.ErrReadOnly)
+}
+
+// A parked manifest that cannot be read still ends the interrupted rewind: the
+// rows it wrote are gone, the store no longer reports a rewind in progress and
+// compaction works again.
+func TestRewindFinishesPastADamagedParkedManifest(t *testing.T) {
+	db, dir := newFoldTestDb(t)
+	r1 := commitTestBatch(t, db, 110, foldAcct(1, 100, []byte("v1")))
+	r2 := commitTestBatch(t, db, 120, foldAcct(1, 111, []byte("v2")))
+	parked := segmentManifestPath(db.AcctsDir, r2.ThroughSlot, r2.FileId) + ".rewound"
+	data, err := os.ReadFile(strings.TrimSuffix(parked, ".rewound"))
+	require.NoError(t, err)
+	data[len(data)-1] ^= 0xff
+	require.NoError(t, os.WriteFile(parked, data, 0o600))
+	require.NoError(t, os.Remove(strings.TrimSuffix(parked, ".rewound")))
+	require.NoError(t, db.Index.Set(metaKeyLastBatch,
+		encodeFoldMeta(foldMeta{BatchSeq: 1, ThroughSlot: 110, FileId: r1.FileId}), pebble.Sync))
+
+	db = reopenFoldTestDb(t, db, dir)
+	defer func() { db.CloseDb() }()
+	rec, err := db.RecoverFoldState()
+	require.NoError(t, err)
+	require.True(t, rec.RewindInProgress)
+	_, err = db.RewindToBatchBoundaryAndPersist(110, func(RewindResult) error { return nil })
+	require.NoError(t, err)
+
+	db = reopenFoldTestDb(t, db, dir)
+	rec, err = db.RecoverFoldState()
+	require.NoError(t, err)
+	require.False(t, rec.RewindInProgress)
+	_, err = db.GetBankHashForSlot(120)
+	require.Error(t, err)
+	_, err = db.GetBankHashForSlot(110)
+	require.NoError(t, err)
+	require.NoFileExists(t, parked)
+	require.FileExists(t, filepath.Join(db.AcctsDir, "rewound", filepath.Base(parked)))
+	_, err = db.CompactOnce(CompactionConfig{RewindHorizonBatches: 1})
+	require.NoError(t, err)
 }
