@@ -1440,13 +1440,14 @@ func setupInitialVoteAcctsAndStakeAccts(acctsDb *accountsdb.AccountsDb, block *b
 		// Fatal error - stake index is required for resume and must exist
 		acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 		mlog.Log.Errorf("=======================================================")
-		mlog.Log.Errorf("FATAL: stake_pubkeys.idx missing or corrupt: %v", err)
+		mlog.Log.Errorf("FATAL: cannot use stake_pubkeys.idx: %v", err)
 		mlog.Log.Errorf("=======================================================")
 		mlog.Log.Errorf("")
 		mlog.Log.Errorf("This file is required when resuming from existing AccountsDB.")
 		mlog.Log.Errorf("If this is a fresh start, the index should have been created during snapshot loading.")
 		mlog.Log.Errorf("")
-		mlog.Log.Errorf("To fix, delete AccountsDB and restart from snapshot:")
+		mlog.Log.Errorf("If the file is there, start again first: the disk may have failed one read.")
+		mlog.Log.Errorf("If it is missing or damaged, delete AccountsDB and restart from snapshot:")
 		mlog.Log.Errorf("  rm -rf %s", acctsDbDir)
 		mlog.Log.Errorf("")
 		mlog.Log.Errorf("Then set bootstrap.mode = 'new-snapshot' in config.toml")
@@ -1458,7 +1459,10 @@ func setupInitialVoteAcctsAndStakeAccts(acctsDb *accountsdb.AccountsDb, block *b
 	voteAcctStakes := delegationStakes(totals)
 
 	// Load vote accounts from AccountsDB into vote cache
-	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); err != nil {
+	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); errors.Is(err, errVoteAccountRead) {
+		mlog.Log.Errorf("FATAL: %v", err)
+		os.Exit(1)
+	} else if err != nil {
 		mlog.Log.Warnf("vote cache rebuild had errors: %v", err)
 	}
 

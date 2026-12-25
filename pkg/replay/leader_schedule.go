@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,6 +198,10 @@ func rebuildVoteCacheFromAccountsDBWithMetadata(
 	return metadata, err
 }
 
+// errVoteAccountRead marks a vote account that may exist but could not be read.
+// Unlike a closed one, it must not be left out of an epoch's stakes.
+var errVoteAccountRead = errors.New("cannot read vote account")
+
 func rebuildVoteCacheFromAccountsDB(
 	bank *epochBoundaryBank,
 	slot uint64,
@@ -241,6 +246,9 @@ func rebuildVoteCacheFromAccountsDB(
 	var firstError error
 	var firstErrorOnce sync.Once
 
+	var readFailure error
+	var readFailureOnce sync.Once
+
 	type voteItem struct {
 		pk        solana.PublicKey
 		stake     uint64
@@ -265,6 +273,15 @@ func rebuildVoteCacheFromAccountsDB(
 		defer wg.Done()
 
 		item := i.(voteItem)
+		// The pool would only log a panic, and the account would be missing
+		// from the cache without a word.
+		defer func() {
+			if fault := recover(); fault != nil {
+				readFailureOnce.Do(func() {
+					readFailure = fmt.Errorf("%w: %s at slot %d: panic: %v", errVoteAccountRead, item.pk, slot, fault)
+				})
+			}
+		}()
 
 		// Prefer the batch-preloaded live account; fall back to GetAccount for
 		// missing/placeholder records to preserve exact error classification.
@@ -272,6 +289,12 @@ func rebuildVoteCacheFromAccountsDB(
 		var err error
 		if voteAcct == nil || (voteAcct.Lamports == 0 && voteAcct.Owner == addresses.SystemProgramAddr && len(voteAcct.Data) == 0) {
 			voteAcct, err = bank.GetAccount(slot, item.pk)
+		}
+		if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
+			readFailureOnce.Do(func() {
+				readFailure = fmt.Errorf("%w: %s at slot %d: %w", errVoteAccountRead, item.pk, slot, err)
+			})
+			return
 		}
 		if err != nil {
 			bank.deleteVote(item.pk)
@@ -380,6 +403,9 @@ func rebuildVoteCacheFromAccountsDB(
 
 	// Wait for all workers to complete
 	wg.Wait()
+	if readFailure != nil {
+		return readFailure
+	}
 
 	duration := time.Since(startTime)
 

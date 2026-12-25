@@ -1,6 +1,7 @@
 package accountsdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
+	"github.com/cockroachdb/pebble/v2"
 )
 
 // RecoveryResult reports the durable fold state derived from the store itself
@@ -128,7 +130,6 @@ func (db *AccountsDb) recoverFoldStateLocked() (RecoveryResult, error) {
 		if err := db.applyManifestToIndex(manifest); err != nil {
 			return res, fmt.Errorf("accountsdb: replay fold manifest seq %d: %w", seq, err)
 		}
-		db.storeManifestBankhashes(manifest)
 		res.ReplayedBatches = append(res.ReplayedBatches, seq)
 		stopSeq = seq
 	}
@@ -163,6 +164,10 @@ func (db *AccountsDb) recoverFoldStateLocked() (RecoveryResult, error) {
 	}
 	res.OrphansRemoved = append(res.OrphansRemoved, tmps...)
 
+	if err := db.restoreBankhashes(headers, stopSeq); err != nil {
+		return res, err
+	}
+
 	// Resolve the final frontier's manifest for bankhash + resume context.
 	if stopSeq > 0 {
 		if hdr, ok := bySeq[stopSeq]; ok {
@@ -170,12 +175,6 @@ func (db *AccountsDb) recoverFoldStateLocked() (RecoveryResult, error) {
 				res.DurableThrough = manifest.ThroughSlot
 				res.BatchSeq = manifest.BatchSeq
 				res.ResumeCtx = manifest.ResumeCtx
-				// A head that was already applied keeps the bankhash rows its fold
-				// wrote without a sync; restore them, since startup validates the
-				// rooted slot's row.
-				if len(res.ReplayedBatches) == 0 {
-					db.storeManifestBankhashes(manifest)
-				}
 				for _, bh := range manifest.Bankhashes {
 					if bh.Slot == manifest.ThroughSlot {
 						res.RootedBankhash = bh.Bankhash
@@ -227,14 +226,67 @@ func (db *AccountsDb) verifyAndReadManifest(hdr ManifestHeader) (*SegmentManifes
 	return manifest, nil
 }
 
-func (db *AccountsDb) storeManifestBankhashes(m *SegmentManifest) {
-	for _, bh := range m.Bankhashes {
-		var slotBytes [8]byte
-		binary.LittleEndian.PutUint64(slotBytes[:], bh.Slot)
-		if err := db.BankHashStore.Set(slotBytes[:], bh.Bankhash[:], nil); err != nil {
-			mlog.Log.Warnf("accountsdb: recovery bankhash store slot %d: %v", bh.Slot, err)
+// restoreBankhashes makes the bank hash rows of every committed fold still on
+// disk match its manifest. Folds write those rows without a sync, so a crash
+// can lose the rows of several folds while the index and the manifests survive.
+// A manifest that cannot be read is logged and skipped, as recovery does not
+// otherwise need the ones below the frontier; a store that cannot be written is
+// an error.
+func (db *AccountsDb) restoreBankhashes(headers []ManifestHeader, throughSeq uint64) error {
+	batch := db.BankHashStore.NewBatch()
+	defer batch.Close()
+	for _, hdr := range headers {
+		if hdr.BatchSeq == 0 || hdr.BatchSeq > throughSeq {
+			continue
+		}
+		hashes, err := readManifestBankhashes(hdr.Path)
+		if err == nil && db.hasBankhashes(hashes) {
+			continue
+		}
+		var manifest *SegmentManifest
+		if err == nil {
+			manifest, err = ReadSegmentManifest(hdr.Path) // checks the CRC
+		}
+		if err != nil {
+			mlog.Log.Warnf("accountsdb: bank hashes of fold seq %d not checked: %v", hdr.BatchSeq, err)
+			continue
+		}
+		for _, bh := range manifest.Bankhashes {
+			key := bankhashKey(bh.Slot)
+			if err := batch.Set(key[:], bh.Bankhash[:], nil); err != nil {
+				return fmt.Errorf("accountsdb: restore bank hash at slot %d: %w", bh.Slot, err)
+			}
 		}
 	}
+	if batch.Empty() {
+		return nil
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("accountsdb: restore bank hashes: %w", err)
+	}
+	return nil
+}
+
+// hasBankhashes reports whether the store holds exactly these rows.
+func (db *AccountsDb) hasBankhashes(hashes []SlotBankhash) bool {
+	for _, bh := range hashes {
+		key := bankhashKey(bh.Slot)
+		row, closer, err := db.BankHashStore.Get(key[:])
+		if err != nil {
+			return false
+		}
+		same := bytes.Equal(row, bh.Bankhash[:])
+		closer.Close()
+		if !same {
+			return false
+		}
+	}
+	return true
+}
+
+func bankhashKey(slot uint64) (key [8]byte) {
+	binary.LittleEndian.PutUint64(key[:], slot)
+	return key
 }
 
 // bootstrapHighFileId reads the write-once sidecar recorded by snapshot build.
