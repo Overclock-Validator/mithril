@@ -255,6 +255,15 @@ func rebuildVoteCacheFromAccountsDB(
 			pk    solana.PublicKey
 			stake uint64
 		})
+		// The pool would only log a panic, and the account would be missing
+		// from the cache without a word.
+		defer func() {
+			if fault := recover(); fault != nil {
+				readFailureOnce.Do(func() {
+					readFailure = fmt.Errorf("%w: %s at slot %d: panic: %v", errVoteAccountRead, item.pk, slot, fault)
+				})
+			}
+		}()
 
 		// Read vote account from AccountsDB
 		voteAcct, err := acctsDb.GetAccount(slot, item.pk)
