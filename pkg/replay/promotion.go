@@ -191,6 +191,11 @@ type unrootedTail struct {
 	// block's setup supplies the starting totals.
 	stakeTotals *stakeTotalsTracker
 
+	// stakesCache holds all live delegated stake accounts in memory across 64
+	// pointer-free shards (stakes_cache.go) so epoch boundaries avoid scanning
+	// AccountsDB. Hydrated asynchronously at startup before the first fold.
+	stakesCache *StakesCache
+
 	transactionStatusCheckpointHooks TransactionStatusCheckpointHooks
 }
 
@@ -385,6 +390,22 @@ func (t *unrootedTail) initStakeTotals(acctsDb *accountsdb.AccountsDb, totals ma
 	t.stakeTotals = newStakeTotalsTracker(totals, newStakeIndexMembers(entries))
 }
 
+// initStakesCache starts background hydration of the in-memory StakesCache from
+// durable AccountsDB. Subsequent reconfigurations keep the existing cache.
+func (t *unrootedTail) initStakesCache(ctx context.Context, acctsDb *accountsdb.AccountsDb) {
+	if t == nil || t.stakesCache != nil || acctsDb == nil {
+		return
+	}
+	t.stakesCache = StartStakesCacheHydration(ctx, acctsDb)
+}
+
+func (t *unrootedTail) closeStakesCache() {
+	if t == nil || t.stakesCache == nil {
+		return
+	}
+	t.stakesCache.Close()
+}
+
 // durableStakeTotals returns a copy of the delegated stake totals of durable
 // state at the last applied fold boundary (what scanDelegatedStake reads), or
 // false when they are not tracked this run. Loop thread only: folds apply
@@ -404,6 +425,9 @@ func (t *unrootedTail) durableStakeTotals() (map[solana.PublicKey]voteDelegation
 // before Add buffers the slot's writes (old records are read as of the
 // slot's parent).
 func (t *unrootedTail) recordStakeChange(slotCtx *sealevel.SlotCtx, modified []*accounts.Account) {
+	if t.stakesCache != nil {
+		t.stakesCache.RecordSlot(slotCtx.Slot, slotCtx, modified)
+	}
 	if t.stakeTotals == nil {
 		return
 	}
@@ -492,10 +516,16 @@ func (t *unrootedTail) flush(through uint64) (uint64, *state.ResumeContext, erro
 }
 
 func (t *unrootedTail) promoteChunked(through uint64, force bool) (uint64, *state.ResumeContext, error) {
+	if t.stakesCache != nil {
+		// Ensure background startup hydration finishes while durable AccountsDB
+		// is still frozen at the startup root before any fold mutates it.
+		_ = t.stakesCache.WaitHydrated()
+	}
 	promotedThrough, err := promoteRootedBatchedWithStakeTotals(t.overlay, through, t.bankhashes, t.contexts, t.committer, t.batchSlots, t.stakeIdxDir, force, t.stakeTotals, t.transactionStatusCheckpointHooks)
 	if promotedThrough == 0 {
 		return 0, nil, err
 	}
+	t.stakesCache.CommitThrough(promotedThrough)
 	ctx := t.contexts[promotedThrough] // context as of the last rooted slot (read before pruning)
 	t.retainRootAnchor(promotedThrough, ctx)
 	for s := range t.contexts {
@@ -596,6 +626,11 @@ func (t *unrootedTail) buildFoldJob(through uint64, force bool, hookOverrides ..
 	chunk := t.overlay.PromotionChunkWithByteLimit(through, t.batchSlots, t.foldMaxBytes, force || t.overMemoryLimit())
 	if len(chunk) == 0 {
 		return nil, nil
+	}
+	if t.stakesCache != nil {
+		// Wait for startup hydration before submitting the first fold job so
+		// AccountsDB stays frozen at the startup root during the hydration scan.
+		_ = t.stakesCache.WaitHydrated()
 	}
 	through = chunk[len(chunk)-1].Slot
 
@@ -763,6 +798,7 @@ func runFoldJob(committer batchCommitter, job *foldJob) (err error) {
 func (t *unrootedTail) applyFoldJob(job *foldJob) *state.ResumeContext {
 	t.retainRootAnchor(job.through, job.ctx)
 	t.stakeTotals.commitThrough(job.through, job.stakeTotals)
+	t.stakesCache.CommitThrough(job.through)
 	t.overlay.PromotePrefix(job.through)
 	for s := range t.bankhashes {
 		if s <= job.through {
@@ -966,6 +1002,7 @@ func (t *unrootedTail) unwind(fromSlot uint64) (*state.ResumeContext, *sealevel.
 	atomic.StoreUint64(&t.tipSlot, 0)
 	t.overlay.EvictFrom(fromSlot)
 	t.stakeTotals.dropFrom(fromSlot)
+	t.stakesCache.DropFrom(fromSlot)
 	// Only replay-owned accepted banks enter the journal and tail. Future
 	// leader banks keep vote/stake changes private until their ordered adopt.
 	global.RewindVoteCache(fromSlot)

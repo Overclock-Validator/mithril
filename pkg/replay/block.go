@@ -2408,6 +2408,7 @@ func ReplayBlocks(
 			applyFoldOutcome(promoter.drain())
 		}
 		promoter.stop()
+		unrootedTailState.closeStakesCache()
 	}()
 	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, unrootedTailHaltCap)
 	// Any stake-index entries still pending from a previous in-process replay
@@ -3677,6 +3678,7 @@ func ReplayBlocks(
 		}
 		if initialBlockConfigured && unrootedTailState != nil {
 			unrootedTailState.initStakeTotals(acctsDb, configuredStakeTotals)
+			unrootedTailState.initStakesCache(ctx, acctsDb)
 			initialForkState := captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots)
 			if err := seedInitialRootAnchor(unrootedTailState, acctsDb, block, resumeState, mithrilState, initialForkState); err != nil {
 				result.Error = fmt.Errorf("seed initial fork parent: %w", err)
@@ -3751,8 +3753,12 @@ func ReplayBlocks(
 			if boundaryParentCtx == nil {
 				boundaryParentCtx = epochBoundaryParentCtx(acctsDb, block, currentEpoch, replayCtx.CurrentFeatures)
 			}
+			var epochStakesCache *StakesCache
+			if unrootedTailState != nil {
+				epochStakesCache = unrootedTailState.stakesCache
+			}
 			global.WithVoteCacheJournalSlot(block.Slot, func() {
-				partitionedRewardsInfo = handleEpochTransition(acctsDb, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts)
+				partitionedRewardsInfo = handleEpochTransitionWithCache(acctsDb, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts, epochStakesCache)
 			})
 			rewardsCompletion = partitionedRewardsCompletion{}
 			currentEpoch = block.Epoch

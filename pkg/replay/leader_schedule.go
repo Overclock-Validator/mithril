@@ -3,6 +3,7 @@ package replay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -246,15 +247,34 @@ func rebuildVoteCacheFromAccountsDB(
 	var readFailure error
 	var readFailureOnce sync.Once
 
+	type voteItem struct {
+		pk       solana.PublicKey
+		stake    uint64
+		preloaded *accounts.Account
+	}
+	items := make([]voteItem, 0, nonZeroAccounts)
+	keys := make([]solana.PublicKey, 0, nonZeroAccounts)
+	for pk, stake := range voteAcctStakes {
+		if stake == 0 {
+			continue // Skip zero-stake accounts
+		}
+		items = append(items, voteItem{pk: pk, stake: stake})
+		keys = append(keys, pk)
+	}
+	if len(keys) > 0 && acctsDb != nil && acctsDb.Index != nil {
+		if preloaded, batchErr := acctsDb.GetAccountsBatchShared(context.Background(), slot, keys); batchErr == nil && len(preloaded) == len(items) {
+			for i := range items {
+				items[i].preloaded = preloaded[i]
+			}
+		}
+	}
+
 	// Create worker pool
 	var wg sync.WaitGroup
 	pool, err := ants.NewPoolWithFunc(maxConcurrency, func(i interface{}) {
 		defer wg.Done()
 
-		item := i.(struct {
-			pk    solana.PublicKey
-			stake uint64
-		})
+		item := i.(voteItem)
 		// The pool would only log a panic, and the account would be missing
 		// from the cache without a word.
 		defer func() {
@@ -265,8 +285,13 @@ func rebuildVoteCacheFromAccountsDB(
 			}
 		}()
 
-		// Read vote account from AccountsDB
-		voteAcct, err := acctsDb.GetAccount(slot, item.pk)
+		// Prefer the batch-preloaded live account; fall back to GetAccount for
+		// missing/placeholder records to preserve exact error classification.
+		voteAcct := item.preloaded
+		var err error
+		if voteAcct == nil || (voteAcct.Lamports == 0 && voteAcct.Owner == addresses.SystemProgramAddr && len(voteAcct.Data) == 0) {
+			voteAcct, err = acctsDb.GetAccount(slot, item.pk)
+		}
 		if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
 			readFailureOnce.Do(func() {
 				readFailure = fmt.Errorf("%w: %s at slot %d: %w", errVoteAccountRead, item.pk, slot, err)
@@ -370,15 +395,8 @@ func rebuildVoteCacheFromAccountsDB(
 	defer pool.Release()
 
 	// Submit all vote accounts to the pool
-	for pk, stake := range voteAcctStakes {
-		if stake == 0 {
-			continue // Skip zero-stake accounts
-		}
+	for _, item := range items {
 		wg.Add(1)
-		item := struct {
-			pk    solana.PublicKey
-			stake uint64
-		}{pk: pk, stake: stake}
 		if err := pool.Invoke(item); err != nil {
 			wg.Done()
 			return fmt.Errorf("failed to submit work to pool: %w", err)

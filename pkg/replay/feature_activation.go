@@ -27,12 +27,18 @@ const (
 var splTokenProgramID = base58.MustDecodeFromString("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
 var pTokenProgramBuffer = base58.MustDecodeFromString("ptok6rngomXrDbWf5v5Mkmu5CEbB51hzSCPDoj9DrvF")
 var stakeProgramV5Buffer = base58.MustDecodeFromString("4EBQBjw1kqF1dqUBb6fc5Ji4tCEQgNf9ESGGX3smwXwh")
+var stakeProgramV5_1Buffer = base58.MustDecodeFromString("p51x11QCYMHwuVS1MBcLHKb3MezWyqGS5BEB41CA1dk")
 
 type programMigration struct {
 	modifiedAccts  []*accounts.Account
 	parentAccts    []*accounts.Account
 	lamportsToBurn uint64
 	lamportsToFund uint64
+}
+
+type rentActivation struct {
+	slot uint64
+	rent sealevel.SysvarRent
 }
 
 func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx, slot uint64, startOfEpoch bool) (*features.Features, []*accounts.Account, []*accounts.Account) {
@@ -88,6 +94,7 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 		parentAccts = append(parentAccts, parentRentAcct)
 	}
 
+	stakeDataIndex := -1
 	for _, featureAcct := range modifiedAccts {
 		if f.IsActive(features.ReplaceSplTokenWithPToken) && featureAcct.Key == features.ReplaceSplTokenWithPToken.Address {
 			migratedAccts, parentMigratedAccts, err := applyReplaceSplTokenWithPTokenActivation(acctsDb, replayCtx, slot, f)
@@ -100,16 +107,37 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 			parentAccts = append(parentAccts, parentMigratedAccts...)
 		}
 
-		if f.IsActive(features.UpgradeBpfStakeProgramToV5) && featureAcct.Key == features.UpgradeBpfStakeProgramToV5.Address {
-			upgradedAccts, parentUpgradedAccts, err := applyUpgradeBpfStakeProgramToV5Activation(acctsDb, replayCtx, slot, f)
-			if err != nil {
-				mlog.Log.Warnf("Failed to upgrade stake program with buffer '%s': %v", stakeProgramV5Buffer, err)
-				continue
-			}
-
-			modifiedAccts = append(modifiedAccts, upgradedAccts...)
-			parentAccts = append(parentAccts, parentUpgradedAccts...)
+		// Agave v4.2.0 bank.rs applies v5 before SIMD-0391 (v5.1).
+		// Only newly activated features appear in this bank's writes.
+		var buffer solana.PublicKey
+		switch featureAcct.Key {
+		case features.UpgradeBpfStakeProgramToV5.Address:
+			buffer = stakeProgramV5Buffer
+		case features.UpgradeBpfStakeProgramToV5_1.Address:
+			buffer = stakeProgramV5_1Buffer
+		default:
+			continue
 		}
+
+		var stagedData *accounts.Account
+		if stakeDataIndex >= 0 {
+			stagedData = modifiedAccts[stakeDataIndex]
+		}
+		upgraded, parents, err := applyStakeProgramUpgrade(acctsDb, replayCtx, slot, f, buffer, stagedData)
+		if err != nil {
+			mlog.Log.Warnf("Failed to upgrade stake program with buffer '%s': %v", buffer, err)
+			continue
+		}
+		// If both versions activate together, the second consumes the staged
+		// program data. Keep the original parent and both buffer closures.
+		if stakeDataIndex >= 0 {
+			modifiedAccts[stakeDataIndex] = upgraded[0]
+			upgraded, parents = upgraded[1:], parents[1:]
+		} else {
+			stakeDataIndex = len(modifiedAccts)
+		}
+		modifiedAccts = append(modifiedAccts, upgraded...)
+		parentAccts = append(parentAccts, parents...)
 	}
 
 	return f, modifiedAccts, parentAccts
@@ -140,6 +168,9 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		}
 	}
 	if !deprecateThreshold && len(activatedRates) == 0 {
+		if replayCtx != nil {
+			replayCtx.activatedRent = nil
+		}
 		return nil, nil, nil
 	}
 
@@ -171,6 +202,10 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		}
 	}
 
+	// Keep the child bank's value independent of the legacy global cache.
+	if replayCtx != nil {
+		replayCtx.activatedRent = &rentActivation{slot: slot, rent: rentSysvar}
+	}
 	sealevel.SysvarCache.Rent.Sysvar = &rentSysvar
 	sealevel.SysvarCache.Rent.Acct = rentAcct
 
@@ -544,11 +579,13 @@ func applyReplaceSplTokenWithPTokenActivation(
 	return migration.modifiedAccts, migration.parentAccts, nil
 }
 
-func applyUpgradeBpfStakeProgramToV5Activation(
+func applyStakeProgramUpgrade(
 	acctsDb *accountsdb.AccountsDb,
 	replayCtx *ReplayCtx,
 	slot uint64,
 	f *features.Features,
+	buffer solana.PublicKey,
+	targetProgramData *accounts.Account,
 ) ([]*accounts.Account, []*accounts.Account, error) {
 	targetProgram, err := acctsDb.GetAccount(slot, a.StakeProgramAddr)
 	if err != nil {
@@ -560,21 +597,23 @@ func applyUpgradeBpfStakeProgramToV5Activation(
 		return nil, nil, err
 	}
 
-	targetProgramData, err := acctsDb.GetAccount(slot, programDataAddress)
-	if err != nil {
-		return nil, nil, err
+	if targetProgramData == nil {
+		targetProgramData, err = acctsDb.GetAccount(slot, programDataAddress)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
-	sourceBuffer, err := acctsDb.GetAccount(slot, stakeProgramV5Buffer)
+	sourceBuffer, err := acctsDb.GetAccount(slot, buffer)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if len(sourceBuffer.Data) < upgradeableLoaderBufferMetadataSize {
-		return nil, nil, errors.New("stake v5 source buffer data too short")
+		return nil, nil, errors.New("stake program source buffer data too short")
 	}
 	if err := sealevel.ValidateUpgradeableLoaderProgram(sourceBuffer.Data[upgradeableLoaderBufferMetadataSize:], f); err != nil {
-		return nil, nil, fmt.Errorf("failed to validate stake v5 program bytes: %w", err)
+		return nil, nil, fmt.Errorf("failed to validate stake program bytes: %w", err)
 	}
 
 	migration, err := buildCoreBpfProgramUpgrade(

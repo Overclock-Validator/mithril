@@ -36,7 +36,7 @@ func TestCalculateAlpenglowStakePointsUsesDelegatedStakeFraction(t *testing.T) {
 
 	got := calculateStakePointsAndCredits(
 		solana.PublicKey{}, &sealevel.SysvarStakeHistory{}, delegation,
-		voteState, nil, 70, mode,
+		voteState, sealevel.StakeActivationParams{}, 70, mode,
 	)
 
 	// 1,000 lamport-denominated credits * 25 / 100 delegated stake.
@@ -61,7 +61,7 @@ func TestCalculateAlpenglowStakePointsRejectsWrongRewardEpoch(t *testing.T) {
 	}
 	got := calculateStakePointsAndCredits(
 		solana.PublicKey{}, &sealevel.SysvarStakeHistory{}, delegation,
-		voteState, nil, 70, RewardCalculationMode{
+		voteState, sealevel.StakeActivationParams{}, 70, RewardCalculationMode{
 			FullAlpenglow: true,
 			RewardEpochDelegatedStakes: map[solana.PublicKey]uint64{
 				votePubkey: 100,
@@ -162,7 +162,7 @@ func TestAlpenglowSkippedRewardCreditsRespectStakeActivation(t *testing.T) {
 				CreditsObserved: 1_000,
 			}
 			pcs := calculateStakePointsAndCredits(solana.PublicKey{}, &sealevel.SysvarStakeHistory{},
-				delegation, voteState, nil, 115, mode)
+				delegation, voteState, sealevel.StakeActivationParams{}, 115, mode)
 			require.True(t, pcs.Points.Eq(wide.Uint128{}))
 			require.Equal(t, uint64(2_000), pcs.NewCreditsObserved)
 			require.Equal(t, tc.advance, shouldForceCreditsOnly(pcs, 1, tc.activation, 115, 1_000, mode))

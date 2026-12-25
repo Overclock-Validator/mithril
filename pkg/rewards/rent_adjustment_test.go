@@ -58,11 +58,10 @@ func TestEpoch1067RentAdjustmentBankHash(t *testing.T) {
 				CreditsObserved: fixture.CreditsObserved,
 			}))
 			require.NoError(t, spool.Close())
-			updated, _, paid, burned, _, err := DistributeStakingRewardsFromSpool(
+			updated, _, paid, burned, _ := DistributeStakingRewardsFromSpool(
 				&accountsdb.AccountsDb{}, spool.SpoolDir(), spool.Slot(), 0, fixture.Slot,
 				func(solana.PublicKey) (*accounts.Account, error) { return parent, nil }, nil,
 				StakeRewardDistributionConfig{AdjustDelegationsForRent: adjust, Rent: fixture.Rent, RewardedEpoch: fixture.RewardedEpoch})
-			require.NoError(t, err)
 			require.Zero(t, paid)
 			require.Zero(t, burned)
 			require.Len(t, updated, 1)
@@ -119,13 +118,12 @@ func TestDistributeStakingRewardsAdjustsDelegationForRent(t *testing.T) {
 				StakePubkey: key, StakeLamports: tc.delegation, RewardLamports: tc.reward, CreditsObserved: 9,
 			}))
 			require.NoError(t, spool.Close())
-			updated, parents, distributed, burned, _, err := DistributeStakingRewardsFromSpool(
+			updated, parents, distributed, burned, _ := DistributeStakingRewardsFromSpool(
 				&accountsdb.AccountsDb{}, spool.SpoolDir(), spool.Slot(), 0, 460944096,
 				func(pubkey solana.PublicKey) (*accounts.Account, error) {
 					require.Equal(t, key, pubkey)
 					return parent, nil
 				}, nil, StakeRewardDistributionConfig{AdjustDelegationsForRent: !tc.disabled, Rent: rent, RewardedEpoch: 1066})
-			require.NoError(t, err)
 			require.Equal(t, original, parent, "distribution must not mutate the retained parent")
 			require.Equal(t, original, parents[0])
 			if tc.overflow {
