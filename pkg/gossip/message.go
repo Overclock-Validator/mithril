@@ -160,10 +160,10 @@ func decodeContactRecords(d *decoder, handleContact func(contactRecord)) (int, [
 	contactCount := 0
 	for i := uint64(0); i < n; i++ {
 		record, err := decodeCrdsContactRecord(d)
+		if errors.Is(err, errSkippedCRDSValue) {
+			continue
+		}
 		if err != nil {
-			if errors.Is(err, errUnsupportedCRDSValue) {
-				return contactCount, contacts, errUnsupportedCRDSValue
-			}
 			return contactCount, contacts, err
 		}
 		if !record.Verify() {
@@ -195,6 +195,14 @@ type decodedPacket struct {
 	Pong         Pong
 	Contacts     []*ContactInfo
 	ContactCount int
+	PullRequest  pullRequest
+}
+
+// pullRequest is a decoded Protocol::PullRequest. The caller's signature is not
+// checked yet.
+type pullRequest struct {
+	filter crdsFilter
+	caller contactRecord
 }
 
 func decodePacket(packet []byte) (decodedPacket, error) {
@@ -210,7 +218,15 @@ func decodePacketWithContactHandler(packet []byte, handleContact func(contactRec
 
 	switch variant {
 	case protocolPullRequest:
-		return decodedPacket{Kind: packetPullRequest}, nil
+		filter, err := decodeCrdsFilter(d)
+		if err != nil {
+			return decodedPacket{}, err
+		}
+		caller, err := decodeCrdsContactRecord(d)
+		if err != nil {
+			return decodedPacket{}, err
+		}
+		return decodedPacket{Kind: packetPullRequest, PullRequest: pullRequest{filter: filter, caller: caller}}, nil
 	case protocolPullResponse, protocolPushMessage:
 		if _, err := d.read(32); err != nil {
 			return decodedPacket{}, err

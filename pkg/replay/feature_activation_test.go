@@ -47,12 +47,12 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	seedDurableAccounts(t, db, []*accounts.Account{pending}, slot-1)
 	ctx := &ReplayCtx{}
 
-	inactive, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+	inactive, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot-1, false)
 	require.False(t, inactive.IsActive(gate))
 	require.Empty(t, writes)
 	require.Empty(t, parents)
 
-	enabled, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+	enabled, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot, true)
 	activatedAt, ok := enabled.ActivationSlot(gate)
 	require.True(t, ok)
 	require.Equal(t, slot, activatedAt)
@@ -67,7 +67,7 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	require.Equal(t, slot, *state.ActivatedAt)
 
 	seedDurableAccounts(t, db, writes, slot)
-	resumed, writes, parents := scanAndEnableFeatures(db, ctx, slot+1, false)
+	resumed, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot+1, false)
 	require.True(t, resumed.IsActive(gate))
 	require.Empty(t, writes)
 	require.Empty(t, parents)
@@ -132,16 +132,16 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			parent, err := sealevel.NewBankSysvars(slot-1, rentAccount)
 			require.NoError(t, err)
 			ctx := &ReplayCtx{}
-			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, parent, db))
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, parent, replayEpochBoundary(db)))
 
-			inactive, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+			inactive, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot-1, false)
 			require.Empty(t, writes)
 			require.Empty(t, parents)
 			for _, gate := range test.pending {
 				require.False(t, inactive.IsActive(gate))
 			}
 
-			enabled, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+			enabled, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot, true)
 			require.Len(t, writes, len(test.pending)+1)
 			require.Len(t, parents, len(test.pending)+1)
 			for _, gate := range test.pending {
@@ -177,8 +177,8 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			require.Equal(t, test.parentRate, parentRent.LamportsPerUint8Year)
 
 			seedDurableAccounts(t, db, writes, slot)
-			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, ctx.Capitalization, slot, nil, db))
-			_, writes, parents = scanAndEnableFeatures(db, ctx, slot+1, false)
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, ctx.Capitalization, slot, nil, replayEpochBoundary(db)))
+			_, writes, parents = scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot+1, false)
 			require.Empty(t, writes)
 			require.Empty(t, parents)
 			require.Equal(t, rent, *sealevel.SysvarCache.Rent.Sysvar)
@@ -350,15 +350,15 @@ func TestStakeProgramFeatureActivation(t *testing.T) {
 			}
 			seedDurableAccounts(t, db, inputs, slot-1)
 			ctx := &ReplayCtx{Capitalization: capitalization}
-			before, writes, parents := scanAndEnableFeatures(db, ctx, slot-1, false)
+			before, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot-1, false)
 			require.Empty(t, writes)
 			require.Empty(t, parents)
 			require.Equal(t, tc.pending[0].gate == v51.gate, before.IsActive(v5.gate))
 			require.False(t, before.IsActive(v51.gate))
 
-			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, nil, db))
+			require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, slot-1, nil, replayEpochBoundary(db)))
 			db.AddProgramToCache(oldData.Key, &accountsdb.ProgramCacheEntry{})
-			active, writes, parents := scanAndEnableFeatures(db, ctx, slot, true)
+			active, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot, true)
 			require.False(t, db.ProgramCached(oldData.Key))
 			require.Len(t, writes, 2*len(tc.pending)+1)
 			require.Len(t, parents, len(writes))
@@ -387,7 +387,7 @@ func TestStakeProgramFeatureActivation(t *testing.T) {
 
 			seedDurableAccounts(t, db, writes, slot)
 			for _, boundary := range []bool{false, true} {
-				resumed, writes, parents := scanAndEnableFeatures(db, ctx, slot+1, boundary)
+				resumed, writes, parents := scanAndEnableFeatures(replayEpochBoundary(db), ctx, slot+1, boundary)
 				require.True(t, active.Equal(resumed))
 				require.Empty(t, writes)
 				require.Empty(t, parents)

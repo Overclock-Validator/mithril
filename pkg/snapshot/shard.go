@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -37,6 +38,7 @@ type ShardLogger struct {
 	filePrefix string
 	wg         *sync.WaitGroup
 	flushSem   *semaphore.Weighted
+	check      *accountsCheck // nil if the accounts are not checked
 
 	// closed flag to prevent sends after Close is called (defensive)
 	closed atomic.Bool
@@ -47,8 +49,17 @@ type shard struct {
 	id       int
 	writer   *bufio.Writer
 	file     *os.File
-	requests chan shardRequest
-	logSize  int
+	requests chan shardMessage
+	logSize  int64
+	marked   int64
+	err      error // of a control function
+}
+
+// shardMessage is an entry to log, or a function to run on the shard's
+// goroutine after all entries sent before it.
+type shardMessage struct {
+	shardRequest
+	control func(*shard) error
 }
 
 // NewShardLogger creates a new ShardLogger with the specified number of
@@ -90,7 +101,7 @@ func newShard(id int, filePrefix string) *shard {
 		id:       id,
 		writer:   bufio.NewWriter(file),
 		file:     file,
-		requests: make(chan shardRequest, 100),
+		requests: make(chan shardMessage, 100),
 	}
 
 	return s
@@ -104,19 +115,69 @@ func (s *shard) processRequests(wg *sync.WaitGroup) {
 	var kBytes [32]byte
 	var vBytes [vlen]byte
 	for req := range s.requests {
+		if req.control != nil {
+			s.err = errors.Join(s.err, req.control(s))
+			continue
+		}
 		kBytes = [32]byte(req.k)
 		s.writer.Write(kBytes[:])
 		req.v.Marshal(&vBytes)
 		s.writer.Write(vBytes[:24])
-		s.logSize += len(req.k) + vlen
+		s.logSize += recordSize
 	}
 }
 
 const recordSize = 32 + vlen
 
+// each runs f on every shard's goroutine, after everything enqueued so far.
+func (sl *ShardLogger) each(f func(*shard) error) error {
+	errs := make(chan error, len(sl.shards))
+	for _, s := range sl.shards {
+		s.requests <- shardMessage{control: func(s *shard) error { err := f(s); errs <- err; return err }}
+	}
+	var err error
+	for range sl.shards {
+		err = errors.Join(err, <-errs)
+	}
+	return err
+}
+
+// mark remembers the entries so far, for rollback. No worker may be running.
+func (sl *ShardLogger) mark() error {
+	if sl.check != nil {
+		sl.check.mark = sl.check.sum
+		sl.check.dirs.track()
+	}
+	return sl.each(func(s *shard) error { s.marked = s.logSize; return s.writer.Flush() })
+}
+
+// rollback forgets the entries since mark and deletes their files. No worker
+// may be running.
+func (sl *ShardLogger) rollback() error {
+	err := sl.each(func(s *shard) error {
+		if err := s.writer.Flush(); err != nil {
+			return err
+		}
+		if err := s.file.Truncate(s.marked); err != nil {
+			return err
+		}
+		s.logSize = s.marked
+		_, err := s.file.Seek(s.marked, io.SeekStart)
+		return err
+	})
+	if sl.check != nil {
+		sl.check.sum = sl.check.mark
+		err = errors.Join(err, sl.check.dirs.deleteTracked())
+	}
+	return err
+}
+
 // readLog flushes and closes the shard's log, then reads it fully back into a
 // pairs slice.
 func (s *shard) readLog() ([]shardRequest, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	if err := s.writer.Flush(); err != nil {
 		return nil, fmt.Errorf("failed to flush writer: %w", err)
 	}
@@ -177,12 +238,13 @@ func sortPairs(pairs []shardRequest) {
 }
 
 // writeSST writes the (already sorted) pairs to the shard's SST file, keeping the
-// first entry per key (highest slot) and skipping duplicates.
-func (s *shard) writeSST(pairs []shardRequest) error {
+// first entry per key (highest slot) and skipping duplicates. It returns the
+// skipped ones, which it moves to the front of pairs.
+func (s *shard) writeSST(pairs []shardRequest) (older []shardRequest, err error) {
 	sstFilename := fmt.Sprintf("%s.sst", s.file.Name())
 	sstFile, err := vfs.Default.Create(sstFilename, vfs.WriteCategoryUnspecified)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", sstFilename, err)
+		return nil, fmt.Errorf("create %s: %w", sstFilename, err)
 	}
 	defer sstFile.Close()
 	w := sstable.NewWriter(objstorageprovider.NewFileWritable(sstFile), sstable.WriterOptions{})
@@ -190,19 +252,22 @@ func (s *shard) writeSST(pairs []shardRequest) error {
 	var vBytes [vlen]byte
 	var lastKey solana.PublicKey
 	wrote := false
+	skipped := 0
 	for i := range pairs {
 		kv := &pairs[i]
 		if wrote && kv.k == lastKey {
+			pairs[skipped] = *kv
+			skipped++
 			continue
 		}
 		kv.v.Marshal(&vBytes)
 		if err := w.Set(kv.k[:], vBytes[:]); err != nil {
-			return fmt.Errorf("writing to SST: %w", err)
+			return nil, fmt.Errorf("writing to SST: %w", err)
 		}
 		lastKey = kv.k
 		wrote = true
 	}
-	return nil
+	return pairs[:skipped], nil
 }
 
 // EnqueueRequest adds a request to the appropriate shard
@@ -217,7 +282,7 @@ func (sl *ShardLogger) EnqueueRequest(k solana.PublicKey, v accountsdb.AccountIn
 	if shardIdx >= len(sl.shards) {
 		shardIdx = len(sl.shards) - 1
 	}
-	sl.shards[shardIdx].requests <- shardRequest{k, v}
+	sl.shards[shardIdx].requests <- shardMessage{shardRequest: shardRequest{k, v}}
 }
 
 // Close closes all shards and their files
@@ -311,7 +376,10 @@ func (sl *ShardLogger) CloseWithProgress(ctx context.Context, onProgress func(co
 	for range ioWorkers {
 		g.Go(func() error {
 			for job := range writeCh {
-				err := job.s.writeSST(job.pairs)
+				older, err := job.s.writeSST(job.pairs)
+				if err == nil && sl.check != nil {
+					err = sl.check.removeOlder(gctx, older)
+				}
 				sl.flushSem.Release(1)
 				if err != nil {
 					return err

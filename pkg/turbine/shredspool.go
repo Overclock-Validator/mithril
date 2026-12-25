@@ -42,6 +42,7 @@ type ShredSpool struct {
 	validated       map[uint64]bool                       // adopted files whose record tail was checked this run
 	complete        map[uint64]SpoolSlotMeta
 	parents         map[uint64]uint64       // parent slot of complete slots, read lazily from a data shred
+	served          map[uint64]*spoolIndex  // data-shred record offsets for repair serving (shredspool_serve.go)
 	journal         *spoolCompletionJournal // ordered completeness hints (complete.idx)
 	journalOverflow bool                    // Close must retry the current hints after queue overflow
 	bytes           int64
@@ -53,6 +54,9 @@ type ShredSpool struct {
 	// archiveDir, when set, receives slot files the retention floor drops
 	// instead of their being deleted (SetArchive).
 	archiveDir string
+	// history, when set, takes over those files so repair can keep serving
+	// them (SetRepairHistory).
+	history *RepairHistory
 }
 
 // SpoolSlotMeta records a slot proven FULLY assembled: every data shred
@@ -111,6 +115,7 @@ func OpenShredSpool(dir string, maxBytes int64) (*ShredSpool, error) {
 		validated: make(map[uint64]bool),
 		complete:  make(map[uint64]SpoolSlotMeta),
 		parents:   make(map[uint64]uint64),
+		served:    make(map[uint64]*spoolIndex),
 		maxBytes:  maxBytes,
 	}
 	entries, err := os.ReadDir(dir)
@@ -251,7 +256,7 @@ func (s *ShredSpool) Append(slot uint64, packet []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.appendLocked(slot, packet)
+	_, _ = s.appendLocked(slot, packet)
 }
 
 // AppendShred stores a verified shred only once per process run. Network
@@ -276,32 +281,42 @@ func (s *ShredSpool) AppendShred(shred *Shred, packet []byte) bool {
 			return false
 		}
 	}
-	if !s.appendLocked(shred.Slot, packet) {
+	// A repair response carries its request's nonce after the shred. The nonce
+	// belongs to that response, so only the shred itself is stored.
+	if len(shred.Payload) > 0 && len(shred.Payload) < len(packet) {
+		packet = packet[:len(shred.Payload)]
+	}
+	offset, ok := s.appendLocked(shred.Slot, packet)
+	if !ok {
 		return false
 	}
 	if s.seen[shred.Slot] == nil {
 		s.seen[shred.Slot] = make(map[spoolShredKey]struct{})
 	}
 	s.seen[shred.Slot][key] = struct{}{}
+	if shred.Type == ShredTypeData {
+		s.indexAppendLocked(shred.Slot, shred.Index, offset)
+	}
 	return true
 }
 
-func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
+// appendLocked writes one record and returns its offset in the slot file.
+func (s *ShredSpool) appendLocked(slot uint64, packet []byte) (int64, bool) {
 	if s.closed || slot < s.floor {
-		return false
+		return 0, false
 	}
 	additional := int64(spoolRecordHeaderSize + len(packet))
 	if s.sizes[slot] == 0 {
 		additional += int64(len(spoolFileMagic))
 	}
 	if !s.ensureRoomLocked(slot, additional) {
-		return false
+		return 0, false
 	}
 	sf := s.open[slot]
 	if sf == nil {
 		if s.sizes[slot] > 0 && !s.validated[slot] {
 			if _, err := s.readSlotLocked(slot, nil); err != nil {
-				return false
+				return 0, false
 			}
 		}
 		if len(s.open) >= spoolOpenFilesCap {
@@ -309,7 +324,7 @@ func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
 		}
 		f, err := os.OpenFile(s.pathFor(slot), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
-			return false // disposable cache: failures degrade to repair
+			return 0, false // disposable cache: failures degrade to repair
 		}
 		sf = &spoolFile{f: f, w: bufio.NewWriterSize(f, 64<<10)}
 		s.open[slot] = sf
@@ -317,7 +332,7 @@ func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
 			if _, err := sf.w.Write(spoolFileMagic[:]); err != nil {
 				s.closeSlotLocked(slot)
 				_ = os.Remove(s.pathFor(slot))
-				return false
+				return 0, false
 			}
 			s.sizes[slot] = int64(len(spoolFileMagic))
 			s.bytes += int64(len(spoolFileMagic))
@@ -331,15 +346,16 @@ func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(packet)))
 	binary.LittleEndian.PutUint32(hdr[4:], crc32.ChecksumIEEE(packet))
 	if _, err := sf.w.Write(hdr[:]); err != nil {
-		return false
+		return 0, false
 	}
 	if _, err := sf.w.Write(packet); err != nil {
-		return false
+		return 0, false
 	}
+	offset := s.sizes[slot]
 	written := int64(spoolRecordHeaderSize + len(packet))
 	s.sizes[slot] += written
 	s.bytes += written
-	return true
+	return offset, true
 }
 
 // closeOldestLocked flushes and closes one open handle (lowest slot: it is
@@ -408,6 +424,10 @@ func (s *ShredSpool) removeSlotLocked(slot uint64, archive bool) bool {
 	delete(s.seen, slot)
 	delete(s.validated, slot)
 	delete(s.complete, slot)
+	delete(s.served, slot)
+	if archive && s.history != nil {
+		s.history.retire(slot, s.pathFor(slot), s.archiveDir != "")
+	}
 	if archive && s.archiveDir != "" {
 		if err := moveFile(s.pathFor(slot), filepath.Join(s.archiveDir, SpoolFileName(slot))); err != nil {
 			mlog.Log.Warnf("shred spool: archiving slot %d failed, deleting it: %v", slot, err)
@@ -545,6 +565,7 @@ func (s *ShredSpool) readSlotLocked(slot uint64, buf *SpoolReadBuffer) ([][]byte
 		oldSize := s.sizes[slot]
 		s.sizes[slot] = int64(validEnd)
 		s.bytes += int64(validEnd) - oldSize
+		delete(s.served, slot)
 	}
 	s.validated[slot] = true
 	return packets, nil
@@ -729,6 +750,14 @@ func (s *ShredSpool) SetArchive(dir string) error {
 	defer s.mu.Unlock()
 	s.archiveDir = dir
 	return nil
+}
+
+// SetRepairHistory hands every slot the retention floor drops to history, which
+// keeps serving it to other nodes.
+func (s *ShredSpool) SetRepairHistory(history *RepairHistory) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.history = history
 }
 
 // ShredArchiveEnv names the environment variable that turns on SetArchive for

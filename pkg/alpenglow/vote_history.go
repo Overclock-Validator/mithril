@@ -207,7 +207,7 @@ func (h *VoteHistory) AddBlockNotarized(block BlockID) {
 // AddParentReady returns true for the first ParentReady observation at slot.
 func (h *VoteHistory) AddParentReady(slot uint64, parent BlockID) bool {
 	h.ensureMaps()
-	if slot < h.Root || parent.Slot >= slot || slot-parent.Slot > maxParentReadyRestoreGap || !parent.HasHash() {
+	if slot < h.Root || parent.Slot >= slot || slot-parent.Slot > maxParentReadyRestoreGap || !parent.IsParentID() {
 		return false
 	}
 	first := len(h.ParentReadyBySlot[slot]) == 0
@@ -406,7 +406,7 @@ func (h *VoteHistory) validatePersistedState() error {
 		seenReadySlots[ready.Slot] = struct{}{}
 		seenParents := make(map[BlockID]struct{}, len(ready.Parents))
 		for _, parent := range ready.Parents {
-			if !parent.HasHash() || parent.Slot >= ready.Slot || ready.Slot-parent.Slot > maxParentReadyRestoreGap {
+			if !parent.IsParentID() || parent.Slot >= ready.Slot || ready.Slot-parent.Slot > maxParentReadyRestoreGap {
 				return fmt.Errorf("vote-history ParentReady slot %d has invalid parent %s", ready.Slot, parent)
 			}
 			if _, duplicate := seenParents[parent]; duplicate {

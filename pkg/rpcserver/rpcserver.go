@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -19,6 +21,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/epochrewards"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/snapshotbuild"
 	"github.com/filecoin-project/go-jsonrpc"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
@@ -46,6 +49,7 @@ type RpcServer struct {
 	historyRecoveryMu      sync.RWMutex
 	historyRecoveryPending bool
 
+	snapshots     *snapshotbuild.Server // nil unless this node serves snapshots
 	isReady       bool
 	rpcService    *jsonrpc.RPCServer
 	serv          *httptest.Server
@@ -69,6 +73,9 @@ type RpcServer struct {
 
 	clusterRPCEndpoints []string
 	clusterNodesFetcher clusterNodesFetcher
+	// gossipTPUs, when set, gives leaders' TPU QUIC sockets for a node with
+	// no cluster RPC endpoints (see SetGossipTPUSource).
+	gossipTPUs atomic.Pointer[func() map[solana.PublicKey]netip.AddrPort]
 	// transactionSender is injectable for tests; production supports QUIC with UDP fallback.
 	transactionSender                 transactionSender
 	sendTransactionLeaderForwardCount uint64
@@ -283,6 +290,10 @@ func (rpcServer *RpcServer) getSlotCtx() *sealevel.SlotCtx {
 	return rpcServer.slotCtx
 }
 
+// SetSnapshotServer offers snapshot archives on the RPC port. Call it before
+// Start.
+func (rpcServer *RpcServer) SetSnapshotServer(s *snapshotbuild.Server) { rpcServer.snapshots = s }
+
 func (rpcServer *RpcServer) Start() {
 	rpcServer.startClusterNodesRefreshLoop()
 	go http.Serve(rpcServer.listener, rpcServer)
@@ -314,6 +325,9 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rpcServer.rpcService.ServeHTTP(w, r)
+		return
+	}
+	if rpcServer.snapshots != nil && rpcServer.snapshots.Serve(w, r) {
 		return
 	}
 	if quietNonRPCProbe(w, r) || rpcServer.limitRequest(w, r) || writeQuietRPCProbeError(w, r) {

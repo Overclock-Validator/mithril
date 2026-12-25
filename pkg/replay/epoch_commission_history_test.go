@@ -96,7 +96,7 @@ func TestEpochBoundaryDelayedCommissionForReactivatedStake(t *testing.T) {
 				slot := epoch * slotsPerEpoch
 				scan := scanStakesForEpochBoundary(db, slot-1, epoch-1, epoch, &history, schedule, f)
 				b := &block.Block{Slot: slot}
-				updateEpochStakesAndRefreshVoteCache(epoch+1, b, db, slot-1, scan, f, schedule)
+				updateEpochStakesAndRefreshVoteCache(epoch+1, b, replayEpochBoundary(db), slot-1, scan, f, schedule)
 				// Retained zero-effective-stake metadata must not change any
 				// execution stake weights, totals, or leader-selection inputs.
 				require.Equal(t, scan.EffectiveStakes, b.EpochStakesPerVoteAcct)
@@ -120,10 +120,10 @@ func TestEpochBoundaryDelayedCommissionForReactivatedStake(t *testing.T) {
 				delete(votes, voter)
 				global.PutEpochStakes(rewardedEpoch, snapshot.Stakes, votes, snapshot.TotalStake)
 				b := &block.Block{Slot: firstBoundary}
-				updateEpochStakesAndRefreshVoteCache(rewardedEpoch, b, db, firstBoundary-1, firstScan, f, schedule)
+				updateEpochStakesAndRefreshVoteCache(rewardedEpoch, b, replayEpochBoundary(db), firstBoundary-1, firstScan, f, schedule)
 			}
 			complete, _ := global.EpochStakesSnapshot(rewardedEpoch)
-			updateEpochStakesAndRefreshVoteCache(rewardedEpoch, &block.Block{Slot: firstBoundary}, db, firstBoundary-1, firstScan, f, schedule)
+			updateEpochStakesAndRefreshVoteCache(rewardedEpoch, &block.Block{Slot: firstBoundary}, replayEpochBoundary(db), firstBoundary-1, firstScan, f, schedule)
 			again, _ := global.EpochStakesSnapshot(rewardedEpoch)
 			require.Equal(t, complete.Generation, again.Generation, "complete history must stay immutable on retry")
 

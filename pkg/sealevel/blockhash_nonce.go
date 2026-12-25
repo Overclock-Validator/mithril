@@ -48,7 +48,7 @@ func MaybeAdvanceNonceAccountForFailedTx(slotCtx *SlotCtx, tx *solana.Transactio
 	}
 	if recentBlockhashes.IsBlockhashAgeValid(tx.Message.RecentBlockhash) {
 		return solana.PublicKey{}, false
-	} else if tx.Message.RecentBlockhash == slotCtx.LatestEvictedBlockhash {
+	} else if isLatestEvictedBlockhash(tx, slotCtx) {
 		return solana.PublicKey{}, false
 	}
 
@@ -128,7 +128,7 @@ func IsTransactionAgeValid(tx *solana.Transaction, instrs []Instruction, slotCtx
 	if !ok {
 		return false
 	}
-	if recentBlockhashes.IsBlockhashAgeValid(tx.Message.RecentBlockhash) || tx.Message.RecentBlockhash == slotCtx.LatestEvictedBlockhash {
+	if recentBlockhashes.IsBlockhashAgeValid(tx.Message.RecentBlockhash) || isLatestEvictedBlockhash(tx, slotCtx) {
 		return true
 	}
 
@@ -242,7 +242,13 @@ func IsRecentBlockhashTransaction(tx *solana.Transaction, slotCtx *SlotCtx) bool
 		return false
 	}
 	return recentBlockhashes.IsBlockhashAgeValid(tx.Message.RecentBlockhash) ||
-		tx.Message.RecentBlockhash == slotCtx.LatestEvictedBlockhash
+		isLatestEvictedBlockhash(tx, slotCtx)
+}
+
+// isLatestEvictedBlockhash matches the 151st blockhash. A network younger than
+// 151 blocks has not evicted one, and its zero placeholder matches nothing.
+func isLatestEvictedBlockhash(tx *solana.Transaction, slotCtx *SlotCtx) bool {
+	return slotCtx.LatestEvictedBlockhash != ([32]byte{}) && tx.Message.RecentBlockhash == slotCtx.LatestEvictedBlockhash
 }
 
 func recentBlockhashesForSlot(slotCtx *SlotCtx) (SysvarRecentBlockhashes, bool) {

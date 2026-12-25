@@ -50,6 +50,7 @@ var derivedSlotCtxFields = map[string]string{
 	"EpochsAcctHash":            "unset",
 	"Replay":                    "shared",
 	"LamportsBurnt":             "unset",
+	"SystemLamports":            "unset",
 	"TotalComputeUnitsConsumed": "unset",
 	"EahWorkaroundBankhash":     "unset",
 	"HasEahWorkaround":          "unset",

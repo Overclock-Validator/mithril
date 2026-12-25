@@ -34,6 +34,8 @@ func initialParentBankSysvars(source sealevel.AccountReader, parentSlot uint64, 
 		}
 		acct = acct.Clone()
 		acct.Key = key
+		// Both lists live in fixed-size accounts, which a young network has not
+		// filled yet.
 		if resume != nil {
 			switch key {
 			case sealevel.SysvarClockAddr:
@@ -42,16 +44,16 @@ func initialParentBankSysvars(source sealevel.AccountReader, parentSlot uint64, 
 				}
 			case sealevel.SysvarRecentBlockHashesAddr:
 				if resume.RecentBlockhashes != nil {
-					acct.Data = resume.RecentBlockhashes.MustMarshal()
+					acct.Data = paddedSysvarData(resume.RecentBlockhashes.MustMarshal(), len(acct.Data))
 				}
 			case sealevel.SysvarSlotHashesAddr:
 				if resume.SlotHashes != nil {
-					acct.Data = resume.SlotHashes.MustMarshal()
+					acct.Data = paddedSysvarData(resume.SlotHashes.MustMarshal(), len(acct.Data))
 				}
 			}
 		} else if key == sealevel.SysvarRecentBlockHashesAddr && persisted != nil && len(persisted.ManifestRecentBlockhashes) > 0 {
 			queue := DecodeRecentBlockhashes(persisted.ManifestRecentBlockhashes)
-			acct.Data = queue.MustMarshal()
+			acct.Data = paddedSysvarData(queue.MustMarshal(), len(acct.Data))
 		}
 		owned = append(owned, acct)
 		return nil
@@ -72,9 +74,15 @@ func seedInitialRootAnchor(tail *unrootedTail, source sealevel.AccountReader, bl
 	if block == nil || forkState == nil || block.AcctsLtHash == nil || block.PrevFeeRateGovernor == nil || block.BlockHeight == 0 {
 		return fmt.Errorf("initial fork parent is missing configured metadata")
 	}
-	sysvars, err := initialParentBankSysvars(source, block.ParentSlot, resume, persisted)
-	if err != nil {
-		return err
+	genesis := startingGenesisParent(resume, persisted)
+	var sysvars *sealevel.BankSysvars
+	if genesis != nil {
+		sysvars = genesis.sysvars
+	} else {
+		var err error
+		if sysvars, err = initialParentBankSysvars(source, block.ParentSlot, resume, persisted); err != nil {
+			return err
+		}
 	}
 	clock, hasClock := sysvars.Clock()
 	_, hasRent := sysvars.Rent()
@@ -82,7 +90,7 @@ func seedInitialRootAnchor(tail *unrootedTail, source sealevel.AccountReader, bl
 	_, hasHistory := sysvars.StakeHistory()
 	recent, hasRecent := sysvars.RecentBlockhashes()
 	hashes, hasHashes := sysvars.SlotHashes()
-	if !hasClock || !hasRent || !hasSchedule || !hasHistory || !hasRecent || !hasHashes || clock.Slot != block.ParentSlot {
+	if !hasClock || !hasRent || !hasSchedule || !hasHistory || !hasRecent || !hasHashes && genesis == nil || clock.Slot != block.ParentSlot {
 		return fmt.Errorf("initial fork parent %d has incomplete or mismatched bank sysvars", block.ParentSlot)
 	}
 	// Startup may already have activated features for the first child bank.
@@ -127,6 +135,12 @@ func seedInitialRootAnchor(tail *unrootedTail, source sealevel.AccountReader, bl
 	if resume != nil && resume.HasParentAlpenglowBlockID && resume.HasParentAlpenglowChainedMerkleRoot {
 		ctx.AlpenglowBlockID = resume.ParentAlpenglowBlockID.String()
 		ctx.AlpenglowChainedMerkleRoot = resume.ParentAlpenglowChainedMerkleRoot.String()
+	}
+	if genesis != nil {
+		// The genesis certificate names its block (0, zero ID), and the first
+		// shreds chain to a zero root.
+		ctx.AlpenglowBlockID = solana.Hash{}.String()
+		ctx.AlpenglowChainedMerkleRoot = solana.Hash{}.String()
 	}
 	tail.rootContext, tail.rootBankSysvars = ctx, sysvars
 	tail.rootEpochCaches, tail.rootForkState = global.CaptureEpochCaches(), &parentForkState

@@ -1,12 +1,15 @@
 package global
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -110,4 +113,58 @@ func TestStakeIndexFlushKeepsLatestEligibleLocationHint(t *testing.T) {
 	require.Len(t, entries, 5)
 	require.ElementsMatch(t, []accountsdb.StakeIndexEntry{future, futureOnly}, entries[3:])
 	require.Empty(t, PendingStakeEntriesSnapshot())
+}
+
+// A leader scans stakes for its epoch's first block while replay's folds move
+// index entries from RAM to the file. Every entry must be seen by every scan.
+func TestStakeScanBesideFlushMissesNothing(t *testing.T) {
+	isolateStakeIndexFlushState(t)
+	dir := t.TempDir()
+	const total = 400
+	key := func(i int) solana.PublicKey {
+		k := solana.PublicKey{0xa7}
+		binary.LittleEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	for i := range total {
+		EnqueuePendingStakePubkey(uint64(i), key(i))
+	}
+	_, err := FlushPendingStakePubkeysThrough(dir, 0)
+	require.NoError(t, err)
+
+	flushed := make(chan error, 1)
+	go func() {
+		for i := 1; i < total; i++ {
+			if _, err := FlushPendingStakePubkeysThrough(dir, uint64(i)); err != nil {
+				flushed <- err
+				return
+			}
+		}
+		flushed <- nil
+	}()
+	db := &accountsdb.AccountsDb{AcctsDir: filepath.Join(dir, "accounts")}
+	for scans := 0; ; scans++ {
+		looked := &recordingUnfoldedAccounts{seen: make(map[solana.PublicKey]int)}
+		_, err := StreamStakeAccountsFrom(context.Background(), db, looked, total, func(solana.PublicKey, *sealevel.Delegation, uint64, uint64, uint64) {})
+		require.NoError(t, err)
+		require.Len(t, looked.seen, total, "scan %d", scans)
+		for k, n := range looked.seen {
+			require.Equal(t, 1, n, "scan %d read %s more than once", scans, k)
+		}
+		select {
+		case err := <-flushed:
+			require.NoError(t, err)
+			require.Positive(t, scans)
+			return
+		default:
+		}
+	}
+}
+
+type recordingUnfoldedAccounts struct{ seen map[solana.PublicKey]int }
+
+func (r *recordingUnfoldedAccounts) LookupBatch(keys []solana.PublicKey, _ []*accounts.Account) {
+	for _, key := range keys {
+		r.seen[key]++
+	}
 }

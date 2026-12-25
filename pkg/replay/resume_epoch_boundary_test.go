@@ -4,7 +4,9 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,6 +25,29 @@ func TestInitialReplayEpochUsesRootedParentAcrossSkippedBoundary(t *testing.T) {
 	require.Equal(t, uint64(1), initialReplayEpoch(
 		schedule, 100, 0, nil,
 	))
+}
+
+// A crash while replay computed the first boundary after the snapshot leaves a
+// store that ends on the old epoch's last slot, with no computed stakes.
+func TestResumeAtEpochEndBeforeItsBoundaryWasComputed(t *testing.T) {
+	const epoch = uint64(91_001)
+	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 100, LeaderScheduleSlotOffset: 100}
+	t.Cleanup(func() {
+		global.ClearEpochStakes(epoch)
+		global.ClearEpochStakes(epoch + 1)
+	})
+	lastSlot := epoch*100 + 99
+	ms := &state.MithrilState{ManifestParentSlot: epoch*100 + 5, ManifestEpochStakes: map[uint64]string{
+		epoch: persistedEpochStakeJSON(t, epoch), epoch + 1: persistedEpochStakeJSON(t, epoch+1),
+	}}
+	resume := &ResumeState{ParentSlot: lastSlot}
+	require.NoError(t, LoadInitialEpochStakesCache(ms, resume, StartupStakesEpoch(schedule, lastSlot+1, resume), epoch))
+	require.True(t, global.HasEpochStakes(epoch))
+	require.True(t, global.HasEpochStakes(epoch+1))
+
+	// Past the boundary its computed stakes are still required.
+	resume.ParentSlot = lastSlot + 1
+	require.ErrorContains(t, LoadInitialEpochStakesCache(ms, resume, StartupStakesEpoch(schedule, lastSlot+2, resume), epoch), "no persisted epoch stakes")
 }
 
 func TestEpochBoundaryParentCtxUsesConfiguredParentState(t *testing.T) {

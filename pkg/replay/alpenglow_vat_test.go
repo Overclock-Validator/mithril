@@ -68,7 +68,7 @@ func TestApplyAlpenglowBoundaryVATOwnership(t *testing.T) {
 	}}}, 10, nil, nil)
 	require.NoError(t, err)
 
-	updated, parents, err := applyAlpenglowBoundaryVAT(db, 10, 100, map[solana.PublicKey]uint64{voteA: 1, voteB: 1})
+	updated, parents, err := applyAlpenglowBoundaryVAT(replayEpochBoundary(db), 10, 100, map[solana.PublicKey]uint64{voteA: 1, voteB: 1})
 	require.NoError(t, err)
 	require.Len(t, updated, 3)
 	require.Len(t, parents, 3)

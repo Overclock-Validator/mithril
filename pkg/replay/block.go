@@ -88,6 +88,9 @@ type BlockFetchOpts struct {
 	RepairCatchupMaxGapSlots uint64
 	// Repair request-rate ceiling override, requests/second (0 = default).
 	RepairMaxRequestsPerSecond int
+	// TurbineServeRepair answers inbound Solana repair requests. An empty Addr
+	// disables it.
+	TurbineServeRepair turbine.ServeRepairConfig
 	// Shreds-only: RPC never fetches blocks (block.rpc_fallback=false).
 	DisableRPCBlockFetch bool
 	// TurbinePrewarm: boot-time shred collector to hand over (stop + drain)
@@ -563,11 +566,11 @@ func extractAndDedupeBlockAccts(block *b.Block) ([]solana.PublicKey, int) {
 	return pubkeys, writableAccountCount
 }
 
-func includeAlpenglowParentStateAccounts(pubkeys []solana.PublicKey, alpenglowClock bool) []solana.PublicKey {
+func includeAlpenglowParentStateAccounts(pubkeys []solana.PublicKey, alpenglowClock bool, bankFeatures ...*features.Features) []solana.PublicKey {
 	if !alpenglowClock {
 		return pubkeys
 	}
-	nanoClockAddr := NanosecondClockAccountAddr()
+	nanoClockAddr := NanosecondClockAccountAddr(bankFeatures...)
 	if slices.Contains(pubkeys, nanoClockAddr) {
 		return pubkeys
 	}
@@ -720,13 +723,20 @@ func recordSysvarAccountReadStats(dst *metrics.AccountLoader, src accountsdb.Acc
 // sysvars are installed: the parent's, from the same sources the SlotHashes
 // update below uses, with the parent slot's hash at the front, exactly as
 // that update and PrepareLeaderSlotSysvars derive them.
-func blockSlotHashes(accountsDb blockAccountSource, block *b.Block, parentBankSysvars *sealevel.BankSysvars) (sealevel.SysvarSlotHashes, error) {
+func blockSlotHashes(accountsDb blockAccountSource, block *b.Block, parentBankSysvars *sealevel.BankSysvars, genesisParent ...*GenesisReplayBootstrap) (sealevel.SysvarSlotHashes, error) {
 	var slotHashes sealevel.SysvarSlotHashes
 	switch {
 	case parentBankSysvars != nil:
 		parentSlotHashes, ok := parentBankSysvars.SlotHashes()
 		if !ok {
-			return nil, errors.New("SlotHashes sysvar is absent from parent bank snapshot")
+			genesisParent = orLiveGenesisParent(genesisParent, parentBankSysvars)
+			// Only the first child of genesis has no parent SlotHashes.
+			if len(genesisParent) != 1 {
+				return nil, errors.New("SlotHashes sysvar is absent from parent bank snapshot")
+			}
+			if _, err := genesisParent[0].slotHashesAccount(block, parentBankSysvars); err != nil {
+				return nil, err
+			}
 		}
 		slotHashes = append(slotHashes, parentSlotHashes...)
 	case sealevel.SysvarCache.SlotHashes.Sysvar != nil:
@@ -752,10 +762,11 @@ func loadBlockAccountsAndUpdateSysvars(
 	parentBankSysvars *sealevel.BankSysvars,
 	planner *preparedDependencyPlanner,
 	minOverlayKeys int,
+	genesisParent ...*GenesisReplayBootstrap,
 ) (accounts.Accounts, accounts.Accounts, int, *sealevel.BankSysvars, error) {
 	var bankSysvars *sealevel.BankSysvars
 	phaseStart := time.Now()
-	slotHashes, err := blockSlotHashes(accountsDb, block, parentBankSysvars)
+	slotHashes, err := blockSlotHashes(accountsDb, block, parentBankSysvars, genesisParent...)
 	if err != nil {
 		return nil, nil, 0, bankSysvars, err
 	}
@@ -780,7 +791,7 @@ func loadBlockAccountsAndUpdateSysvars(
 	// mentions it. Pin the exact parent account (or AccountsDB's tombstone for
 	// absence) in the same batch snapshot as all other execution accounts. This
 	// preserves both the footer bounds anchor and the AccountsLtHash before-image.
-	dedupedAccts = includeAlpenglowParentStateAccounts(dedupedAccts, alpenglowClock)
+	dedupedAccts = includeAlpenglowParentStateAccounts(dedupedAccts, alpenglowClock, block.Features)
 	publicationCapacity := max(publicationMapCapacity(block, uniqueWritableAccounts, alpenglowClock), minOverlayKeys)
 	metrics.GlobalBlockReplay.AccountLoader.DedupeBlockAccounts.AddTimingSince(phaseStart)
 	ctx := context.Background()
@@ -903,11 +914,18 @@ func loadBlockAccountsAndUpdateSysvars(
 				var ok bool
 				slotHashesAcct, ok = parentBankSysvars.CloneAccount(sealevel.SysvarSlotHashesAddr)
 				if !ok {
-					panic("required SlotHashes sysvar is absent from parent bank snapshot")
+					genesisParent = orLiveGenesisParent(genesisParent, parentBankSysvars)
+					if len(genesisParent) != 1 {
+						return nil, nil, 0, nil, fmt.Errorf("required SlotHashes sysvar is absent from parent bank snapshot")
+					}
+					slotHashesAcct, err = genesisParent[0].slotHashesAccount(block, parentBankSysvars)
+					if err != nil {
+						return nil, nil, 0, nil, err
+					}
 				}
-				parentSlotHashes, ok := parentBankSysvars.SlotHashes()
-				if !ok {
-					panic("decoded SlotHashes sysvar is absent from parent bank snapshot")
+				parentSlotHashes, decoded := parentBankSysvars.SlotHashes()
+				if ok && !decoded {
+					return nil, nil, 0, nil, fmt.Errorf("decoded SlotHashes sysvar is absent from parent bank snapshot")
 				}
 				// Update mutates the slice; detach it while sharing every other
 				// decoded sysvar with the immutable parent snapshot.
@@ -933,7 +951,7 @@ func loadBlockAccountsAndUpdateSysvars(
 				// so overwrite it with the authoritative data from SysvarCache.
 				// This ensures BPF programs reading the account data directly see correct values.
 				slotHashes = *sealevel.SysvarCache.SlotHashes.Sysvar
-				newData := slotHashes.MustMarshal()
+				newData := paddedSysvarData(slotHashes.MustMarshal(), len(slotHashesAcct.Data))
 				if len(newData) != len(slotHashesAcct.Data) {
 					panic(fmt.Sprintf("SlotHashes data length mismatch: marshaled=%d, account=%d",
 						len(newData), len(slotHashesAcct.Data)))
@@ -952,7 +970,7 @@ func loadBlockAccountsAndUpdateSysvars(
 			// Now update with the new slot/bankhash
 			slotHashes.Update(block.Slot, block.ParentSlot, block.ParentBankhash)
 			newSlotHashesBytes := slotHashes.MustMarshal()
-			slotHashesAcct.Data = newSlotHashesBytes
+			slotHashesAcct.Data = paddedSysvarData(newSlotHashesBytes, len(slotHashesAcct.Data))
 			sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
 			sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
 			err = accts.SetAccountWithoutLock(sealevel.SysvarSlotHashesAddr, slotHashesAcct)
@@ -992,7 +1010,7 @@ func loadBlockAccountsAndUpdateSysvars(
 					// so overwrite it with the authoritative data from SysvarCache.
 					// This ensures BPF programs reading the account data directly see correct values.
 					recentBlockhashes := sealevel.SysvarCache.RecentBlockHashes.Sysvar
-					newData := recentBlockhashes.MustMarshal()
+					newData := paddedSysvarData(recentBlockhashes.MustMarshal(), len(recentBlockhashesAcct.Data))
 					if len(newData) != len(recentBlockhashesAcct.Data) {
 						panic(fmt.Sprintf("RecentBlockhashes data length mismatch: marshaled=%d, account=%d",
 							len(newData), len(recentBlockhashesAcct.Data)))
@@ -1422,13 +1440,14 @@ func setupInitialVoteAcctsAndStakeAccts(acctsDb *accountsdb.AccountsDb, block *b
 		// Fatal error - stake index is required for resume and must exist
 		acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 		mlog.Log.Errorf("=======================================================")
-		mlog.Log.Errorf("FATAL: stake_pubkeys.idx missing or corrupt: %v", err)
+		mlog.Log.Errorf("FATAL: cannot use stake_pubkeys.idx: %v", err)
 		mlog.Log.Errorf("=======================================================")
 		mlog.Log.Errorf("")
 		mlog.Log.Errorf("This file is required when resuming from existing AccountsDB.")
 		mlog.Log.Errorf("If this is a fresh start, the index should have been created during snapshot loading.")
 		mlog.Log.Errorf("")
-		mlog.Log.Errorf("To fix, delete AccountsDB and restart from snapshot:")
+		mlog.Log.Errorf("If the file is there, start again first: the disk may have failed one read.")
+		mlog.Log.Errorf("If it is missing or damaged, delete AccountsDB and restart from snapshot:")
 		mlog.Log.Errorf("  rm -rf %s", acctsDbDir)
 		mlog.Log.Errorf("")
 		mlog.Log.Errorf("Then set bootstrap.mode = 'new-snapshot' in config.toml")
@@ -1440,7 +1459,10 @@ func setupInitialVoteAcctsAndStakeAccts(acctsDb *accountsdb.AccountsDb, block *b
 	voteAcctStakes := delegationStakes(totals)
 
 	// Load vote accounts from AccountsDB into vote cache
-	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); err != nil {
+	if err := RebuildVoteCacheFromAccountsDB(acctsDb, block.Slot, voteAcctStakes, 0); errors.Is(err, errVoteAccountRead) {
+		mlog.Log.Errorf("FATAL: %v", err)
+		os.Exit(1)
+	} else if err != nil {
 		mlog.Log.Warnf("vote cache rebuild had errors: %v", err)
 	}
 
@@ -1516,14 +1538,16 @@ func configureInitialBlock(acctsDb *accountsdb.AccountsDb,
 	block.PrevNumSignatures = mithrilState.ManifestSignatureCount
 	block.InitialPreviousLamportsPerSignature = mithrilState.ManifestLamportsPerSignature
 
-	if mithrilState.ManifestEvictedBlockhash == "" {
+	switch {
+	case mithrilState.ManifestEvictedBlockhash != "":
+		evictedHash, err := base58.DecodeFromString(mithrilState.ManifestEvictedBlockhash)
+		if err != nil {
+			return fmt.Errorf("corrupted state file: failed to decode manifest_evicted_blockhash: %w", err)
+		}
+		block.LatestEvictedBlockhash = evictedHash
+	case !mithrilState.IsGenesisLive(): // genesis has not evicted a blockhash
 		return fmt.Errorf("state file missing manifest_evicted_blockhash - delete AccountsDB and rebuild from snapshot")
 	}
-	evictedHash, err := base58.DecodeFromString(mithrilState.ManifestEvictedBlockhash)
-	if err != nil {
-		return fmt.Errorf("corrupted state file: failed to decode manifest_evicted_blockhash: %w", err)
-	}
-	block.LatestEvictedBlockhash = evictedHash
 
 	setupInitialVoteAcctsAndStakeAccts(acctsDb, block, epochSchedule.GetEpoch(block.ParentSlot))
 	configureGlobalCtx(block)
@@ -1713,7 +1737,8 @@ func configureInitialBlockFromResume(acctsDb *accountsdb.AccountsDb,
 		// Validate that EvictedBlockhash and LastBlockhash are also present
 		// (they could be zero if decode failed in node.go)
 		var zeroHash [32]byte
-		if resumeState.EvictedBlockhash == zeroHash {
+		// A network younger than 151 blocks has not evicted a blockhash yet.
+		if resumeState.EvictedBlockhash == zeroHash && len(*resumeState.RecentBlockhashes) >= sealevel.SysvarRecentBlockhashesMaxEntries {
 			mlog.Log.Errorf("FATAL: blockhash context has RecentBlockhashes but EvictedBlockhash is zero")
 			mlog.Log.Errorf("State file may be corrupted. Delete AccountsDB directory and restart from snapshot.")
 			panic("cannot resume with zero EvictedBlockhash")
@@ -2015,6 +2040,7 @@ func ReplayBlocks(
 		startStartupStakeScan(acctsDb, saved, savedIndex)
 		defer finishStartupStakeScan()
 	}
+	defer SnapshotBuilder.SetReplaying(false)
 	rewardPublisher, _ := rpcServer.(epochRewardPublisher)
 	rewardReadPublisher, _ := rpcServer.(epochRewardReadPublisher)
 	if rewardReadPublisher != nil {
@@ -2169,12 +2195,12 @@ func ReplayBlocks(
 	}
 	isFirstSlotInEpoch := epochSchedule.FirstSlotInEpoch(startEpoch) == startSlot
 	if isFirstSlotInEpoch {
-		if err := prepareEpochBoundaryFeatureScan(replayCtx, initialParentCapitalization, expectedStatusRoot, nil, acctsDb); err != nil {
+		if err := prepareEpochBoundaryFeatureScan(replayCtx, initialParentCapitalization, expectedStatusRoot, nil, replayEpochBoundary(acctsDb)); err != nil {
 			result.Error = err
 			return result
 		}
 	}
-	replayCtx.CurrentFeatures, featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = scanAndEnableFeatures(acctsDb, replayCtx, startSlot, isFirstSlotInEpoch)
+	replayCtx.CurrentFeatures, featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = scanAndEnableFeatures(replayEpochBoundary(acctsDb), replayCtx, startSlot, isFirstSlotInEpoch)
 	if err := validateAlpenglowRuntimeFeatureSet(replayCtx.CurrentFeatures, startSlot); err != nil {
 		result.Error = err
 		return result
@@ -2216,7 +2242,7 @@ func ReplayBlocks(
 	// Node startup invokes the same helper before opening Votor so this second
 	// call is an idempotent replay-side safety check, not a separate policy.
 	snapshotEpoch := epochSchedule.GetEpoch(mithrilState.ManifestParentSlot)
-	if err := LoadInitialEpochStakesCache(mithrilState, resumeState, startEpoch, snapshotEpoch); err != nil {
+	if err := LoadInitialEpochStakesCache(mithrilState, resumeState, StartupStakesEpoch(epochSchedule, startSlot, resumeState), snapshotEpoch); err != nil {
 		result.Error = err
 		return result
 	}
@@ -2406,6 +2432,29 @@ func ReplayBlocks(
 		promoter.stop()
 		unrootedTailState.closeStakesCache()
 	}()
+	if mithrilState.IsGenesisLive() {
+		identity := ChainTipIdentity{HasAlpenglowBlockID: true, HasAlpenglowChainedMerkleRoot: true} // genesis: both zero
+		if resumeState != nil {
+			identity.AlpenglowBlockID, identity.HasAlpenglowBlockID = resumeState.ParentAlpenglowBlockID, resumeState.HasParentAlpenglowBlockID
+			identity.AlpenglowChainedMerkleRoot, identity.HasAlpenglowChainedMerkleRoot = resumeState.ParentAlpenglowChainedMerkleRoot, resumeState.HasParentAlpenglowChainedMerkleRoot
+		}
+		fork := captureReplayForkState(currentEpoch, replayCtx, partitionedEpochRewardsEnabled, partitionedRewardsInfo, rewardsCompletion, rewardsHoldBelowSlot, unrootedTailState.rewardWindowSlots)
+		lastSlotCtx, err = openStartParentBank(ctx, acctsDb, resumeState, mithrilState, epochSchedule, unrootedTailState, fork, replayCtx)
+		if err != nil {
+			result.Error = fmt.Errorf("open start bank: %w", err)
+			return result
+		}
+		if lastSlotCtx != nil {
+			// When the first block opens an epoch, startup has already applied
+			// that epoch's features to replayCtx. The boundary applies them to
+			// the parent's values, which the root anchor holds.
+			unrootedTailState.rootForkState.restore(replayCtx)
+			featuresActivatedInFirstSlot, parentFeaturesActivatedInFirstSlot = nil, nil
+			tipRuntime := *replayCtx
+			UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, replayCtx.CurrentFeatures, transactionStatuses.View(), identity, ChainTipBankMetadata{BlockHeight: unrootedTailState.rootContext.BlockHeight, Runtime: &tipRuntime}, unrootedTailState)
+			mlog.Log.Infof("replay starts with bank %s at slot %d", base58.Encode(lastSlotCtx.FinalBankhash), lastSlotCtx.Slot)
+		}
+	}
 	mlog.Log.Infof("rooted-durable: fold targets %d slots / %d MiB; retained-state budget %d MiB / %d slots", FoldBatchSlots, FoldMaxBytes>>20, WorkingSetMaxBytes>>20, unrootedTailHaltCap)
 	// Any stake-index entries still pending from a previous in-process replay
 	// attempt (rooted-checkpoint re-replay after a fork switch or finality
@@ -2506,6 +2555,7 @@ func ReplayBlocks(
 				clearAlpenglowEvidence(mithrilState, slot)
 			}
 		}
+		startDueSnapshot(ctx, promotedThrough, rootedCtx, replayCtx.CurrentFeatures, transactionStatuses, unrootedTailState)
 	}
 
 	// applyFoldOutcome applies a completed async fold on the loop thread. A
@@ -2530,6 +2580,36 @@ func ReplayBlocks(
 			return
 		}
 		applyPromotionBookkeeping(res.job.through, rootedCtx)
+	}
+
+	// unrootedBoundary is an epoch boundary computed on a parent that is not
+	// durable yet. commitEpochStakes runs for it once the parent is final, and
+	// before the fold that makes it durable: a crash between the two must not
+	// leave a store that starts in the new epoch without its stakes.
+	var unrootedBoundary *computedEpochBoundary
+	commitEpochStakes := func(boundary *computedEpochBoundary) (err error) {
+		// Persist the computed epoch stakes here: the state file is otherwise
+		// written only on graceful shutdown, so a hard crash any time after
+		// the boundary would resume in the new epoch with no stakes for it,
+		// forcing a snapshot re-bootstrap. Once per epoch; atomic tmp+rename.
+		if all := serializeAllEpochStakes(); len(all) > 0 {
+			if mithrilState.ComputedEpochStakes == nil {
+				mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
+			}
+			for e, b := range all {
+				mithrilState.ComputedEpochStakes[e] = string(b)
+			}
+			if err = mithrilState.Save(acctsDbPath); err != nil {
+				mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", boundary.epoch, err)
+			}
+		}
+		saveEpochVoteContents(acctsDbPath, boundary.scheduleEpoch)
+		// Alpenglow: install both the newly entered epoch and the future
+		// leader-schedule epoch prepared at this boundary.
+		if consensusEngine != nil {
+			installEpochTransitionAlpenglowValidatorSets(consensusEngine, boundary.epoch, boundary.scheduleEpoch)
+		}
+		return err
 	}
 
 	// foldRootedPrefix folds the rooted RAM prefix onto disk up to the SAFE
@@ -2675,6 +2755,12 @@ func ReplayBlocks(
 				promotionHolds++
 			}
 			return false
+		}
+		if unrootedBoundary != nil && promoteThrough >= unrootedBoundary.parentSlot {
+			if commitEpochStakes(unrootedBoundary) != nil {
+				return false // keep the fold back until the stakes are saved
+			}
+			unrootedBoundary = nil
 		}
 
 		if force {
@@ -2847,6 +2933,8 @@ func ReplayBlocks(
 	if resumeState != nil && resumeState.HasParentAlpenglowBlockID {
 		opts.InitialAlpenglowBlockID = resumeState.ParentAlpenglowBlockID
 		opts.HasInitialAlpenglowBlockID = true
+	} else if startingGenesisParent(resumeState, mithrilState) != nil {
+		opts.HasInitialAlpenglowBlockID = true // genesis has the zero ID
 	}
 	// Streaming execution needs the turbine batch feed; it is only ever
 	// eligible under Alpenglow with the unrooted tail (see streamingExecutor).
@@ -2860,6 +2948,7 @@ func ReplayBlocks(
 		opts.TipSafetyMargin = blockFetchOpts.TipSafetyMargin
 		opts.RepairCatchupMaxGapSlots = blockFetchOpts.RepairCatchupMaxGapSlots
 		opts.RepairMaxRequestsPerSecond = blockFetchOpts.RepairMaxRequestsPerSecond
+		opts.TurbineServeRepair = blockFetchOpts.TurbineServeRepair
 		opts.DisableRPCBlockFetch = blockFetchOpts.DisableRPCBlockFetch
 		opts.ShredSpoolDir = blockFetchOpts.ShredSpoolDir
 		opts.AlpenglowRecovery = blockFetchOpts.AlpenglowRecovery
@@ -3101,6 +3190,9 @@ func ReplayBlocks(
 			}
 		}
 
+		if unrootedBoundary != nil && sw.Slot <= unrootedBoundary.slot {
+			unrootedBoundary = nil
+		}
 		for slot := range alpenglowExecutedBlockIDs {
 			if slot >= sw.Slot {
 				delete(alpenglowExecutedBlockIDs, slot)
@@ -3634,6 +3726,7 @@ func ReplayBlocks(
 			record.FullToReady.AddTiming(ingressTimings.FullToReady)
 		}
 		start := time.Now()
+		SnapshotBuilder.SetReplaying(true)
 		foldBusyAtStart := promoter.busyThrough(start)
 
 		// Notify block source we're starting execution - in near-tip mode this
@@ -3714,12 +3807,32 @@ func ReplayBlocks(
 			if halted {
 				break
 			}
-			if err := requireDurableEpochBoundaryParent(block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot); err != nil {
-				result.Error = err
-				mlog.Log.Errorf("%v", err)
-				break
+			// The previous boundary's stakes become current now, whether or not
+			// finality has caught up with it.
+			if unrootedBoundary != nil {
+				commitEpochStakes(unrootedBoundary)
+				unrootedBoundary = nil
 			}
-			mlog.Log.FileOnlyf("epoch boundary: settled rooted parent %d into AccountsDB before epoch-wide scans", boundaryParentSlot)
+			boundaryBank := replayEpochBoundary(acctsDb)
+			if unrootedTailState != nil {
+				boundaryBank.stakesCache = unrootedTailState.stakesCache
+			}
+			parentDurable := true
+			if err := requireDurableEpochBoundaryParent(block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot); err != nil {
+				if lastSlotCtx == nil {
+					result.Error = err
+					mlog.Log.Errorf("%v", err)
+					break
+				}
+				// The parent's finality can depend on votes for this block, or
+				// arrive in a later block's footer, so waiting for it could
+				// wait forever. Read the parent through the unrooted tail.
+				parentDurable = false
+				boundaryBank.readThrough(unrootedTailState)
+				mlog.Log.Infof("epoch boundary at slot %d: parent %d is not final yet (durable through %d); reading it from memory", block.Slot, boundaryParentSlot, mithrilState.LastRootedSlot)
+			} else {
+				mlog.Log.FileOnlyf("epoch boundary: settled rooted parent %d into AccountsDB before epoch-wide scans", boundaryParentSlot)
+			}
 
 			mlog.Log.Infof("")
 			mlog.Log.Infof("=== Epoch Boundary ===")
@@ -3738,23 +3851,19 @@ func ReplayBlocks(
 					boundaryParentSysvars = unrootedTailState.rootBankSysvars
 				}
 			}
-			if err := prepareEpochBoundaryFeatureScan(replayCtx, parentCapitalization, boundaryParentSlot, boundaryParentSysvars, acctsDb); err != nil {
+			if err := prepareEpochBoundaryFeatureScan(replayCtx, parentCapitalization, boundaryParentSlot, boundaryParentSysvars, boundaryBank); err != nil {
 				result.Error = err
 				break
 			}
-			replayCtx.CurrentFeatures, newlyActivatedFeatures, parentNewlyActivatedFeatures = scanAndEnableFeatures(acctsDb, replayCtx, currentSlot, true)
+			replayCtx.CurrentFeatures, newlyActivatedFeatures, parentNewlyActivatedFeatures = scanAndEnableFeatures(boundaryBank, replayCtx, currentSlot, true)
 			applyAlpenglowRuntimeFeatureOverrides(replayCtx.CurrentFeatures, currentSlot)
 			partitionedEpochRewardsEnabled = replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochReward) || replayCtx.CurrentFeatures.IsActive(features.EnablePartitionedEpochRewardsSuperfeature)
 			boundaryParentCtx := lastSlotCtx
 			if boundaryParentCtx == nil {
 				boundaryParentCtx = epochBoundaryParentCtx(acctsDb, block, currentEpoch, replayCtx.CurrentFeatures)
 			}
-			var epochStakesCache *StakesCache
-			if unrootedTailState != nil {
-				epochStakesCache = unrootedTailState.stakesCache
-			}
 			global.WithVoteCacheJournalSlot(block.Slot, func() {
-				partitionedRewardsInfo = handleEpochTransitionWithCache(acctsDb, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts, epochStakesCache)
+				partitionedRewardsInfo = handleEpochTransition(boundaryBank, partitionedEpochRewardsEnabled, boundaryParentCtx, replayCtx, epochSchedule, replayCtx.CurrentFeatures, block, currentEpoch, rpcc, dbgOpts)
 			})
 			rewardsCompletion = partitionedRewardsCompletion{}
 			currentEpoch = block.Epoch
@@ -3780,33 +3889,15 @@ func ReplayBlocks(
 					block.Slot, partitionedRewardsInfo.NumRewardPartitionsRemaining)
 			}
 
-			// Persist the freshly computed epoch stakes NOW: the state file is
-			// otherwise written only on graceful shutdown, so a hard crash any
-			// time after the boundary would resume at R+1 in the new epoch with
-			// no stakes for it — forcing a snapshot re-bootstrap and defeating
-			// the manifest-recovery design. Once per epoch; atomic tmp+rename.
-			if mithrilState != nil {
-				if all := serializeAllEpochStakes(); len(all) > 0 {
-					if mithrilState.ComputedEpochStakes == nil {
-						mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
-					}
-					for e, b := range all {
-						mithrilState.ComputedEpochStakes[e] = string(b)
-					}
-					if serr := mithrilState.Save(acctsDbPath); serr != nil {
-						mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", currentEpoch, serr)
-					}
-				}
-			}
-
-			// Alpenglow: install both the newly entered epoch and the future
-			// leader-schedule epoch prepared at this boundary.
-			if consensusEngine != nil {
-				installEpochTransitionAlpenglowValidatorSets(
-					consensusEngine,
-					currentEpoch,
-					epochSchedule.LeaderScheduleEpoch(block.Slot),
-				)
+			// A fork switch can still replace a parent that is not final, and
+			// with it these stakes. The state file and the validator sets
+			// cannot take them back, so they wait until it is durable. Until
+			// then a restart resumes before this block and computes it again.
+			computed := &computedEpochBoundary{slot: block.Slot, parentSlot: boundaryParentSlot, epoch: currentEpoch, scheduleEpoch: epochSchedule.LeaderScheduleEpoch(block.Slot)}
+			if parentDurable || computed.scheduleEpoch == computed.epoch {
+				commitEpochStakes(computed)
+			} else {
+				unrootedBoundary = computed
 			}
 
 			if len(newlyActivatedFeatures) != 0 {
@@ -3843,20 +3934,15 @@ func ReplayBlocks(
 		}
 
 		// post-epoch boundary rewards distribution
-		if partitionedEpochRewardsEnabled && partitionedRewardsInfo != nil && currentSlot >= partitionedRewardsInfo.FirstStakingRewardSlot && partitionedRewardsInfo.NumRewardPartitionsRemaining > 0 {
-			distributedAccts, parentDistributedAccts, stakeCommissions := distributePartitionedEpochRewardsForSlot(acctsDb, lastSlotCtx, block.EpochUpdatedAccts, replayCtx, partitionedRewardsInfo, currentSlot, block.BlockHeight, block.Epoch)
-			if err := replaceInflationRewardRecords(block, distributedAccts, parentDistributedAccts, rpc.RewardTypeStaking, stakeCommissions); err != nil {
-				result.Error = err
-				mlog.Log.Errorf("%v", err)
-				break
-			}
-			block.EpochUpdatedAccts = append(block.EpochUpdatedAccts, distributedAccts...)
-			block.ParentEpochUpdatedAccts = append(block.ParentEpochUpdatedAccts, parentDistributedAccts...)
+		distribution := partitionedRewardsInfo
+		if !partitionedEpochRewardsEnabled {
+			distribution = nil
 		}
-
-		block.EpochUpdatedAccts, block.ParentEpochUpdatedAccts = coalesceEpochAccountUpdates(
-			block.EpochUpdatedAccts, block.ParentEpochUpdatedAccts,
-		)
+		if err := distributeEpochRewardsForBlock(acctsDb, lastSlotCtx, replayCtx, distribution, block); err != nil {
+			result.Error = err
+			mlog.Log.Errorf("%v", err)
+			break
+		}
 
 		processBlockStart := time.Now()
 		metrics.GlobalBlockReplay.PreprocessBlock.AddTiming(processBlockStart.Sub(start))
@@ -3959,7 +4045,9 @@ func ReplayBlocks(
 			AlpenglowChainedMerkleRoot:    solana.Hash(block.AlpenglowLastChainedRoot),
 			HasAlpenglowChainedMerkleRoot: block.HasAlpenglowLastChainedRoot,
 		}
-		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, block.Features, statuses, identity, ChainTipBankMetadata{BlockHeight: block.BlockHeight, EpochRewardPlan: RewardPlanForDistribution(partitionedRewardsInfo)}, unrootedTailState)
+		tipRuntime := *replayCtx
+		tipRuntime.Capitalization = lastSlotCtx.SupplyAfter(tipRuntime.Capitalization) // replayCtx follows below
+		UpdateChainTipFromSlotCtxWithBankMetadata(lastSlotCtx, block.Features, statuses, identity, ChainTipBankMetadata{BlockHeight: block.BlockHeight, EpochRewardPlan: RewardPlanForDistribution(partitionedRewardsInfo), Runtime: &tipRuntime}, unrootedTailState)
 		if block.HasAlpenglowBlockID {
 			global.SetAlpenglowBlockID(block.Slot, solana.Hash(block.AlpenglowBlockID))
 		}
@@ -4007,7 +4095,7 @@ func ReplayBlocks(
 			rpcServer.SetSlotCtx(lastSlotCtx)
 		}
 
-		replayCtx.Capitalization -= lastSlotCtx.LamportsBurnt
+		replayCtx.Capitalization = lastSlotCtx.SupplyAfter(replayCtx.Capitalization)
 
 		// Rooted-durable: capture this slot's end-of-slot resume context (deep-copied,
 		// no pointers into the global SysvarCache) and retain it in the tail until
@@ -4073,11 +4161,12 @@ func ReplayBlocks(
 			metrics.GlobalBlockReplay.ResumeContext.AddTimingSince(resumeContextStart)
 		}
 
-		// Clear ManifestEpochStakes after first replayed slot past snapshot
-		// This frees memory and ensures we don't use stale manifest data on restart
-		if block.Slot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
+		// Drop ManifestEpochStakes once the store has moved past the snapshot.
+		// Until then a restart begins at the snapshot slot and needs them, and
+		// the state file can be saved before that.
+		if mithrilState.LastRootedSlot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
 			mithrilState.ClearManifestEpochStakes()
-			mlog.Log.Debugf("cleared manifest_epoch_stakes after replaying past snapshot slot")
+			mlog.Log.Debugf("cleared manifest_epoch_stakes after the store moved past the snapshot slot")
 		}
 
 		// Check for cancellation immediately after block completes.
@@ -4120,6 +4209,7 @@ func ReplayBlocks(
 
 			// Serialize all epoch stakes for persistence
 			result.ComputedEpochStakes = serializeAllEpochStakes()
+			unrootedBoundary.dropStakes(result.ComputedEpochStakes)
 
 			// Write state immediately via callback (eliminates timing window for hard kills)
 			if onCancelWriteState != nil {
@@ -4197,6 +4287,7 @@ func ReplayBlocks(
 		// Stop before per-slot logging, summary generation, and metric export so
 		// PostProcessBlock accounts only for execution-critical state publication.
 		slotReplayEnd := time.Now()
+		SnapshotBuilder.SetReplaying(false)
 		metrics.GlobalBlockReplay.CompletedUnixNano = slotReplayEnd.UnixNano()
 		metrics.GlobalBlockReplay.PostProcessBlock.AddTiming(slotReplayEnd.Sub(postProcessBlockStart))
 		slotReplayDuration := slotReplayEnd.Sub(start)
@@ -4542,6 +4633,7 @@ func ReplayBlocks(
 
 	// Serialize all epoch stakes for persistence
 	result.ComputedEpochStakes = serializeAllEpochStakes()
+	unrootedBoundary.dropStakes(result.ComputedEpochStakes)
 
 	return result
 }
@@ -5371,6 +5463,7 @@ func ProcessBlock(
 	transactionStatuses *TransactionStatusCache,
 	alpenglowClock bool,
 	parentBankSysvars *sealevel.BankSysvars,
+	genesisParent ...*GenesisReplayBootstrap,
 ) (*sealevel.SlotCtx, error) {
 	if block == nil {
 		return nil, errors.New("validate transaction messages: nil block")
@@ -5425,7 +5518,7 @@ func ProcessBlock(
 	start := time.Now()
 	exec.setReplayStage("load_accounts")
 	loadAcctsRegion := trace.StartRegion(exec.ctx, "LoadBlockAccounts")
-	accts, parentAccts, accountMapCapacity, bankSysvars, err := loadBlockAccountsAndUpdateSysvars(exec.blockSrc, block, epochSchedule, alpenglowClock, parentBankSysvars, planner, 0)
+	accts, parentAccts, accountMapCapacity, bankSysvars, err := loadBlockAccountsAndUpdateSysvars(exec.blockSrc, block, epochSchedule, alpenglowClock, parentBankSysvars, planner, 0, genesisParent...)
 	loadAcctsRegion.End()
 	if err != nil {
 		return nil, fmt.Errorf("load slot accounts and update sysvars at slot %d: %w", block.Slot, err)

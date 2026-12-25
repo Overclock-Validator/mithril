@@ -140,6 +140,9 @@ func calculateEpochInflationRewards(
 ) uint64 {
 	slotInYear := rewards.SlotInYearForInflation(epochSchedule, slotsPerYear, epoch, f)
 	validatorRate := inflation.Validator(slotInYear)
+	// slotsPerYear is the rate this node started with. The slot time may have
+	// changed since, or the node may have started after an earlier change.
+	slotsPerYear = rewards.SlotsPerYearAt(epochSchedule, slotsPerYear, epochSchedule.FirstSlotInEpoch(epoch), f)
 	epochDurationInYears := float64(epochSchedule.SlotsInEpoch(epoch)) / slotsPerYear
 	return uint64(validatorRate * float64(capitalization) * epochDurationInYears)
 }
@@ -171,15 +174,15 @@ func newEpochInflationState(
 // changes capitalization, and both its old and new versions participate in the
 // boundary bank hash/LtHash calculation.
 func stageEpochInflationAccount(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	readSlot, storeSlot uint64,
 	replayCtx *ReplayCtx,
 	epochSchedule *sealevel.SysvarEpochSchedule,
 	f *features.Features,
 	newEpoch, epochStartCapitalization, additionalValidatorRewards uint64,
 ) (*accounts.Account, *accounts.Account, error) {
-	key := VoteRewardAccountAddr()
-	parent, err := acctsDb.GetAccount(readSlot, key)
+	key := VoteRewardAccountAddr(f)
+	parent, err := bank.GetAccount(readSlot, key)
 	if err != nil {
 		if !errors.Is(err, accountsdb.ErrNoAccount) {
 			return nil, nil, fmt.Errorf("load vote reward account at slot %d: %w", readSlot, err)
@@ -208,7 +211,7 @@ func stageEpochInflationAccount(
 		Prev:    prev,
 	})
 
-	rnt := sealevel.SysvarCache.Rent.Sysvar
+	rnt := bank.rent()
 	if rnt == nil {
 		return nil, nil, fmt.Errorf("rent sysvar unavailable while storing vote reward account")
 	}
@@ -244,12 +247,12 @@ func loadEpochInflationAccountStateForReplay(slotCtx *sealevel.SlotCtx) (EpochIn
 	// already targets the new epoch, while the parent still contains only the
 	// previous epoch's inflation state.
 	if slotCtx.Accounts != nil {
-		if acct, err := slotCtx.GetAccount(VoteRewardAccountAddr()); err == nil && acct != nil {
+		if acct, err := slotCtx.GetAccount(VoteRewardAccountAddr(slotCtx.Features)); err == nil && acct != nil {
 			return decodeEpochInflationAccountFromAcct(acct, slotCtx.Slot)
 		}
 	}
 
-	acct, err := slotCtx.GetAccountFromAccountsDb(VoteRewardAccountAddr())
+	acct, err := slotCtx.GetAccountFromAccountsDb(VoteRewardAccountAddr(slotCtx.Features))
 	if err != nil {
 		return EpochInflationAccountState{}, fmt.Errorf("load vote reward account at parent slot %d: %w", slotCtx.ParentSlot, err)
 	}

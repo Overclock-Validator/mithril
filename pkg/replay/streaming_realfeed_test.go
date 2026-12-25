@@ -249,7 +249,7 @@ func (rig *realFeedRig) broadcastPrefix(session *turbine.BroadcastSession) {
 // broadcastCompletion sends the footer carrying the expected bank hash and
 // the ending tick, which completes the slot.
 func (rig *realFeedRig) broadcastCompletion(session *turbine.BroadcastSession, expectedBankhash []byte) {
-	require.NoError(rig.t, session.BroadcastFooter(solana.HashFromBytes(expectedBankhash), 1_700_000_000_000_000_000, nil, nil))
+	require.NoError(rig.t, session.BroadcastFooter(solana.HashFromBytes(expectedBankhash), 1_700_000_000_000_000_000, nil, nil, nil))
 	require.NoError(rig.t, session.BroadcastEndingTickLast(solana.Hash{realFeedTickHashByte}))
 }
 

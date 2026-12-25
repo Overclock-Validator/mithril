@@ -35,7 +35,7 @@ func (rpcServer *RpcServer) GetEpochInfo(ctx context.Context, p jsonrpc.RawParam
 		BlockHeight:      global.BlockHeight(),
 		Epoch:            global.Epoch(),
 		SlotIndex:        slotIndex,
-		SlotsInEpoch:     432000,
+		SlotsInEpoch:     rpcServer.epochSchedule.SlotsInEpoch(epoch),
 		TransactionCount: global.TransactionCount(),
 	}
 

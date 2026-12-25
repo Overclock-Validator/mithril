@@ -148,7 +148,7 @@ func branchComparisonRun(tb testing.TB, wires [][]byte, txns []solana.Transactio
 			stats.batches++
 			entryBytes += size
 		}
-		if err := session.BroadcastFooter(solana.Hash{1}, 0, nil, nil); err != nil {
+		if err := session.BroadcastFooter(solana.Hash{1}, 0, nil, nil, nil); err != nil {
 			tb.Fatal(err)
 		}
 		if err := session.BroadcastEndingTickLast(builder.CurrentEntryHash()); err != nil {

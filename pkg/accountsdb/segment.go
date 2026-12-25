@@ -521,6 +521,46 @@ func ReadSegmentManifestContext(path string) (*SegmentManifest, error) {
 	return m, nil
 }
 
+// readManifestBankhashes reads a manifest's prefix and bank hashes, a few KiB
+// in front of records that can take megabytes. It does not check the CRC: use
+// it to compare, and ReadSegmentManifest for values to store.
+func readManifestBankhashes(path string) ([]SlotBankhash, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	const prefixSize = 4 + 4 + 1 + 5*8 + 4 + 4 // the fixed prefix and the bank hash count
+	const hashSize = 8 + 32
+	var prefix [prefixSize]byte
+	if _, err := io.ReadFull(f, prefix[:]); err != nil {
+		return nil, ErrTornManifest
+	}
+	d := &manifestDecoder{data: prefix[:]}
+	if err := decodeManifestPrefix(d, &SegmentManifest{}); err != nil {
+		return nil, err
+	}
+	n, err := d.u32()
+	if err != nil || uint64(n) > uint64(info.Size())/hashSize {
+		return nil, ErrTornManifest
+	}
+	raw := make([]byte, int(n)*hashSize)
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return nil, ErrTornManifest
+	}
+	out := make([]SlotBankhash, n)
+	for i := range out {
+		row := raw[i*hashSize:]
+		out[i].Slot = binary.LittleEndian.Uint64(row)
+		copy(out[i].Bankhash[:], row[8:hashSize])
+	}
+	return out, nil
+}
+
 // readManifestHeader parses only the fixed prefix — no CRC validation.
 func readManifestHeader(path string) (ManifestHeader, error) {
 	f, err := os.Open(path)

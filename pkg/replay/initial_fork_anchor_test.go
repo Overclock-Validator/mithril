@@ -115,3 +115,22 @@ func TestInitialForkAnchorUsesCheckpointCapitalizationBeforeMigration(t *testing
 	require.Equal(t, uint64(123), restored.Capitalization)
 	require.Equal(t, uint64(456), working.ctx.Capitalization)
 }
+
+// A resume rebuilds these accounts from lists. A young network has not filled
+// them, and the padding is part of the account hash.
+func TestResumedSysvarAccountsKeepTheirSize(t *testing.T) {
+	source := initialAnchorSource(t)
+	resume := &ResumeState{ParentSlot: 7,
+		RecentBlockhashes: &sealevel.SysvarRecentBlockhashes{{Blockhash: [32]byte{1}}},
+		SlotHashes:        &sealevel.SysvarSlotHashes{{Slot: 6, Hash: [32]byte{6}}},
+	}
+	for _, key := range []solana.PublicKey{sealevel.SysvarRecentBlockHashesAddr, sealevel.SysvarSlotHashesAddr} {
+		stored := source.accounts[key]
+		stored.Data = append(stored.Data, make([]byte, 500)...)
+		sysvars, err := initialParentBankSysvars(source, 7, resume, &state.MithrilState{})
+		require.NoError(t, err)
+		got, ok := sysvars.AccountView(key)
+		require.True(t, ok)
+		require.Len(t, got.Data, len(stored.Data))
+	}
+}

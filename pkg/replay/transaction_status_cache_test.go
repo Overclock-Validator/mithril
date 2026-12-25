@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -28,6 +29,25 @@ func statusCacheTestTransaction(blockhashByte, messageByte, signatureByte byte) 
 
 func statusCacheTestBlock(slot uint64, txs ...*solana.Transaction) *b.Block {
 	return &b.Block{Slot: slot, ParentSlot: slot - 1, Transactions: txs}
+}
+
+func TestGenesisTransactionStatusCheckpointAfterRoot(t *testing.T) {
+	cache := NewTransactionStatusCache()
+	for slot := uint64(1); slot <= maxTransactionStatusRoots+1; slot++ {
+		require.NoError(t, cache.CommitBlock(statusCacheTestBlock(slot)))
+		cache.Root(slot)
+		cache.Root(slot) // Repeating the durable watermark must not double count.
+		if slot != 1 && slot != maxTransactionStatusRoots && slot != maxTransactionStatusRoots+1 {
+			continue
+		}
+		data, err := cache.SnapshotThrough(slot)
+		require.NoError(t, err)
+		restored, err := NewTransactionStatusCacheFromSnapshot(data)
+		require.NoError(t, err)
+		require.True(t, restored.CoverageComplete())
+		require.Equal(t, slot, restored.RootedThrough())
+		require.Equal(t, uint16(min(slot, maxTransactionStatusRoots)), restored.rootedSinceSeed)
+	}
 }
 
 func TestTransactionStatusCacheRejectsAncestorMessageWithDifferentSignature(t *testing.T) {
@@ -266,6 +286,44 @@ func snapshotStatusCacheStatusForTx(t *testing.T, tx *solana.Transaction, keyInd
 		RecentBlockhash: [32]byte(tx.Message.RecentBlockhash),
 		KeyIndex:        keyIndex,
 		Keys:            [][txstatus.CachedKeySize]byte{imported},
+	}
+}
+
+// The status cache file of a snapshot must bring back the same view: every
+// transaction up to its slot, none after it, and complete coverage, both while
+// the window still reaches back to genesis and once it no longer does.
+func TestStatusCacheFileRestoresTheSameView(t *testing.T) {
+	cache := NewTransactionStatusCache()
+	tx := func(slot uint64) *solana.Transaction {
+		return statusCacheTestTransaction(byte(slot), byte(slot>>8), byte(slot))
+	}
+	for slot := uint64(1); slot <= maxTransactionStatusRoots+20; slot++ {
+		require.NoError(t, cache.CommitBlock(statusCacheTestBlock(slot, tx(slot))))
+		if slot != 5 && slot != maxTransactionStatusRoots-1 && slot != maxTransactionStatusRoots+20 {
+			continue
+		}
+		through := slot - 2
+		cache.Root(through)
+		file, err := cache.CaptureStatusCacheFile(through)
+		require.NoError(t, err)
+		var out bytes.Buffer
+		require.NoError(t, file.WriteStatusCache(&out))
+		require.Equal(t, file.Size(), int64(out.Len()))
+
+		deltas, err := txstatus.DecodeAgaveSnapshot(out.Bytes())
+		require.NoError(t, err)
+		restored, err := NewTransactionStatusCacheFromAgaveSnapshot(deltas, through)
+		require.NoError(t, err)
+		require.True(t, restored.CoverageComplete())
+		for _, seen := range []uint64{through, through - 1, max(through, maxTransactionStatusRoots) - maxTransactionStatusRoots + 1} {
+			again := statusCacheTestBlock(slot+1, tx(seen))
+			again.ParentSlot = through
+			var processed *AncestorAlreadyProcessedTransactionMessagesError
+			require.ErrorAs(t, restored.ValidateBlock(again), &processed, "slot %d in a snapshot at %d", seen, through)
+		}
+		later := statusCacheTestBlock(slot+1, tx(slot))
+		later.ParentSlot = through
+		require.NoError(t, restored.ValidateBlock(later), "slot %d is not in a snapshot at %d", slot, through)
 	}
 }
 

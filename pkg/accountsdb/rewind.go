@@ -1,6 +1,8 @@
 package accountsdb
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -95,10 +97,10 @@ func (db *AccountsDb) manifestPathEither(throughSlot, fileId uint64) (string, bo
 // interrupted rewind may have skipped after already rolling the meta back to
 // this boundary. Idempotent and best-effort: it only clears the leftovers so
 // RecoverFoldState stops flagging a rewind in progress. Caller holds foldMu.
-func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
+func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) error {
 	entries, err := os.ReadDir(db.AcctsDir)
 	if err != nil {
-		return
+		return nil
 	}
 	rewoundDir := filepath.Join(db.AcctsDir, "rewound")
 	madeDir := false
@@ -109,17 +111,30 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
 			continue
 		}
 		path := filepath.Join(db.AcctsDir, name)
+		dataName := strings.TrimSuffix(name, segManifestRewoundSuffix)
 		m, rerr := ReadSegmentManifest(path)
-		if rerr != nil || m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
+		if rerr != nil {
+			// Only undone folds are parked, and the index is already back at the
+			// boundary: all that is lost is which bank hashes this one wrote.
+			slot, _, ok := parseDataFileName(dataName)
+			if !ok || slot <= throughSlot {
+				continue
+			}
+			mlog.Log.Warnf("accountsdb: rewind finalize: parked manifest %s is unreadable (%v); removing every bank hash above slot %d", name, rerr, throughSlot)
+			if err := db.deleteBankhashesAbove(throughSlot); err != nil {
+				return err
+			}
+		} else if m.Kind != ManifestKindFold || m.ThroughSlot <= throughSlot {
 			continue // keep anything at/below the boundary
+		} else if err := db.deleteUndoneBankhashes(throughSlot, m); err != nil {
+			return err // still parked, so the next attempt finds it
 		}
 		if !madeDir {
 			if mkerr := os.MkdirAll(rewoundDir, 0o755); mkerr != nil {
-				return
+				return nil
 			}
 			madeDir = true
 		}
-		dataName := SegmentDataName(m.ThroughSlot, m.FileId)
 		for src, dst := range map[string]string{
 			filepath.Join(db.AcctsDir, dataName): filepath.Join(rewoundDir, dataName),
 			path:                                 filepath.Join(rewoundDir, name),
@@ -133,6 +148,58 @@ func (db *AccountsDb) finalizeParkedRewindLeftoversLocked(throughSlot uint64) {
 	if moved {
 		_ = fsyncDir(db.AcctsDir)
 	}
+	return nil
+}
+
+// deleteUndoneBankhashes removes the bank hashes of undone folds. The
+// replacement fork may skip one of their slots and so never overwrite its row,
+// which would then answer for a block that is not on the chain. Call it once
+// the index is back at throughSlot and before the parked manifests move: until
+// then a crash or an error leaves everything needed to finish.
+func (db *AccountsDb) deleteUndoneBankhashes(throughSlot uint64, undone ...*SegmentManifest) error {
+	batch := db.BankHashStore.NewBatch()
+	defer batch.Close()
+	for _, m := range undone {
+		for _, bh := range m.Bankhashes {
+			if bh.Slot <= throughSlot {
+				continue
+			}
+			key := bankhashKey(bh.Slot)
+			if err := batch.Delete(key[:], nil); err != nil {
+				return fmt.Errorf("accountsdb: rewind: delete bank hash at slot %d: %w", bh.Slot, err)
+			}
+		}
+	}
+	if batch.Empty() {
+		return nil
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("accountsdb: rewind: delete undone bank hashes: %w", err)
+	}
+	return nil
+}
+
+// deleteBankhashesAbove removes every bank hash above throughSlot. It reads
+// the whole store: keys are little-endian, so slots are not in order.
+func (db *AccountsDb) deleteBankhashesAbove(throughSlot uint64) error {
+	iter, err := db.BankHashStore.NewIter(nil)
+	if err != nil {
+		return fmt.Errorf("accountsdb: rewind: read bank hashes: %w", err)
+	}
+	batch := db.BankHashStore.NewBatch()
+	defer batch.Close()
+	for ok := iter.First(); ok && err == nil; ok = iter.Next() {
+		if key := iter.Key(); len(key) == 8 && binary.LittleEndian.Uint64(key) > throughSlot {
+			err = batch.Delete(key, nil)
+		}
+	}
+	if err = errors.Join(err, iter.Error(), iter.Close()); err == nil && !batch.Empty() {
+		err = batch.Commit(pebble.Sync)
+	}
+	if err != nil {
+		return fmt.Errorf("accountsdb: rewind: delete bank hashes above slot %d: %w", throughSlot, err)
+	}
+	return nil
 }
 
 // RewindToBatchBoundary restores the index to the state as of the fold batch
@@ -206,7 +273,9 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 		// A prior rewind may have rolled the meta back to this boundary but
 		// crashed before moving the undone files aside — finalize any leftover
 		// parked manifests now so recovery stops reporting a rewind in progress.
-		db.finalizeParkedRewindLeftoversLocked(throughSlot)
+		if err := db.finalizeParkedRewindLeftoversLocked(throughSlot); err != nil {
+			return res, err
+		}
 		return res, nil // already at the target boundary
 	}
 
@@ -334,6 +403,14 @@ func (db *AccountsDb) rewindToBatchBoundaryLocked(throughSlot uint64) (RewindRes
 	}
 
 	fire(db.rewindHooks.afterIndex)
+
+	undone := make([]*SegmentManifest, 0, meta.BatchSeq-seqT)
+	for seq := seqT + 1; seq <= meta.BatchSeq; seq++ {
+		undone = append(undone, bySeq[seq].manifest)
+	}
+	if err := db.deleteUndoneBankhashes(throughSlot, undone...); err != nil {
+		return res, err
+	}
 
 	// Step 3: move the undone segments + parked manifests aside (forensics).
 	rewoundDir := filepath.Join(db.AcctsDir, "rewound")

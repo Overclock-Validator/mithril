@@ -89,3 +89,42 @@ func TestNearTipHandoffWithoutRPCBlockFetch(t *testing.T) {
 		}
 	}
 }
+
+// Catchup ended with slots 101 to 103 staged, 104 to 109 already sent to the
+// emitter and 110 on staged again. Replay waited for slot 101 for good.
+func TestHandoffRunwayCountsBlocksAlreadyWithTheEmitter(t *testing.T) {
+	for _, missing := range []uint64{0, 106} {
+		bs := NewBlockSource(&BlockSourceOpts{
+			SourceType: BlockSourceTurbine, TurbineBindAddr: "127.0.0.1:0", StartSlot: 101, DisableRPCBlockFetch: true,
+		})
+		bs.repairCatchupPending.Store(false)
+		bs.isNearTip.Store(true)
+		bs.liveStreamConnected.Store(true)
+		bs.lastExecutedSlot.Store(100)
+		bs.liveLastStreamSlot.Store(120)
+		bs.lastEmittedBlockSlot = 100
+		bs.nextSlotToSend = 101
+		staged := 0
+		for slot := uint64(101); slot <= 120; slot++ {
+			blk := &b.Block{Slot: slot, SourceParentSlot: slot - 1, FromLiveStream: true}
+			switch {
+			case slot == missing:
+			case slot >= 104 && slot < 110:
+				bs.reorderBuffer[slot] = blk
+			default:
+				bs.bufferLiveStreamBlock(blk)
+				staged++
+			}
+		}
+		bs.maybePrepareLiveHandoff()
+		if missing != 0 { // a real hole still has to be repaired first
+			require.Zero(t, bs.liveHandoffSlot.Load())
+			require.Len(t, bs.liveStagingBuffer, staged)
+			continue
+		}
+		require.Equal(t, uint64(101), bs.liveHandoffSlot.Load())
+		require.Len(t, bs.resultQueue, staged)
+		require.Len(t, bs.reorderBuffer, 6)
+		require.Empty(t, bs.liveStagingBuffer)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sigverify"
 	"github.com/gagliardetto/solana-go"
 )
@@ -20,7 +21,9 @@ import (
 type LeaderForSlotFunc func(slot uint64) (solana.PublicKey, bool)
 
 type UDPReceiver struct {
-	Addr string
+	Addr        string
+	localAddrMu sync.RWMutex
+	localAddr   *net.UDPAddr
 
 	assembler *SlotAssembler
 	// A reset must be atomic with respect to both network ingestion and spool
@@ -31,6 +34,9 @@ type UDPReceiver struct {
 	completionPool *slotCompletionPool
 	leaderForSlot  LeaderForSlotFunc
 	repairClient   *repairClient
+	serveRepairCfg *ServeRepairConfig
+	serveRepair    atomic.Pointer[ServeRepairServer]
+	recovered      chan []*Shred // data shreds rebuilt by recovery, for serving
 	retransmitCfg  *RetransmitConfig
 	retransmitter  *Retransmitter
 	sigCache       shredSigCache
@@ -115,6 +121,7 @@ type ReceiverStats struct {
 	LastNonCanonicalGot   solana.Hash
 	LastNonCanonicalWant  solana.Hash
 	Repair                RepairStats
+	ServeRepair           ServeRepairStats
 	LastPacketUnix        int64
 	LastDataSlot          uint64
 	LastBlockSlot         uint64
@@ -229,6 +236,69 @@ func (r *UDPReceiver) SetRepairPeerSource(holder *identity.Holder, source func()
 	r.assembler.streamRepairWake = client.priorityWake
 	r.assembler.mu.Unlock()
 	return nil
+}
+
+// SetServeRepair turns on repair serving from the receiver's verified shred
+// spool. Call it after SetShredSpool and SetLeaderForSlot; cfg.Store is filled
+// in from the spool.
+func (r *UDPReceiver) SetServeRepair(cfg ServeRepairConfig) error {
+	if r.spool == nil {
+		return errors.New("serve repair requires a shred spool")
+	}
+	if r.leaderForSlot == nil {
+		return errors.New("serve repair requires leader lookup for verified shred ingestion")
+	}
+	if cfg.Addr == "" {
+		return errors.New("serve repair bind address is required")
+	}
+	if cfg.Identity == nil {
+		return errors.New("serve repair identity is required")
+	}
+	cfg.Store = r.spool
+	r.serveRepairCfg = &cfg
+	if cfg.History != nil {
+		r.spool.SetRepairHistory(cfg.History)
+	}
+	recovered := make(chan []*Shred, recoveredShredQueue)
+	r.recovered = recovered
+	r.assembler.SetServedBlockSink(func(slot uint64, block *servedBlock, shreds []*Shred) {
+		if block != nil {
+			cfg.History.recordBlock(slot, block)
+		}
+		if len(shreds) == 0 {
+			return
+		}
+		select {
+		case recovered <- shreds:
+		default: // serving is best effort and must not delay a block
+		}
+	})
+	return nil
+}
+
+// recoveredShredQueue is how many completed slots may wait for their recovered
+// shreds to be written.
+const recoveredShredQueue = 64
+
+// storeRecovered writes the data shreds rebuilt from coding shreds, which the
+// receive path never saw, so that they can be served too. Recovery checked
+// them against the FEC set's signed root and restored their proofs.
+func (r *UDPReceiver) storeRecovered(ctx context.Context, recovered <-chan []*Shred) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case shreds := <-recovered:
+			r.slotResetMu.RLock()
+			// A slot reset or rejected since it completed must stay discarded.
+			if r.assembler.SlotCompleted(shreds[0].Slot) {
+				for _, shred := range shreds {
+					r.spool.AppendShred(shred, shred.Payload)
+				}
+			}
+			r.slotResetMu.RUnlock()
+		}
+	}
 }
 
 // SetRepairRequestRate overrides the global repair request-rate ceiling
@@ -626,6 +696,7 @@ func (r *UDPReceiver) Stats() ReceiverStats {
 		LastNonCanonicalGot:   nonCanonicalGot,
 		LastNonCanonicalWant:  nonCanonicalWant,
 		Repair:                r.repairStats(),
+		ServeRepair:           r.serveRepairStats(),
 		LastPacketUnix:        r.lastPacketUnix.Load(),
 		LastDataSlot:          r.lastDataSlot.Load(),
 		LastBlockSlot:         r.lastBlockSlot.Load(),
@@ -636,6 +707,10 @@ func (r *UDPReceiver) Stats() ReceiverStats {
 		SigVerifyCached:       sigHits,
 		Retransmit:            r.retransmitStats(),
 	}
+}
+
+func (r *UDPReceiver) serveRepairStats() ServeRepairStats {
+	return r.serveRepair.Load().Stats()
 }
 
 func (r *UDPReceiver) retransmitStats() RetransmitStats {
@@ -664,6 +739,20 @@ func (r *UDPReceiver) signalReady(err error) {
 	})
 }
 
+// LocalAddr returns the bound live-ingress address after Ready succeeds, or nil
+// when Run is not listening. The returned address is a copy. This allows callers
+// to use an OS-assigned port without reserving and reopening a socket.
+func (r *UDPReceiver) LocalAddr() *net.UDPAddr {
+	r.localAddrMu.RLock()
+	defer r.localAddrMu.RUnlock()
+	if r.localAddr == nil {
+		return nil
+	}
+	addr := *r.localAddr
+	addr.IP = append(net.IP(nil), addr.IP...)
+	return &addr
+}
+
 func (r *UDPReceiver) Run(ctx context.Context) error {
 	defer r.once.Do(func() {
 		close(r.blocks)
@@ -677,6 +766,10 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 	// restart or prewarm handover (found by review).
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
+	if r.spool != nil {
+		// Run owns every attached spool even when a later socket setup fails.
+		defer r.spool.Close()
+	}
 
 	udpAddr, err := net.ResolveUDPAddr("udp", r.Addr)
 	if err != nil {
@@ -689,6 +782,14 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 		return err
 	}
 	defer liveConn.Close()
+	r.localAddrMu.Lock()
+	r.localAddr = liveConn.LocalAddr().(*net.UDPAddr)
+	r.localAddrMu.Unlock()
+	defer func() {
+		r.localAddrMu.Lock()
+		r.localAddr = nil
+		r.localAddrMu.Unlock()
+	}()
 	gossip.BoostUDPReceiveBuffer(liveConn, gossip.TurbineUDPReceiveBufferBytes, "turbine receiver")
 
 	// Serve-repair replies to the request's UDP source port. Give repair its
@@ -705,6 +806,35 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 		}
 		defer repairConn.Close()
 		gossip.BoostUDPReceiveBuffer(repairConn, gossip.TurbineUDPReceiveBufferBytes, "turbine repair receiver")
+	}
+
+	if r.serveRepairCfg != nil {
+		// Serving helps other nodes. Failing to start it, for example because
+		// the port is taken, must not stop this one from receiving blocks.
+		server, serveErr := NewServeRepairServer(*r.serveRepairCfg)
+		if serveErr != nil {
+			mlog.Log.Warnf("repair serving is off: %v", serveErr)
+		} else {
+			r.serveRepair.Store(server)
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				if err := server.Run(runCtx); err != nil {
+					mlog.Log.Warnf("repair serving stopped: %v", err)
+				}
+			}()
+			storeDone := make(chan struct{})
+			go func() {
+				defer close(storeDone)
+				r.storeRecovered(runCtx, r.recovered)
+			}()
+			// Joined before the spool closes.
+			defer func() {
+				runCancel()
+				<-serveDone
+				<-storeDone
+			}()
+		}
 	}
 
 	var retransmitDone chan struct{}
@@ -762,7 +892,6 @@ func (r *UDPReceiver) Run(ctx context.Context) error {
 		// directory (block source after a prewarm handoff, or a stream
 		// restart) can only see what reached disk — and it truncate-rewrites
 		// the journal on open, so ours must be closed first.
-		defer r.spool.Close()
 		hydratorDone = make(chan struct{})
 		go func() {
 			defer close(hydratorDone)

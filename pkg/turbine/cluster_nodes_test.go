@@ -161,3 +161,23 @@ func TestTurbineBroadcasterFailsWithoutRoute(t *testing.T) {
 	err = broadcaster.broadcastPacket(packet)
 	require.ErrorContains(t, err, "no routable TVU destination")
 }
+
+func TestLoneStakeholderBroadcastsWithoutPeers(t *testing.T) {
+	self, other := solana.PublicKey{1}, solana.PublicKey{2}
+	for _, tc := range []struct {
+		name   string
+		stakes map[solana.PublicKey]uint64
+		want   bool
+	}{
+		{"all stake", map[solana.PublicKey]uint64{self: 5, other: 0}, true},
+		{"shared stake", map[solana.PublicKey]uint64{self: 5, other: 1}, false},
+		{"unstaked", map[solana.PublicKey]uint64{self: 0}, false},
+		{"no stakes known", nil, false},
+	} {
+		b := &TurbineBroadcaster{
+			self:   func() solana.PublicKey { return self },
+			stakes: func(uint64) map[solana.PublicKey]uint64 { return tc.stakes },
+		}
+		require.Equal(t, tc.want, b.holdsAllStake(4), tc.name)
+	}
+}

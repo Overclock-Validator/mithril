@@ -3,9 +3,9 @@ package replay
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -164,7 +164,7 @@ func RebuildVoteCacheFromAccountsDB(
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
 ) error {
-	return rebuildVoteCacheFromAccountsDB(acctsDb, slot, voteAcctStakes, maxConcurrency, nil)
+	return rebuildVoteCacheFromAccountsDB(replayEpochBoundary(acctsDb), slot, voteAcctStakes, maxConcurrency, nil)
 }
 
 type rebuiltVoteAccountMeta struct {
@@ -172,31 +172,38 @@ type rebuiltVoteAccountMeta struct {
 	Owner      solana.PublicKey
 	Executable bool
 	RentEpoch  uint64
+	Data       []byte
 }
 
 func rebuildVoteCacheFromAccountsDBWithMetadata(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	slot uint64,
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
 ) (map[solana.PublicKey]rebuiltVoteAccountMeta, error) {
 	metadata := make(map[solana.PublicKey]rebuiltVoteAccountMeta, len(voteAcctStakes))
 	var metadataMu sync.Mutex
-	err := rebuildVoteCacheFromAccountsDB(acctsDb, slot, voteAcctStakes, maxConcurrency, func(pk solana.PublicKey, acct *accounts.Account) {
+	err := rebuildVoteCacheFromAccountsDB(bank, slot, voteAcctStakes, maxConcurrency, func(pk solana.PublicKey, acct *accounts.Account) {
+		data := bytes.Clone(acct.Data)
 		metadataMu.Lock()
 		metadata[pk] = rebuiltVoteAccountMeta{
 			Lamports:   acct.Lamports,
 			Owner:      solana.PublicKey(acct.Owner),
 			Executable: acct.Executable,
 			RentEpoch:  acct.RentEpoch,
+			Data:       data,
 		}
 		metadataMu.Unlock()
 	})
 	return metadata, err
 }
 
+// errVoteAccountRead marks a vote account that may exist but could not be read.
+// Unlike a closed one, it must not be left out of an epoch's stakes.
+var errVoteAccountRead = errors.New("cannot read vote account")
+
 func rebuildVoteCacheFromAccountsDB(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	slot uint64,
 	voteAcctStakes map[solana.PublicKey]uint64,
 	maxConcurrency int,
@@ -239,9 +246,12 @@ func rebuildVoteCacheFromAccountsDB(
 	var firstError error
 	var firstErrorOnce sync.Once
 
+	var readFailure error
+	var readFailureOnce sync.Once
+
 	type voteItem struct {
-		pk       solana.PublicKey
-		stake    uint64
+		pk        solana.PublicKey
+		stake     uint64
 		preloaded *accounts.Account
 	}
 	items := make([]voteItem, 0, nonZeroAccounts)
@@ -253,12 +263,8 @@ func rebuildVoteCacheFromAccountsDB(
 		items = append(items, voteItem{pk: pk, stake: stake})
 		keys = append(keys, pk)
 	}
-	if len(keys) > 0 && acctsDb != nil && acctsDb.Index != nil {
-		if preloaded, batchErr := acctsDb.GetAccountsBatchShared(context.Background(), slot, keys); batchErr == nil && len(preloaded) == len(items) {
-			for i := range items {
-				items[i].preloaded = preloaded[i]
-			}
-		}
+	for i, preloaded := range bank.accountsBatch(slot, keys) {
+		items[i].preloaded = preloaded
 	}
 
 	// Create worker pool
@@ -267,16 +273,31 @@ func rebuildVoteCacheFromAccountsDB(
 		defer wg.Done()
 
 		item := i.(voteItem)
+		// The pool would only log a panic, and the account would be missing
+		// from the cache without a word.
+		defer func() {
+			if fault := recover(); fault != nil {
+				readFailureOnce.Do(func() {
+					readFailure = fmt.Errorf("%w: %s at slot %d: panic: %v", errVoteAccountRead, item.pk, slot, fault)
+				})
+			}
+		}()
 
 		// Prefer the batch-preloaded live account; fall back to GetAccount for
 		// missing/placeholder records to preserve exact error classification.
 		voteAcct := item.preloaded
 		var err error
 		if voteAcct == nil || (voteAcct.Lamports == 0 && voteAcct.Owner == addresses.SystemProgramAddr && len(voteAcct.Data) == 0) {
-			voteAcct, err = acctsDb.GetAccount(slot, item.pk)
+			voteAcct, err = bank.GetAccount(slot, item.pk)
+		}
+		if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
+			readFailureOnce.Do(func() {
+				readFailure = fmt.Errorf("%w: %s at slot %d: %w", errVoteAccountRead, item.pk, slot, err)
+			})
+			return
 		}
 		if err != nil {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			missingCount.Add(1)
 			missingStake.Add(item.stake)
 			errorsMu.Lock()
@@ -299,7 +320,7 @@ func rebuildVoteCacheFromAccountsDB(
 		// can then be recreated under another owner with arbitrary data.
 		// Agave never treats such an account as a vote account; never decode it.
 		if !isLiveVoteAccount(voteAcct) {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			missingCount.Add(1)
 			missingStake.Add(item.stake)
 			errorsMu.Lock()
@@ -318,7 +339,7 @@ func rebuildVoteCacheFromAccountsDB(
 		// Unmarshal vote state
 		versionedVoteState, err := sealevel.UnmarshalVersionedVoteState(voteAcct.Data)
 		if err != nil {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			unmarshalErrCount.Add(1)
 			unmarshalErrStake.Add(item.stake)
 			errorsMu.Lock()
@@ -341,7 +362,7 @@ func rebuildVoteCacheFromAccountsDB(
 		nodePk := versionedVoteState.NodePubkey()
 		var zeroPk solana.PublicKey
 		if nodePk == zeroPk {
-			global.DeleteVoteCacheItem(item.pk)
+			bank.deleteVote(item.pk)
 			zeroNodePkCount.Add(1)
 			zeroNodePkStake.Add(item.stake)
 			errorsMu.Lock()
@@ -360,7 +381,7 @@ func rebuildVoteCacheFromAccountsDB(
 		}
 
 		// Update VoteCache
-		global.PutVoteCacheItem(item.pk, versionedVoteState)
+		bank.putVote(item.pk, versionedVoteState)
 		if onLoaded != nil {
 			onLoaded(item.pk, voteAcct)
 		}
@@ -382,6 +403,9 @@ func rebuildVoteCacheFromAccountsDB(
 
 	// Wait for all workers to complete
 	wg.Wait()
+	if readFailure != nil {
+		return readFailure
+	}
 
 	duration := time.Since(startTime)
 

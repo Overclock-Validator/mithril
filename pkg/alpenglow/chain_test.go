@@ -215,6 +215,36 @@ func TestChainTrackerFastFinalizationDerivesOmittedSkips(t *testing.T) {
 	}
 }
 
+func TestChainTrackerDerivesSkipsAfterGenesis(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		tracker := NewChainTracker()
+		block := BlockID{Slot: 4, Hash: chainTestHash(4)}
+		tracker.ObserveReplayBlock(ReplayBlockObservation{Block: block, GenesisParent: known})
+		if _, err := tracker.ObserveCertificate(Certificate{Type: CertificateFinalizeFast, Slot: 4, BlockHash: block.Hash, SignatureVerified: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tracker.ObserveFinalized(block, CertificateFinalizeFast); err != nil {
+			t.Fatal(err)
+		}
+		path := tracker.ResolvePath(0, 8)
+		if !known {
+			// A zero parent slot alone still means the parent is unknown.
+			if len(path.Decisions) != 0 {
+				t.Fatalf("unknown parent produced decisions: %+v", path)
+			}
+			continue
+		}
+		if len(path.Decisions) != 4 || path.Decisions[3].Block != block {
+			t.Fatalf("decisions after genesis = %+v", path)
+		}
+		for _, decision := range path.Decisions[:3] {
+			if decision.Kind != ChainDecisionKindSkip || decision.ViaFinalized != block {
+				t.Fatalf("slot %d was not skipped through block 4: %+v", decision.Slot, decision)
+			}
+		}
+	}
+}
+
 // The decision version advances on cert acceptance AND on a replay observation
 // that derives new decisiveness (here: the parent link that produces the
 // omitted indirect skips) — the exact case the switch sweep would otherwise

@@ -413,7 +413,7 @@ func (e *AlpenglowObserverEngine) EnableVoting(cfg VotingConfig) error {
 	// events, matching Agave's initial_parent_ready selection.
 	if slot, parent, ok := voter.history.HighestParentReadyMatching(func(parent alpenglow.BlockID) bool {
 		return !e.ensureChain().IsObjectivelyInvalidBlock(parent)
-	}); ok && slot > root.Slot && (voter.reservation == nil || voter.reservation.recoverThrough == 0) {
+	}); ok && !cfg.ReplayVotesFromRoot && slot > root.Slot && (voter.reservation == nil || voter.reservation.recoverThrough == 0) {
 		if !e.ensurePool().RestoreParentReady(slot, parent) {
 			mlog.Log.FileOnlyf("ALPENGLOW voting: ignored persisted ParentReady slot=%d parent=%s because newer root/live tracker state is authoritative", slot, parent)
 		}
@@ -534,9 +534,10 @@ func (e *AlpenglowObserverEngine) ObserveBlock(_ context.Context, obs BlockObser
 			ParentSlot: alpenglowParentSlot(obs.Block),
 			// ParentHash must stay in the alpenglow block-id domain (the tracker keys
 			// blocks by cert block-id); PoH hashes never match, so zero = unknown.
-			ParentHash: parentBlockIDOrZero(obs.Block),
-			Source:     obs.Source,
-			At:         obs.At,
+			ParentHash:    parentBlockIDOrZero(obs.Block),
+			GenesisParent: obs.Block.HasAlpenglowParentBlockID && alpenglowParentSlot(obs.Block) == 0,
+			Source:        obs.Source,
+			At:            obs.At,
 		}
 		if blockID.HasHash() {
 			e.observeChainReplayBlock(replayObs)
@@ -999,12 +1000,12 @@ func (e *AlpenglowObserverEngine) restoreLocalFirstVoteProvenance(vote alpenglow
 	return e.handleConsensusUpdate(update)
 }
 
-func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage, result alpenglow.VoteVerifyResult) error {
+func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage, result alpenglow.VoteVerifyResult) (alpenglow.VerifiedVote, error) {
 	if err := e.safetyError(); err != nil {
-		return err
+		return alpenglow.VerifiedVote{}, err
 	}
 	if epoch, ok := e.alpenglowEpochForSlot(message.Vote.Slot); ok && epoch != result.Epoch {
-		return fmt.Errorf("local vote epoch mismatch at slot %d: slot lookup=%d signer=%d", message.Vote.Slot, epoch, result.Epoch)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("local vote epoch mismatch at slot %d: slot lookup=%d signer=%d", message.Vote.Slot, epoch, result.Epoch)
 	}
 	// Verify locally even though this process just signed it. This protects the
 	// pool from rank/DST/encoding integration mistakes and makes local and
@@ -1013,25 +1014,34 @@ func (e *AlpenglowObserverEngine) injectLocalVote(message alpenglow.VoteMessage,
 	// vote slot's selected epoch rather than the verifier's latest installed set.
 	verifiedResult, err := e.ensureVerifier().VerifyVoteMessageForEpoch(result.Epoch, message)
 	if err != nil {
-		return fmt.Errorf("self-verify signed vote: %w", err)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("self-verify signed vote: %w", err)
 	}
 	// Compare consensus metadata, not the verifier's private parsed-signature
 	// cache: the signer constructs its result before this verification runs.
 	if verifiedResult.Epoch != result.Epoch || verifiedResult.Rank != result.Rank ||
 		verifiedResult.Stake != result.Stake || verifiedResult.TotalStake != result.TotalStake {
-		return fmt.Errorf("self-verified vote metadata mismatch: got %+v want %+v", verifiedResult, result)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("self-verified vote metadata mismatch: got %+v want %+v", verifiedResult, result)
 	}
-	admission, err := e.acceptVerifiedVoteResult(alpenglow.VerifiedVote{Message: message, Result: verifiedResult, Local: true})
+	vote := alpenglow.VerifiedVote{Message: message, Result: verifiedResult, Local: true}
+	admission, err := e.acceptVerifiedVoteResult(vote)
 	if err != nil {
-		return err
+		return alpenglow.VerifiedVote{}, err
 	}
 	switch admission {
 	case alpenglow.VoteAdmissionAccepted, alpenglow.VoteAdmissionExactDuplicate:
-		return nil
+		return vote, nil
 	case alpenglow.VoteAdmissionRooted:
-		return fmt.Errorf("%w: %s vote at slot %d rank %d", errLocalVoteStale, message.Vote.Type, message.Vote.Slot, message.Rank)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("%w: %s vote at slot %d rank %d", errLocalVoteStale, message.Vote.Type, message.Vote.Slot, message.Rank)
 	default:
-		return fmt.Errorf("verified consensus pool rejected local %s vote at slot %d rank %d: %s", message.Vote.Type, message.Vote.Slot, message.Rank, admission)
+		return alpenglow.VerifiedVote{}, fmt.Errorf("verified consensus pool rejected local %s vote at slot %d rank %d: %s", message.Vote.Type, message.Vote.Slot, message.Rank, admission)
+	}
+}
+
+// countLocalVote adds an accepted local vote to the stake that decides when
+// peers' votes are worth verifying.
+func (e *AlpenglowObserverEngine) countLocalVote(vote alpenglow.VerifiedVote) {
+	if e.certPool != nil {
+		e.certPool.AddLocalVote(vote)
 	}
 }
 
@@ -1166,7 +1176,7 @@ func (e *AlpenglowObserverEngine) drainPendingSafeToNotarLocked() error {
 		e.observedReplayMu.Lock()
 		parent, executed := e.executedReplayBlocks[block]
 		e.observedReplayMu.Unlock()
-		if !executed || !parent.HasHash() || e.ensureChain().IsObjectivelyInvalidBlock(parent) ||
+		if !executed || !parent.IsParentID() || e.ensureChain().IsObjectivelyInvalidBlock(parent) ||
 			!e.ensurePool().HasNotarFallbackOrStronger(parent) {
 			e.ensurePool().RequeuePendingSafeToNotar(block)
 			continue
@@ -1574,6 +1584,25 @@ func (e *AlpenglowObserverEngine) AlpenglowBlockProductionParent(slot uint64) al
 		return alpenglow.BlockProductionParent{Kind: alpenglow.BlockProductionParentNotReady}
 	}
 	return parent
+}
+
+// AlpenglowFooterFinalCert returns the encoded finality certificate a leader
+// puts in its block footer, or nil when no block is finalized yet. It is how a
+// node that receives no votes learns what the validators finalized.
+func (e *AlpenglowObserverEngine) AlpenglowFooterFinalCert() []byte {
+	if e.safetyError() != nil {
+		return nil
+	}
+	final, notar, ok := e.ensurePool().HighestFinalCert()
+	if !ok {
+		return nil
+	}
+	raw, err := alpenglow.EncodeFinalCert(final, notar)
+	if err != nil {
+		mlog.Log.Warnf("ALPENGLOW: finality certificate for slot %d left out of the footer: %v", final.Slot, err)
+		return nil
+	}
+	return raw
 }
 
 // FlushAlpenglowRewardVotes makes the lazy verifier publish all valid plain

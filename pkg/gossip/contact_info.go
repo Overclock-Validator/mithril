@@ -104,6 +104,7 @@ type contactEndpoint struct {
 type contactRecord struct {
 	Pubkey          Pubkey
 	Wallclock       uint64
+	Outset          uint64
 	ShredVer        uint16
 	GossipAddr      contactEndpoint
 	ServeRepairAddr contactEndpoint
@@ -181,6 +182,14 @@ func (c *ContactInfo) SetAlpenglowAddr(addr *net.UDPAddr) error {
 		return err
 	}
 	c.AlpenglowAddr = cloneUDPAddr(addr)
+	return nil
+}
+
+func (c *ContactInfo) SetServeRepairAddr(addr *net.UDPAddr) error {
+	if err := c.SetSocket(socketTagServeRepair, addr); err != nil {
+		return err
+	}
+	c.ServeRepairAddr = cloneUDPAddr(addr)
 	return nil
 }
 
@@ -519,7 +528,7 @@ func decodeContactRecord(d *decoder) (contactRecord, error) {
 	if record.Wallclock, err = d.varint(10); err != nil {
 		return contactRecord{}, err
 	}
-	if _, err := d.u64(); err != nil {
+	if record.Outset, err = d.u64(); err != nil {
 		return contactRecord{}, err
 	}
 	if record.ShredVer, err = d.u16(); err != nil {
@@ -731,7 +740,7 @@ func decodeCrdsDataContactRecord(d *decoder) (contactRecord, error) {
 	case crdsDataContactInfo:
 		return decodeContactRecord(d)
 	default:
-		return contactRecord{}, errUnsupportedCRDSValue
+		return contactRecord{}, skipCrdsData(d, variant)
 	}
 }
 
