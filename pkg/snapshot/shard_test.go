@@ -17,7 +17,10 @@ import (
 func TestFlushPipelineDedupAndOrder(t *testing.T) {
 	logsDir := t.TempDir()
 	const numShards = 8
-	sl := NewShardLogger(numShards, logsDir)
+	sl, err := NewShardLogger(numShards, logsDir)
+	if err != nil {
+		t.Fatalf("NewShardLogger: %v", err)
+	}
 
 	// Build a key -> expected (highest-slot) entry map while enqueuing several
 	// entries per key at differing slots, deliberately NOT in slot order.

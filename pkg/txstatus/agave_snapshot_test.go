@@ -3,7 +3,9 @@ package txstatus
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -213,4 +215,71 @@ func encU32(v uint32) []byte {
 
 func encU64(v uint64) []byte {
 	return binary.LittleEndian.AppendUint64(nil, v)
+}
+
+func TestEncodeAgaveSnapshotRoundTrip(t *testing.T) {
+	var bh1, bh2 [32]byte
+	bh1[0], bh2[31] = 0x11, 0x22
+	var k1, k2 [CachedKeySize]byte
+	k1[0], k2[CachedKeySize-1] = 0xaa, 0xbb
+
+	in := []SnapshotSlotDelta{
+		{
+			Slot:   200,
+			IsRoot: true,
+			Statuses: []SnapshotStatus{
+				{RecentBlockhash: bh2, KeyIndex: 5, Keys: [][CachedKeySize]byte{k2}},
+			},
+		},
+		{
+			Slot:   100,
+			IsRoot: true,
+			Statuses: []SnapshotStatus{
+				{RecentBlockhash: bh1, KeyIndex: 0, Keys: [][CachedKeySize]byte{k1, k2}},
+			},
+		},
+	}
+	raw, err := EncodeAgaveSnapshot(in)
+	if err != nil {
+		t.Fatalf("EncodeAgaveSnapshot: %v", err)
+	}
+	got, err := DecodeAgaveSnapshot(raw)
+	if err != nil {
+		t.Fatalf("DecodeAgaveSnapshot: %v", err)
+	}
+	if len(got) != 2 || got[0].Slot != 100 || got[1].Slot != 200 {
+		t.Fatalf("unexpected sorted round-trip deltas: %+v", got)
+	}
+	if len(got[0].Statuses) != 1 || got[0].Statuses[0].RecentBlockhash != bh1 || got[0].Statuses[0].KeyIndex != 0 || len(got[0].Statuses[0].Keys) != 2 {
+		t.Fatalf("unexpected slot 100 status: %+v", got[0].Statuses)
+	}
+	if got[0].Statuses[0].Keys[0] != k1 || got[0].Statuses[0].Keys[1] != k2 {
+		t.Fatalf("keys mismatch: %+v", got[0].Statuses[0].Keys)
+	}
+
+	// Cross a buffer boundary with a partial final batch.
+	keys := make([][CachedKeySize]byte, 3001)
+	keys[len(keys)-1] = k2
+	in[0].Statuses[0].Keys = keys
+	raw, err = EncodeAgaveSnapshot(in)
+	if err != nil || int64(len(raw)) != AgaveSnapshotSize(in) {
+		t.Fatalf("encoded size=%d, err=%v", len(raw), err)
+	}
+	got, err = DecodeAgaveSnapshot(raw)
+	if err != nil || len(got) != 2 || len(got[1].Statuses) != 1 || !slices.Equal(got[1].Statuses[0].Keys, keys) {
+		t.Fatalf("streamed keys mismatch: %v", err)
+	}
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	if err := WriteAgaveSnapshot(w, in); err != io.ErrClosedPipe {
+		t.Fatalf("write failure: got %v", err)
+	}
+
+	if _, err := EncodeAgaveSnapshot([]SnapshotSlotDelta{{
+		Slot:     1,
+		Statuses: []SnapshotStatus{{KeyIndex: MaxCachedKeyIndex + 1}},
+	}}); err == nil {
+		t.Fatal("expected error for KeyIndex > MaxCachedKeyIndex")
+	}
 }

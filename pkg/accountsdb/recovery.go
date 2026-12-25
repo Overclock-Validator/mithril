@@ -73,6 +73,7 @@ func (db *AccountsDb) RecoverFoldState() (RecoveryResult, error) {
 	}
 	if intent != nil {
 		db.rewindPending = true
+		db.setSnapshotRewindActive(true)
 		res.DurableThrough, res.BatchSeq = meta.ThroughSlot, meta.BatchSeq
 		res.RewindInProgress = true
 		return res, nil

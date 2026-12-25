@@ -194,6 +194,11 @@ func (db *AccountsDb) adoptInventoryLocked(tracked, fresh *compactionInventory) 
 				}
 			}
 			mlog.Log.Warnf("accountsdb: compaction inventory drifted from the directory (%d entries, adopting the directory): %s", len(drift), strings.Join(drift[:min(len(drift), 8)], "; "))
+			db.snapshotBootstrapFiles = nil
+			db.snapshotBootstrapDirs = nil
+			db.snapshotBootstrapRemoved = nil
+			db.snapshotBootstrapHigh = 0
+			db.manifestMutationGen++
 		}
 	}
 	db.compactInventory = fresh
@@ -256,11 +261,16 @@ func (db *AccountsDb) FoldAndParkedManifests() ([]ManifestHeader, []string, erro
 // rewind pins, and prevents an in-progress scan from applying its plan.
 func (db *AccountsDb) invalidateCompactionInventoryLocked() {
 	db.compactGeneration++
+	db.manifestMutationGen++
 	if db.compactScan != nil {
 		db.compactScan.stale = true
 	}
 	db.compactInventory = nil
 	db.compactPinCache = nil
+	db.snapshotBootstrapFiles = nil
+	db.snapshotBootstrapDirs = nil
+	db.snapshotBootstrapRemoved = nil
+	db.snapshotBootstrapHigh = 0
 }
 
 // verifyManifestCRC checks a manifest's whole body against its CRC trailer, as
@@ -313,6 +323,7 @@ func (db *AccountsDb) trackDataFileLocked(name string) {
 }
 
 func (db *AccountsDb) trackManifestLocked(path string) {
+	db.manifestMutationGen++
 	if inv := db.compactInventory; inv != nil {
 		inv.manifests[filepath.Base(path)] = struct{}{}
 	}
@@ -330,10 +341,20 @@ func (db *AccountsDb) trackAllocatedLocked(name string, allocated int64) {
 // trackRemovedLocked drops a data file and its manifest after a successful
 // removeSourceFiles.
 func (db *AccountsDb) trackRemovedLocked(dataPath, manifestPath string) {
+	db.manifestMutationGen++
+	baseData := filepath.Base(dataPath)
 	if inv := db.compactInventory; inv != nil {
-		delete(inv.data, filepath.Base(dataPath))
+		delete(inv.data, baseData)
 		if manifestPath != "" {
 			delete(inv.manifests, filepath.Base(manifestPath))
+		}
+	}
+	if len(db.snapshotBootstrapFiles) > 0 {
+		if _, fileId, ok := parseDataFileName(baseData); ok && fileId <= db.snapshotBootstrapHigh {
+			if db.snapshotBootstrapRemoved == nil {
+				db.snapshotBootstrapRemoved = make(map[uint64]struct{})
+			}
+			db.snapshotBootstrapRemoved[fileId] = struct{}{}
 		}
 	}
 }
