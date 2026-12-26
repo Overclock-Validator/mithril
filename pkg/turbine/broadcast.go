@@ -98,6 +98,7 @@ type BroadcastSession struct {
 	leader      solana.PrivateKey
 	shredder    Shredder
 	broadcaster PacketBroadcaster
+	history     *RepairHistory
 	userAgent   []byte
 
 	chainedMerkleRoot solana.Hash
@@ -115,8 +116,11 @@ type BroadcastSessionConfig struct {
 	// It seeds the chained merkle root embedded in this slot's first FEC batch.
 	ParentChainedMerkleRoot solana.Hash
 	Broadcaster             PacketBroadcaster
-	UserAgent               []byte
-	Version                 uint16
+	// RepairHistory, if set, keeps the block's shreds so this node can serve
+	// repairs for its own blocks.
+	RepairHistory *RepairHistory
+	UserAgent     []byte
+	Version       uint16
 }
 
 func NewBroadcastSession(cfg BroadcastSessionConfig) *BroadcastSession {
@@ -133,6 +137,7 @@ func NewBroadcastSession(cfg BroadcastSessionConfig) *BroadcastSession {
 			ReferenceTick: 0,
 		},
 		broadcaster:       cfg.Broadcaster,
+		history:           cfg.RepairHistory,
 		userAgent:         cfg.UserAgent,
 		chainedMerkleRoot: chainedRoot,
 	}
@@ -159,11 +164,12 @@ func (s *BroadcastSession) BroadcastEndingTick(hash solana.Hash) error {
 	return s.BroadcastEndingTickLast(hash)
 }
 
-func (s *BroadcastSession) BroadcastFooter(bankHash solana.Hash, producerTimeNanos uint64, skipRewardCert, notarRewardCert []byte) error {
+func (s *BroadcastSession) BroadcastFooter(bankHash solana.Hash, producerTimeNanos uint64, finalCert, skipRewardCert, notarRewardCert []byte) error {
 	component := NewBlockFooter(BlockFooter{
 		BankHash:               bankHash,
 		BlockProducerTimeNanos: producerTimeNanos,
 		BlockUserAgent:         append([]byte(nil), s.userAgent...),
+		BlockFinalCert:         append([]byte(nil), finalCert...),
 		SkipRewardCert:         append([]byte(nil), skipRewardCert...),
 		NotarRewardCert:        append([]byte(nil), notarRewardCert...),
 	})
@@ -180,6 +186,16 @@ func (s *BroadcastSession) BroadcastEndingTickLast(hash solana.Hash) error {
 
 func (s *BroadcastSession) BlockID(parentSlot uint64, parentBlockID solana.Hash) solana.Hash {
 	return DoubleMerkleBlockID(parentSlot, parentBlockID, s.fecSetRoots)
+}
+
+// RecordBlock makes the finished block's ID provable to other nodes.
+func (s *BroadcastSession) RecordBlock(blockID solana.Hash, parentSlot uint64, parentBlockID solana.Hash) {
+	s.history.recordBlock(s.shredder.Slot, &servedBlock{
+		blockID:       blockID,
+		parentSlot:    parentSlot,
+		parentBlockID: parentBlockID,
+		fecSetRoots:   append([]solana.Hash(nil), s.fecSetRoots...),
+	})
 }
 
 // ChainedMerkleRoot returns the running chained merkle root after the last broadcast batch.
@@ -206,5 +222,9 @@ func (s *BroadcastSession) broadcastComponent(component BlockComponent, isLastIn
 	s.nextDataIndex = nextData
 	s.nextCodeIndex = nextCode
 	s.fecSetRoots = append(s.fecSetRoots, batch.fecSetRoots...)
-	return s.broadcaster.Broadcast(batch.packets)
+	err = s.broadcaster.Broadcast(batch.packets)
+	// Keep them even if the send failed part way: whoever got some of the
+	// shreds will ask for the rest.
+	s.history.AddProduced(batch.packets)
+	return err
 }

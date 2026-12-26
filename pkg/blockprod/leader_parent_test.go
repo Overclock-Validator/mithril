@@ -1,14 +1,17 @@
 package blockprod
 
 import (
+	"bytes"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/tpu/txfixture"
+	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -65,19 +68,61 @@ func TestLeaderLoopWaitsForParentBlockID(t *testing.T) {
 	assert.Greater(t, bc.count(), 0)
 }
 
-func TestLeaderProductionFailsClosedAtEpochTransition(t *testing.T) {
+func epochTransitionTestLoop(t *testing.T, parent *ParentContext) *LeaderLoop {
+	t.Helper()
+	global.ResetAlpenglowChainMetadata()
+	t.Cleanup(global.ResetAlpenglowChainMetadata)
 	global.SetReplayFrontier(9)
-	loop := NewLeaderLoop(LeaderLoopConfig{
-		Identity:      identityHolder(txfixture.PayerPrivateKey()),
-		EpochSchedule: &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 10},
-		ParentContext: func(uint64) ParentContext {
-			return ParentContext{ParentSlot: 9, ParentBankhash: solana.Hash{1}}
-		},
+	global.SetAlpenglowBlockID(9, solana.Hash{1})
+	global.SetAlpenglowChainedMerkleRoot(9, solana.Hash{2})
+	*parent = coherentTestParentContext(9, solana.Hash{3})
+	schedule := sealevel.SysvarEpochSchedule{SlotsPerEpoch: 10, LeaderScheduleSlotOffset: 10}
+	var epochRewards bytes.Buffer
+	require.NoError(t, (&sealevel.SysvarEpochRewards{}).MarshalWithEncoder(bin.NewBinEncoder(&epochRewards)))
+	parent.BankSysvars = completeTestBankSysvars(t, 9, schedule, epochRewards.Bytes())
+	return NewLeaderLoop(LeaderLoopConfig{
+		Identity: identityHolder(txfixture.PayerPrivateKey()), AccountsDb: &accountsdb.AccountsDb{},
+		Broadcaster: &captureBroadcaster{}, EpochSchedule: &schedule,
+		ParentContext: func(uint64) ParentContext { return *parent },
 	})
+}
 
-	err := loop.startSlotLocked(10)
-	require.ErrorIs(t, err, errEpochTransitionProductionUnsupported)
+func TestLeaderProductionFailsClosedAtEpochTransition(t *testing.T) {
+	var parent ParentContext
+	loop := epochTransitionTestLoop(t, &parent)
+	require.ErrorIs(t, loop.startSlotLocked(10), errEpochTransitionProductionUnsupported,
+		"a parent without its epoch state cannot open the next epoch")
 	require.Nil(t, loop.activeBank)
+	require.Nil(t, loop.epochBoundary)
+}
+
+func TestLeaderComputesEpochTransitionBesideTheLoop(t *testing.T) {
+	var parent ParentContext
+	loop := epochTransitionTestLoop(t, &parent)
+	parent.Runtime = &replay.ReplayCtx{}
+
+	// The computation starts in the background; the slot stays retryable.
+	require.ErrorIs(t, loop.startSlotLocked(10), errParentNotReady)
+	first := loop.epochBoundary
+	require.NotNil(t, first)
+	select {
+	case <-loop.epochBoundaryDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the finished computation did not wake the loop")
+	}
+
+	// This parent has no feature set, so its result is an error, and final.
+	require.ErrorIs(t, loop.startSlotLocked(10), errEpochTransitionProductionUnsupported)
+	require.Same(t, first, loop.epochBoundary)
+	require.Nil(t, loop.activeBank)
+
+	// A result belongs to one replay tip. Another tip needs its own.
+	parent.ReplayGeneration++
+	require.ErrorIs(t, loop.startSlotLocked(10), errParentNotReady)
+	require.NotSame(t, first, loop.epochBoundary)
+
+	loop.stopEpochBoundary()
+	require.Nil(t, loop.epochBoundary)
 }
 
 func TestLeaderProductionFailsClosedDuringPartitionedRewards(t *testing.T) {

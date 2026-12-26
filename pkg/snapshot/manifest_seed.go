@@ -97,12 +97,37 @@ func PopulateManifestSeed(s *state.MithrilState, m *SnapshotManifest) {
 		s.ManifestEpochAcctsHash = base64.StdEncoding.EncodeToString(m.EpochAccountHash[:])
 	}
 
+	settings := &state.ManifestBankSettings{GenesisCreationTime: int64(m.Bank.GenesisCreationTime)}
+	for _, fork := range m.Bank.HardForks {
+		settings.HardForks = append(settings.HardForks, state.HardFork{Slot: fork.Slot, Count: fork.Val})
+	}
+	s.ManifestBankSettings = settings
+
 	// Transaction count at snapshot
 	s.ManifestTransactionCount = m.Bank.TransactionCount
 
 	// Epoch stakes: convert VersionedEpochStakes to PersistedEpochStakes format
 	// This stores ONLY vote-account aggregates, NOT full stake account data
 	s.ManifestEpochStakes = convertVersionedEpochStakesToPersisted(m.VersionedEpochStakes)
+}
+
+// SaveEpochVotes records the vote accounts behind m's epoch stakes in the
+// AccountsDB at root, for the snapshots this node will make. It replaces what
+// an earlier store left there.
+func SaveEpochVotes(root string, m *SnapshotManifest) error {
+	if err := epochstakes.RemoveVoteContents(root); err != nil {
+		return err
+	}
+	for _, epoch := range m.VersionedEpochStakes {
+		votes := make(epochstakes.VoteContents, len(epoch.Val.Stakes.VoteAccounts))
+		for _, account := range epoch.Val.Stakes.VoteAccounts {
+			votes[account.Key] = account.Value.Data
+		}
+		if err := epochstakes.SaveVoteContents(root, epoch.Epoch, votes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func convertVersionedEpochStakesToPersisted(stakes []VersionedEpochStakesPair) map[uint64]string {

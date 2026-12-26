@@ -1,0 +1,50 @@
+diff --git a/dev-bins/Cargo.lock b/dev-bins/Cargo.lock
+index 90dd81f..30e9bbe 100644
+--- a/dev-bins/Cargo.lock
++++ b/dev-bins/Cargo.lock
+@@ -293,6 +293,9 @@ dependencies = [
+  "agave-snapshots",
+  "agave-votor-messages",
+  "assert_cmd",
++ "base64 0.23.1",
++ "bincode",
++ "bytemuck",
+  "chrono",
+  "clap 2.34.0",
+  "crossbeam-channel",
+@@ -360,6 +363,7 @@ dependencies = [
+  "solana-unified-scheduler-pool",
+  "solana-version",
+  "solana-vote",
++ "solana-vote-interface",
+  "solana-vote-program",
+  "tempfile",
+  "test-case",
+diff --git a/ledger-tool/Cargo.toml b/ledger-tool/Cargo.toml
+index 9f17450..c93c870 100644
+--- a/ledger-tool/Cargo.toml
++++ b/ledger-tool/Cargo.toml
+@@ -20,6 +20,10 @@ dummy-for-ci-check = []
+ stable-abi = []
+ 
+ [dependencies]
++base64 = "=0.23.1"
++bincode = "=1.3.3"
++bytemuck = "=1.25.2"
++solana-vote-interface = { workspace = true }
+ agave-feature-set = { workspace = true }
+ agave-logger = { workspace = true }
+ agave-reserved-account-keys = { workspace = true }
+diff --git a/runtime/src/bank.rs b/runtime/src/bank.rs
+index f0f2907..a8c8041 100644
+--- a/runtime/src/bank.rs
++++ b/runtime/src/bank.rs
+@@ -2381,7 +2381,7 @@ impl Bank {
+     }
+ 
+     /// Return subset of bank fields representing serializable state
+-    pub(crate) fn get_fields_to_serialize(&self) -> BankFieldsToSerialize {
++    pub fn get_fields_to_serialize(&self) -> BankFieldsToSerialize {
+         BankFieldsToSerialize {
+             blockhash_queue: self.blockhash_queue.read().unwrap().clone(),
+             hash: *self.hash.read().unwrap(),

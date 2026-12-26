@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"fmt"
 
 	//"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -54,6 +55,10 @@ type VoteAccount struct {
 	Owner                         solana.PublicKey
 	Executable                    byte
 	RentEpoch                     uint64
+	// Data is the whole account. Decoding leaves it pointing into the input.
+	// Encoding without it writes a vote state made of the fields above, which
+	// is enough for Mithril but not for other validators.
+	Data []byte
 }
 
 type VoteAccountsPair struct {
@@ -265,6 +270,7 @@ type SnapshotManifest struct {
 	EpochAccountHash                   [32]byte
 	VersionedEpochStakes               []VersionedEpochStakesPair
 	LtHash                             *lthash.LtHash
+	BlockId                            *[32]byte // identity of the block at Bank.Slot; nil if the writer did not know it
 }
 
 func (bhv *BlockHashVec) UnmarshalWithDecoder(decoder *bin.Decoder) error {
@@ -385,7 +391,16 @@ func (voteAcct *VoteAccount) UnmarshalWithDecoder(decoder *bin.Decoder) error {
 	}
 
 	if dataLen > 0 {
-		positionAfter := decoder.Position() + uint(dataLen)
+		start := decoder.Position()
+		if dataLen > uint64(decoder.Remaining()) {
+			return fmt.Errorf("vote account data of %d bytes runs past the end of the manifest", dataLen)
+		}
+		voteAcct.Data, err = decoder.ReadBytes(int(dataLen))
+		if err != nil {
+			return err
+		}
+		decoder.SetPosition(start)
+		positionAfter := start + uint(dataLen)
 
 		var voteState sealevel.VoteStateVersions
 		err = voteState.UnmarshalWithDecoder(decoder)
@@ -714,16 +729,12 @@ func (nodeVoteAccts *NodeVoteAccounts) UnmarshalWithDecoder(decoder *bin.Decoder
 		return err
 	}
 
-	//nodeVoteAccts.VoteAccounts = make([]solana.PublicKey, 0, numVoteAccts)
 	for count := uint64(0); count < numVoteAccts; count++ {
-		//var pkBytes []byte
-		/*pkBytes*/
-		_, err = decoder.ReadBytes(32)
+		pkBytes, err := decoder.ReadBytes(32)
 		if err != nil {
 			return err
 		}
-		//pk := solana.PublicKeyFromBytes(pkBytes)
-		//nodeVoteAccts.VoteAccounts = append(nodeVoteAccts.VoteAccounts, pk)
+		nodeVoteAccts.VoteAccounts = append(nodeVoteAccts.VoteAccounts, solana.PublicKeyFromBytes(pkBytes))
 	}
 
 	nodeVoteAccts.TotalStake, err = decoder.ReadUint64(bin.LE)
@@ -939,14 +950,13 @@ func (dsv *DeserializableVersionedBank) UnmarshalWithDecoder(decoder *bin.Decode
 		return err
 	}
 
-	//dsv.HardForks = make([]SlotPair, 0, numHardForks)
 	for count := uint64(0); count < numHardForks; count++ {
 		var hardFork SlotPair
 		err = hardFork.UnmarshalWithDecoder(decoder)
 		if err != nil {
 			return err
 		}
-		//dsv.HardForks = append(dsv.HardForks, hardFork)
+		dsv.HardForks = append(dsv.HardForks, hardFork)
 	}
 
 	dsv.TransactionCount, err = decoder.ReadUint64(bin.LE)
@@ -1526,5 +1536,19 @@ func (snapshot *SnapshotManifest) UnmarshalWithDecoder(decoder *bin.Decoder) err
 		snapshot.LtHash = new(lthash.LtHash).InitWithHash(ltHashBytes)
 	}
 
+	if !decoder.HasRemaining() {
+		return nil
+	}
+	hasBlockId, err := decoder.ReadBool()
+	if err != nil {
+		return err
+	}
+	if hasBlockId {
+		id, err := decoder.ReadBytes(32)
+		if err != nil {
+			return err
+		}
+		snapshot.BlockId = (*[32]byte)(bytes.Clone(id))
+	}
 	return nil
 }

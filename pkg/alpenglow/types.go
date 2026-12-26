@@ -21,6 +21,13 @@ func (b BlockID) HasHash() bool {
 	return b.Hash != (solana.Hash{})
 }
 
+// IsParentID reports whether b names an exact block that another block can
+// extend. The genesis block has no shreds, so its ID is slot 0 and a zero hash;
+// a zero hash at any later slot means the ID is not known.
+func (b BlockID) IsParentID() bool {
+	return b.HasHash() || b.Slot == 0
+}
+
 func (b BlockID) String() string {
 	return fmt.Sprintf("%d:%s", b.Slot, b.Hash)
 }

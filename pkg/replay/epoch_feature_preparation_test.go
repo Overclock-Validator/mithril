@@ -42,8 +42,8 @@ func TestEpochFeatureRescanMatchesSingleProgramMigration(t *testing.T) {
 	parentSysvars, err := sealevel.NewBankSysvars(parentSlot, rentAccount)
 	require.NoError(t, err)
 	clean := &ReplayCtx{Capitalization: parentCapitalization}
-	require.NoError(t, prepareEpochBoundaryFeatureScan(clean, parentCapitalization, parentSlot, parentSysvars, db))
-	_, wantWrites, wantParents := scanAndEnableFeatures(db, clean, childSlot, true)
+	require.NoError(t, prepareEpochBoundaryFeatureScan(clean, parentCapitalization, parentSlot, parentSysvars, replayEpochBoundary(db)))
+	_, wantWrites, wantParents := scanAndEnableFeatures(replayEpochBoundary(db), clean, childSlot, true)
 	require.Len(t, wantWrites, 4, "feature plus program/programdata/buffer migration must execute")
 	require.NotEqual(t, parentCapitalization, clean.Capitalization, "fixture must exercise a migration lamport delta")
 
@@ -51,8 +51,8 @@ func TestEpochFeatureRescanMatchesSingleProgramMigration(t *testing.T) {
 	// scan, inject an abandoned branch's Rent and retain the preliminary delta.
 	working := &ReplayCtx{Capitalization: clean.Capitalization}
 	sealevel.SysvarCache.Rent.Sysvar = &sealevel.SysvarRent{LamportsPerUint8Year: 500, ExemptionThreshold: 7}
-	require.NoError(t, prepareEpochBoundaryFeatureScan(working, parentCapitalization, parentSlot, parentSysvars, db))
-	_, gotWrites, gotParents := scanAndEnableFeatures(db, working, childSlot, true)
+	require.NoError(t, prepareEpochBoundaryFeatureScan(working, parentCapitalization, parentSlot, parentSysvars, replayEpochBoundary(db)))
+	_, gotWrites, gotParents := scanAndEnableFeatures(replayEpochBoundary(db), working, childSlot, true)
 	require.Equal(t, clean.Capitalization, working.Capitalization, "startup+boundary scan charges exactly one migration")
 	require.Equal(t, wantWrites, gotWrites)
 	require.Equal(t, wantParents, gotParents)
@@ -60,8 +60,8 @@ func TestEpochFeatureRescanMatchesSingleProgramMigration(t *testing.T) {
 	// A sibling boundary after an in-loop fork also restages every migration
 	// write from durable parent state, independently of abandoned globals.
 	sealevel.SysvarCache.Rent.Sysvar = &sealevel.SysvarRent{LamportsPerUint8Year: 900, ExemptionThreshold: 3}
-	require.NoError(t, prepareEpochBoundaryFeatureScan(working, parentCapitalization, parentSlot, nil, db))
-	_, siblingWrites, siblingParents := scanAndEnableFeatures(db, working, childSlot, true)
+	require.NoError(t, prepareEpochBoundaryFeatureScan(working, parentCapitalization, parentSlot, nil, replayEpochBoundary(db)))
+	_, siblingWrites, siblingParents := scanAndEnableFeatures(replayEpochBoundary(db), working, childSlot, true)
 	require.Equal(t, clean.Capitalization, working.Capitalization)
 	require.Equal(t, wantWrites, siblingWrites)
 	require.Equal(t, wantParents, siblingParents)
@@ -72,7 +72,7 @@ func TestEpochFeaturePreparationFailurePreservesWorkingState(t *testing.T) {
 	previousRent := sealevel.SysvarCache.Rent
 	wrongParent, err := sealevel.NewBankSysvars(8)
 	require.NoError(t, err)
-	require.Error(t, prepareEpochBoundaryFeatureScan(ctx, 123, 7, wrongParent, nil))
+	require.Error(t, prepareEpochBoundaryFeatureScan(ctx, 123, 7, wrongParent, replayEpochBoundary(nil)))
 	require.Equal(t, uint64(456), ctx.Capitalization)
 	require.Equal(t, previousRent, sealevel.SysvarCache.Rent)
 }

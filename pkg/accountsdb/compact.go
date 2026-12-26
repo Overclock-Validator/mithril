@@ -140,7 +140,9 @@ func (c *compactionCycle) unlock() {
 // folds append new files. A fold can only affect this candidate's liveness or
 // add an undo pin to it if an overwritten index entry points into it. Rewind,
 // recovery, and a failed fold invalidate the view through the inventory.
-func readCompactionPlan[T any](c *compactionCycle, fileID uint64, prepare func(pebble.Reader) (T, error)) (T, error) {
+// Every change to an existing file follows a call to this function under the
+// same foldMu hold, so this is also where a snapshot's hold on files is honored.
+func readCompactionPlan[T any](c *compactionCycle, slot, fileID uint64, prepare func(pebble.Reader) (T, error)) (T, error) {
 	snapshot := c.db.Index.NewSnapshot()
 	view := compactionView{fileID: fileID}
 	c.db.compactScan = &view
@@ -158,7 +160,7 @@ func readCompactionPlan[T any](c *compactionCycle, fileID uint64, prepare func(p
 		fire(c.db.compactHooks.beforeCandidateScan)
 		plan, scanErr = prepare(snapshot)
 	}()
-	if view.stale {
+	if view.stale || c.db.snapshotHold.holds(slot) {
 		var zero T
 		return zero, errCompactionPlanStale
 	}
@@ -265,6 +267,9 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 	for name, file := range inv.data {
 		slot, fileId := file.slot, file.fileId
 		if _, isPinned := pinned.whole[fileId]; isPinned {
+			continue
+		}
+		if db.snapshotHold.holds(slot) {
 			continue
 		}
 		if _, scanned := db.compactScanned[fileId]; scanned {
@@ -591,7 +596,7 @@ type compactionPinCache struct {
 // acted=true means the fully-dead fast path (source deleted, nothing written).
 func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction float64) (bool, int64, error) {
 	db := cycle.db
-	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (packedCompaction, error) {
+	plan, err := readCompactionPlan(cycle, c.slot, c.fileId, func(index pebble.Reader) (packedCompaction, error) {
 		return scanCompactFile(index, c, minDeadFraction)
 	})
 	if err != nil {

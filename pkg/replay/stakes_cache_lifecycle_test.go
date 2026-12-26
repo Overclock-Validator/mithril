@@ -146,7 +146,7 @@ func TestStakeCachePreVATExcludesAbsentVoteFromExecutionTotal(t *testing.T) {
 	scan := &BoundaryStakeScanResult{VoteAcctStakes: map[solana.PublicKey]uint64{voter: 100, missing: 1}, EffectiveStakes: map[solana.PublicKey]uint64{voter: 100, missing: 1}, TotalEffectiveStake: 101}
 	b := &block.Block{Slot: slot}
 	t.Cleanup(func() { global.ClearEpochStakes(epoch + 1) })
-	updateEpochStakesAndRefreshVoteCache(epoch+1, b, db, slot-1, scan, &features.Features{}, schedule)
+	updateEpochStakesAndRefreshVoteCache(epoch+1, b, replayEpochBoundary(db), slot-1, scan, &features.Features{}, schedule)
 	require.Equal(t, map[solana.PublicKey]uint64{voter: 100}, b.EpochStakesPerVoteAcct)
 	require.Equal(t, uint64(101), scan.TotalEffectiveStake, "the raw stake calculation must remain intact")
 	require.Equal(t, uint64(100), b.TotalEpochStake)

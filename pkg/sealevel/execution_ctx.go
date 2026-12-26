@@ -117,6 +117,7 @@ type SlotCtx struct {
 	EpochsAcctHash            []byte
 	Replay                    bool
 	LamportsBurnt             uint64
+	SystemLamports            int64 // balances the runtime gave to its own accounts, or took back
 	TotalComputeUnitsConsumed uint64
 	EahWorkaroundBankhash     []byte
 	HasEahWorkaround          bool
@@ -553,6 +554,12 @@ func (slotCtx *SlotCtx) GetAccountSharedWithOrigin(pubkey solana.PublicKey) (*ac
 	}
 	acct, err := accounts.GetAccountByValue(slotCtx.Accounts, pubkey)
 	return acct, false, err
+}
+
+// SupplyAfter returns the total of all balances after this slot, given the
+// total before it, which includes any epoch rewards.
+func (slotCtx *SlotCtx) SupplyAfter(before uint64) uint64 {
+	return before - slotCtx.LamportsBurnt + uint64(slotCtx.SystemLamports)
 }
 
 func (slotCtx *SlotCtx) GetParentAccount(pubkey solana.PublicKey) (*accounts.Account, error) {

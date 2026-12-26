@@ -78,7 +78,7 @@ func applyVoteRewardsWithVersions(
 			*preparation = LeaderRewardValidationStatus{}
 		}
 	}
-	if slotCtx.Features == nil || !(slotCtx.Features.IsActive(features.Alpenglow) || slotCtx.Features.IsActive(features.AlpenglowDevContext)) {
+	if !alpenglowClockFeatureActive(slotCtx.Features) {
 		return nil
 	}
 

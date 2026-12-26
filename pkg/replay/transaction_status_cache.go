@@ -753,15 +753,12 @@ func (c *TransactionStatusCache) Root(through uint64) bool {
 	if through > c.rootedThrough {
 		c.rootedThrough = through
 	}
-	if !c.coverageComplete {
-		rooted := uint32(c.rootedSinceSeed) + uint32(newlyRooted)
-		if rooted >= maxTransactionStatusRoots {
-			c.rootedSinceSeed = maxTransactionStatusRoots
-			c.coverageComplete = true
-		} else {
-			c.rootedSinceSeed = uint16(rooted)
-		}
-	}
+	// A genesis cache has complete coverage from the outset, but still needs
+	// to count its rooted banks. Otherwise its own serialized checkpoint fails
+	// the complete-window validation when reopened after the first root.
+	rooted := uint32(c.rootedSinceSeed) + uint32(newlyRooted)
+	c.rootedSinceSeed = uint16(min(rooted, maxTransactionStatusRoots))
+	c.coverageComplete = c.coverageComplete || rooted >= maxTransactionStatusRoots
 	c.pruneLocked(through)
 	return !wasComplete && c.coverageComplete
 }
@@ -786,6 +783,99 @@ func (s *transactionStatusSnapshot) MarshalBinary() ([]byte, error) {
 		return nil, nil
 	}
 	return marshalTransactionStatusNodes(s.nodes, s.rootedSinceSeed, s.complete, s.coverageFromGenesis)
+}
+
+// StatusCacheFile is the snapshots/status_cache member of a snapshot archive
+// for the bank at one slot. It is immutable, so it can be written on another
+// goroutine while replay continues.
+type StatusCacheFile struct{ snapshot *transactionStatusSnapshot }
+
+// CaptureStatusCacheFile captures the transaction statuses a snapshot at slot
+// through needs. It copies only small node headers. It fails until the cache
+// covers every root a recent blockhash can come from: a node that started
+// from an incomplete cache could accept a transaction twice.
+func (c *TransactionStatusCache) CaptureStatusCacheFile(through uint64) (*StatusCacheFile, error) {
+	captured, err := c.CaptureSnapshotThrough(through)
+	if err != nil {
+		return nil, err
+	}
+	s, ok := captured.(*transactionStatusSnapshot)
+	if !ok || s == nil {
+		return nil, errors.New("transaction status cache is not available")
+	}
+	if !s.complete {
+		return nil, fmt.Errorf("transaction status cache covers %d of %d roots", s.rootedSinceSeed, maxTransactionStatusRoots)
+	}
+	if len(s.nodes) == 0 && !s.coverageFromGenesis {
+		return nil, fmt.Errorf("transaction status cache holds no root at or below slot %d", through)
+	}
+	return &StatusCacheFile{snapshot: s}, nil
+}
+
+// needsGenesisSlot reports whether an empty slot 0 has to be written. It tells
+// the reader that a window shorter than the full one is still complete.
+func (f *StatusCacheFile) needsGenesisSlot() bool {
+	s := f.snapshot
+	return s.coverageFromGenesis && len(s.nodes) < maxTransactionStatusRoots && (len(s.nodes) == 0 || s.nodes[0].slot != 0)
+}
+
+// Size returns the exact number of bytes WriteStatusCache writes.
+func (f *StatusCacheFile) Size() int64 {
+	size := int64(txstatus.AgaveSnapshotHeaderSize)
+	if f.needsGenesisSlot() {
+		size += txstatus.AgaveSlotSize(0, 0)
+	}
+	for _, node := range f.snapshot.nodes {
+		groups, keys := 0, 0
+		for _, group := range node.delta {
+			if group != nil {
+				groups++
+				keys += len(group.keys)
+			}
+		}
+		size += txstatus.AgaveSlotSize(groups, keys)
+	}
+	return size
+}
+
+// WriteStatusCache writes the file. Only one slot's keys are copied at a time.
+func (f *StatusCacheFile) WriteStatusCache(dst io.Writer) error {
+	slots := len(f.snapshot.nodes)
+	genesis := f.needsGenesisSlot()
+	if genesis {
+		slots++
+	}
+	w := txstatus.NewAgaveSnapshotWriter(dst, slots)
+	if genesis {
+		if err := w.Write(txstatus.SnapshotSlotDelta{IsRoot: true}); err != nil {
+			return err
+		}
+	}
+	for _, node := range f.snapshot.nodes {
+		if err := w.Write(node.agaveSlotDelta()); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
+}
+
+func (node *transactionStatusNode) agaveSlotDelta() txstatus.SnapshotSlotDelta {
+	out := txstatus.SnapshotSlotDelta{Slot: node.slot, IsRoot: true}
+	for blockhash, group := range node.delta {
+		if group == nil {
+			continue
+		}
+		keys := make([][txstatus.CachedKeySize]byte, 0, len(group.keys))
+		for key := range group.keys {
+			keys = append(keys, [txstatus.CachedKeySize]byte(key[:txstatus.CachedKeySize]))
+		}
+		sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i][:], keys[j][:]) < 0 })
+		out.Statuses = append(out.Statuses, txstatus.SnapshotStatus{RecentBlockhash: blockhash, KeyIndex: uint64(group.keyIndex), Keys: keys})
+	}
+	sort.Slice(out.Statuses, func(i, j int) bool {
+		return bytes.Compare(out.Statuses[i].RecentBlockhash[:], out.Statuses[j].RecentBlockhash[:]) < 0
+	})
+	return out
 }
 
 // CaptureSnapshotThrough selects the exact checkpoint lineage and coverage on

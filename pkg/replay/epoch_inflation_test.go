@@ -198,7 +198,7 @@ func TestStageEpochInflationAccountRollsStateAndCapitalization(t *testing.T) {
 	startingCapitalization := replayCtx.Capitalization
 
 	updated, capturedParent, err := stageEpochInflationAccount(
-		db, 10, 11, replayCtx, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 54000}, f,
+		replayEpochBoundary(db), 10, 11, replayCtx, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 54000}, f,
 		115, startingCapitalization, 5_000_000,
 	)
 	require.NoError(t, err)
@@ -294,7 +294,22 @@ func TestEpochInflationBudgetTestnet451964256(t *testing.T) {
 	f.EnableFeature(features.ReduceSlotTimeTo250ms, 428204256)
 	f.EnableFeature(features.ReduceSlotTimeTo200ms, 429068256)
 	inflation := rewards.Inflation{Initial: 0.15, Terminal: 0.015, Taper: 0.15}
-	got := newEpochInflationState(schedule, &inflation, 2139687087758323546, 387145715402013, 1059, 157784629.968, f)
-	require.Equal(t, uint64(392970281850805), got.MaxPossibleValidatorReward)
-	require.Equal(t, uint64(1059), got.Epoch)
+	// The node may have started before the slot time changed, or after.
+	for _, startedWith := range []float64{78892314.984, 157784629.968} {
+		got := newEpochInflationState(schedule, &inflation, 2139687087758323546, 387145715402013, 1059, startedWith, f)
+		require.Equal(t, uint64(392970281850805), got.MaxPossibleValidatorReward)
+		require.Equal(t, uint64(1059), got.Epoch)
+	}
+}
+
+func TestEpochInflationBudgetFollowsSlotTime(t *testing.T) {
+	const slots400, slots200 = 78892314.984, 157784629.968
+	schedule := &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 256, LeaderScheduleSlotOffset: 256}
+	inflation := rewards.Inflation{Initial: 0.08, Terminal: 0.015, Taper: 0.15, FoundationVal: 0.05, FoundationTerm: 7}
+	f := features.NewFeaturesDefault()
+	f.EnableFeature(features.ReduceSlotTimeTo200ms, 300) // in epoch 1, so epoch 2 is the first with 200 ms slots
+	for epoch, want := range map[uint64]uint64{1: 2762071, 2: 1381034, 3: 1381034} {
+		require.Equal(t, want, calculateEpochInflationRewards(schedule, &inflation, 11_199_953_524_641, epoch, slots400, f))
+	}
+	require.EqualValues(t, 1381034, calculateEpochInflationRewards(schedule, &inflation, 11_199_953_524_641, 3, slots200, f))
 }

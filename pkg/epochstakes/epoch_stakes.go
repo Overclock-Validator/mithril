@@ -34,6 +34,9 @@ type VoteAccount struct {
 	Owner                         solana.PublicKey
 	Executable                    byte
 	RentEpoch                     uint64
+	// Data is the whole account. Only the epoch boundary that computes these
+	// stakes sets it, for SaveVoteContents. It must not be modified.
+	Data []byte
 }
 
 // Snapshot is one immutable, atomically published view of an epoch's stake

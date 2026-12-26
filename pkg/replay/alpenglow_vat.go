@@ -53,11 +53,10 @@ func alpenglowVATBurnPerEpoch(f *features.Features, epochSchedule *sealevel.Sysv
 	return burn
 }
 
-func minimumVoteAccountBalanceForVAT(f *features.Features, epochSchedule *sealevel.SysvarEpochSchedule, slot uint64) (uint64, error) {
+func minimumVoteAccountBalanceForVAT(rent *sealevel.SysvarRent, f *features.Features, epochSchedule *sealevel.SysvarEpochSchedule, slot uint64) (uint64, error) {
 	if epochSchedule == nil {
 		return 0, fmt.Errorf("epoch schedule unavailable while building VAT epoch stakes")
 	}
-	rent := sealevel.SysvarCache.Rent.Sysvar
 	if rent == nil {
 		return 0, fmt.Errorf("rent sysvar unavailable while building VAT epoch stakes")
 	}

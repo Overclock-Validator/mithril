@@ -182,6 +182,12 @@ func inflationSlotsPerYearAtSlot(
 	return slotsPerYear
 }
 
+// SlotsPerYearAt returns the slot rate in force at slot. restored is the rate
+// the node started with; f holds the features active at slot or later.
+func SlotsPerYearAt(epochSchedule *sealevel.SysvarEpochSchedule, restored float64, slot uint64, f *features.Features) float64 {
+	return inflationSlotsPerYearAtSlot(epochSchedule, restored, epochSchedule.GetEpoch(slot), slot, f)
+}
+
 func SlotInYearForInflation(epochSchedule *sealevel.SysvarEpochSchedule, slotsPerYear float64, epoch uint64, f *features.Features) float64 {
 	inflationActivationSlot := GetInflationStartSlot(f)
 	inflationStartSlot := epochSchedule.FirstSlotInEpoch(safemath.SaturatingSubU64(epochSchedule.GetEpoch(inflationActivationSlot), 1))
@@ -686,7 +692,11 @@ func minimumStakeDelegation(slotCtx *sealevel.SlotCtx) uint64 {
 func buildDelayedCommissionVoteStateCache(
 	distributionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions,
 	rewardedEpoch uint64,
+	epochStakes func(epoch uint64) (epochstakes.Snapshot, bool),
 ) (map[solana.PublicKey]*sealevel.VoteStateVersions, error) {
+	if epochStakes == nil {
+		epochStakes = global.EpochStakesSnapshot
+	}
 	if len(distributionVoteStates) == 0 {
 		return nil, nil
 	}
@@ -695,8 +705,8 @@ func buildDelayedCommissionVoteStateCache(
 	// partitioned_epoch_rewards/calculation.rs:737-754 use epoch-stakes keys
 	// E then E+1 when rewarding E. These capture commissions at the starts of
 	// E-1 and E respectively. The persisted snapshots also survive restarts.
-	older, _ := global.EpochStakesSnapshot(rewardedEpoch)
-	newer, _ := global.EpochStakesSnapshot(rewardedEpoch + 1)
+	older, _ := epochStakes(rewardedEpoch)
+	newer, _ := epochStakes(rewardedEpoch + 1)
 	commissionVoteStates := make(map[solana.PublicKey]*sealevel.VoteStateVersions, len(distributionVoteStates))
 	for votePubkey, current := range distributionVoteStates {
 		commissionVoteStates[votePubkey] = current
@@ -753,6 +763,8 @@ type CalculatedStakeRewards struct {
 type RewardCalculationMode struct {
 	FullAlpenglow              bool
 	RewardEpochDelegatedStakes map[solana.PublicKey]uint64
+	// EpochStakes looks up the bank's epoch stakes; nil uses the process-wide ones.
+	EpochStakes func(epoch uint64) (epochstakes.Snapshot, bool)
 	// BoundaryRent is the distribution bank's rent after feature activation.
 	// Both commission checks and stake adjustment planning use this value.
 	BoundaryRent *sealevel.SysvarRent
@@ -1477,7 +1489,7 @@ func finishRewardsFromWorkerPoints(
 	var commissionVoteStates map[solana.PublicKey]*sealevel.VoteStateVersions
 	if f.IsActive(features.DelayCommissionUpdates) {
 		var err error
-		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch)
+		commissionVoteStates, err = buildDelayedCommissionVoteStateCache(voteCache, rewardedEpoch, mode.EpochStakes)
 		if err != nil {
 			return nil, err
 		}

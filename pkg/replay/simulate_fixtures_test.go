@@ -80,7 +80,7 @@ func simulateFixtureSlotCtx() *sealevel.SlotCtx {
 
 func runSimulateFixture(t *testing.T, b64 string) LoadAndExecuteTransactionOutput {
 	t.Helper()
-	defer withEmptyRecentBlockhashesSysvarFixture()()
+	defer withRecentBlockhashesSysvarFixture()()
 	return LoadAndExecuteTransaction(LoadAndExecuteTransactionInput{
 		SlotCtx:      simulateFixtureSlotCtx(),
 		Transaction:  decodeFixtureTx(t, b64),
@@ -88,13 +88,13 @@ func runSimulateFixture(t *testing.T, b64 string) LoadAndExecuteTransactionOutpu
 	})
 }
 
-// withEmptyRecentBlockhashesSysvarFixture seeds the global cache so
+// withRecentBlockhashesSysvarFixture seeds the global cache so
 // IsTransactionAgeValid does not nil-deref. Production seeds this via
 // cacheConstantSysvars before any RPC call.
-func withEmptyRecentBlockhashesSysvarFixture() func() {
+func withRecentBlockhashesSysvarFixture() func() {
 	prev := sealevel.SysvarCache.RecentBlockHashes.Sysvar
-	empty := sealevel.SysvarRecentBlockhashes{}
-	sealevel.SysvarCache.RecentBlockHashes.Sysvar = &empty
+	recent := sealevel.SysvarRecentBlockhashes{{}} // the fixtures use a zero blockhash
+	sealevel.SysvarCache.RecentBlockHashes.Sysvar = &recent
 	return func() { sealevel.SysvarCache.RecentBlockHashes.Sysvar = prev }
 }
 

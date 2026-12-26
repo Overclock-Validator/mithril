@@ -120,8 +120,10 @@ func (b *TurbineBroadcaster) broadcastPacket(packet []byte) error {
 	dests := b.broadcastDestinations(shredID, nodes)
 	// The deterministic root can be a staked identity whose contact info is
 	// absent. Match Agave by dropping that route and relying on the FEC set.
-	// With no external route whatsoever, however, fail the local slot closed.
-	if len(dests) == 0 && !nodes.HasRoutablePeer() {
+	// With no external route whatsoever, however, fail the local slot closed,
+	// unless this node is the whole network: a first validator has nobody to
+	// reach yet, and nodes that join later repair its blocks.
+	if len(dests) == 0 && !nodes.HasRoutablePeer() && !b.holdsAllStake(shredID.Slot) {
 		return fmt.Errorf("turbine broadcast: no routable TVU destination for slot %d shred %d", shredID.Slot, shredID.Index)
 	}
 	for _, peer := range dests {
@@ -135,6 +137,23 @@ func (b *TurbineBroadcaster) broadcastPacket(packet []byte) error {
 		_ = b.sendTo(packet, receiver)
 	}
 	return nil
+}
+
+func (b *TurbineBroadcaster) holdsAllStake(slot uint64) bool {
+	if b.stakes == nil {
+		return false
+	}
+	self, staked := b.self(), false
+	for node, stake := range b.stakes(slot) {
+		if stake == 0 {
+			continue
+		}
+		if node != self {
+			return false
+		}
+		staked = true
+	}
+	return staked
 }
 
 // broadcastDestinations selects turbine broadcast peers: weighted root plus

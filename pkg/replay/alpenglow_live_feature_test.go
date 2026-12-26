@@ -41,7 +41,7 @@ func TestLiveAlpenglowFeatureAccountEnablesVoteRewardProcessing(t *testing.T) {
 		Owner:    a.FeatureAddr,
 	}}, activationSlot)
 
-	active, _, _ := scanAndEnableFeatures(db, &ReplayCtx{}, replaySlot, false)
+	active, _, _ := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, replaySlot, false)
 	require.True(t, active.IsActive(features.Alpenglow))
 	gotActivationSlot, ok := active.ActivationSlot(features.Alpenglow)
 	require.True(t, ok)

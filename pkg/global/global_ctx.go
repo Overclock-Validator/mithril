@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
@@ -854,6 +855,31 @@ func StreamStakeAccountsWithMeta(
 	slot uint64,
 	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved, accountLamports, dataLen uint64),
 ) (int, error) {
+	return StreamStakeAccountsFrom(ctx, acctsDb, nil, slot, fn)
+}
+
+// UnfoldedAccounts holds account versions that AccountsDB does not have yet.
+// LookupBatch sets out[i] to the version of keys[i], or leaves it nil.
+type UnfoldedAccounts interface {
+	LookupBatch(keys []solana.PublicKey, out []*accounts.Account)
+}
+
+// unfoldedLookupChunk bounds how long one lookup keeps replay from adding a
+// block to the unfolded accounts.
+const unfoldedLookupChunk = 16384
+
+// StreamStakeAccountsFrom is StreamStakeAccountsWithMeta for a bank whose
+// newest account versions may still be in unfolded, which may be nil.
+func StreamStakeAccountsFrom(
+	ctx context.Context,
+	acctsDb *accountsdb.AccountsDb,
+	unfolded UnfoldedAccounts,
+	slot uint64,
+	fn func(pubkey solana.PublicKey, delegation *sealevel.Delegation, creditsObserved, accountLamports, dataLen uint64),
+) (int, error) {
+	// Taken before the file is read: a fold moves entries from here to the
+	// file, and one doing so in between is then seen twice rather than never.
+	pending := PendingStakeEntriesSnapshot()
 	// Load stake entries from index file (already deduplicated).
 	acctsDbDir := filepath.Join(acctsDb.AcctsDir, "..")
 	stakeEntries, err := LoadStakePubkeyIndex(acctsDbDir)
@@ -863,7 +889,7 @@ func StreamStakeAccountsWithMeta(
 	// Merge stake accounts created by not-yet-folded slots: their entries live
 	// only in RAM (flushed to the file at fold time; dropped on unwind), so the
 	// scan must union them in for completeness at epoch boundaries.
-	if pending := PendingStakeEntriesSnapshot(); len(pending) > 0 {
+	if len(pending) > 0 {
 		inFile := make(map[solana.PublicKey]struct{}, len(stakeEntries))
 		for _, e := range stakeEntries {
 			inFile[e.Pubkey] = struct{}{}
@@ -896,26 +922,54 @@ func StreamStakeAccountsWithMeta(
 	var statusNotStake atomic.Int64
 	stakeOwner := solana.PublicKey(a.StakeProgramAddr)
 
-	scanStats, err := acctsDb.ScanAccountsByPubkeysNoCache(ctx, pks, &stakeOwner,
-		func(pk, _ solana.PublicKey, lamports uint64, data []byte, _, _ uint64) {
-			delegation, creditsObserved, isStake, decodeErr := sealevel.UnmarshalStakeDelegation(data)
-			if decodeErr != nil {
-				unmarshalErrors.Add(1)
-				return
+	visit := func(pk, _ solana.PublicKey, lamports uint64, data []byte, _, _ uint64) {
+		delegation, creditsObserved, isStake, decodeErr := sealevel.UnmarshalStakeDelegation(data)
+		if decodeErr != nil {
+			unmarshalErrors.Add(1)
+			return
+		}
+		if !isStake {
+			statusNotStake.Add(1)
+			return
+		}
+		fn(pk, &delegation, creditsObserved, lamports, uint64(len(data)))
+		processedCount.Add(1)
+	}
+
+	var unfoldedFiltered int64
+	if unfolded != nil {
+		// Looked up before AccountsDB is read: a fold writes AccountsDB before
+		// it drops its slots from unfolded, so a key missing here is there.
+		folded := pks[:0]
+		newest := make([]*accounts.Account, min(len(pks), unfoldedLookupChunk))
+		for keys := range slices.Chunk(pks, unfoldedLookupChunk) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
-			if !isStake {
-				statusNotStake.Add(1)
-				return
+			found := newest[:len(keys)]
+			clear(found)
+			unfolded.LookupBatch(keys, found)
+			for i, acct := range found {
+				switch {
+				case acct == nil:
+					folded = append(folded, keys[i])
+				case acct.Lamports == 0 || acct.Owner != stakeOwner:
+					unfoldedFiltered++
+				default:
+					visit(keys[i], acct.Owner, acct.Lamports, acct.Data, 0, 0)
+				}
 			}
-			fn(pk, &delegation, creditsObserved, lamports, uint64(len(data)))
-			processedCount.Add(1)
-		})
+		}
+		pks = folded
+	}
+
+	scanStats, err := acctsDb.ScanAccountsByPubkeysNoCache(ctx, pks, &stakeOwner, visit)
 	if err != nil {
 		return 0, fmt.Errorf("scanning stake accounts: %w", err)
 	}
 
 	mlog.Log.Infof("StreamStakeAccounts: totalEntries=%d processed=%d getAccountErrors=%d unmarshalErrors=%d statusNotStake=%d notStakeAcct=%d",
-		len(stakeEntries), processedCount.Load(), scanStats.MissingKeys, unmarshalErrors.Load(), statusNotStake.Load(), scanStats.OwnerFiltered)
+		len(stakeEntries), processedCount.Load(), scanStats.MissingKeys, unmarshalErrors.Load(), statusNotStake.Load(), scanStats.OwnerFiltered+unfoldedFiltered)
 
 	return int(processedCount.Load()), nil
 }

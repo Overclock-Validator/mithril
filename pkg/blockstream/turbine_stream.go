@@ -321,14 +321,15 @@ func (bs *BlockSource) runTurbineStream() {
 			gossipClient = bs.gossipClient
 		} else if bs.turbineGossipEntrypoint != "" {
 			gossipCfg := gossipclient.Config{
-				Entrypoint:    bs.turbineGossipEntrypoint,
-				BindAddr:      bs.turbineGossipBindAddr,
-				TVUAddr:       bs.turbineBindAddr,
-				AlpenglowAddr: bs.turbineAlpenglowAddr,
-				AdvertisedIP:  bs.turbineAdvertisedIP,
-				ShredVersion:  bs.turbineShredVersion,
-				Identity:      bs.turbineIdentity,
-				Name:          gossipclient.ClientName,
+				Entrypoint:      bs.turbineGossipEntrypoint,
+				BindAddr:        bs.turbineGossipBindAddr,
+				TVUAddr:         bs.turbineBindAddr,
+				ServeRepairAddr: bs.turbineServeRepair.Addr,
+				AlpenglowAddr:   bs.turbineAlpenglowAddr,
+				AdvertisedIP:    bs.turbineAdvertisedIP,
+				ShredVersion:    bs.turbineShredVersion,
+				Identity:        bs.turbineIdentity,
+				Name:            gossipclient.ClientName,
 			}
 			client, err := gossipclient.NewClient(gossipCfg)
 			if err != nil {
@@ -361,6 +362,13 @@ func (bs *BlockSource) runTurbineStream() {
 					mlog.Log.Warnf("shred archive disabled (%s): %v", dir, aerr)
 				} else if dir != "" {
 					mlog.Log.Infof("shred archive: slots behind replay move to %s instead of being deleted", dir)
+				}
+				if bs.turbineServeRepair.Addr != "" && gossipClient != nil {
+					serve := bs.turbineServeRepair
+					serve.Identity = gossipClient.Identity()
+					if err := receiver.SetServeRepair(serve); err != nil {
+						mlog.Log.Warnf("repair serving is off: %v", err)
+					}
 				}
 				if slots, bytes := spool.Stats(); slots > 0 {
 					mlog.Log.Infof("shred spool: adopted %d spooled slots (%d proven complete, %.1f MiB) from a previous run — complete slots need zero network", slots, spool.CompleteSlots(), float64(bytes)/(1<<20))
@@ -439,7 +447,11 @@ func (bs *BlockSource) runTurbineStream() {
 			return
 		}
 
-		mlog.Log.Infof("Native turbine receiver listening on %s", bs.turbineBindAddr)
+		if bs.turbineServeRepair.Addr != "" {
+			mlog.Log.Infof("Native turbine receiver listening on %s; serve repair on %s", bs.turbineBindAddr, bs.turbineServeRepair.Addr)
+		} else {
+			mlog.Log.Infof("Native turbine receiver listening on %s", bs.turbineBindAddr)
+		}
 		bs.liveStreamConnected.Store(true)
 		bs.liveLastRecvUnix.Store(time.Now().Unix())
 		backoff = liveRetryBackoff
@@ -539,6 +551,13 @@ func (bs *BlockSource) runTurbineStream() {
 					stats.ParseErrors, stats.SignatureErrors, stats.MissingLeaders, stats.AssemblyErrors,
 					lastPacketAge, stats.LastDataSlot, stats.LastBlockSlot,
 					stats.Repair.LiveTipRepair, stats.Repair.Scans, stats.Repair.ScanHeld.Microseconds(), stats.Repair.ScanHeldMax.Microseconds())
+				if bs.turbineServeRepair.Addr != "" {
+					served := stats.ServeRepair
+					mlog.Log.FileOnlyf("serve repair stats: requests=%d window_index=%d highest_window_index=%d orphan=%d block_id=%d served=%d dropped=%d rate_limited=%d over_budget=%d queue_drops=%d pings=%d pongs=%d malformed=%d header_invalid=%d signature_invalid=%d not_found=%d store_errors=%d oversized=%d send_errors=%d",
+						served.Requests, served.WindowIndex, served.HighestWindowIndex, served.Orphan, served.BlockID, served.Served, served.Dropped(), served.RateLimited, served.OverBudget,
+						served.QueueDrops, served.Pings, served.Pongs, served.DropMalformed, served.DropHeaderInvalid, served.DropSignature,
+						served.DropNotFound, served.DropStoreError, served.DropOversized, served.SendErrors)
+				}
 			case err := <-streamDone:
 				streamErr = err
 				streamDoneConsumed = true

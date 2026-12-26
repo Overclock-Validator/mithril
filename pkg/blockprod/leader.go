@@ -36,7 +36,7 @@ const (
 
 var errParentNotReady = errors.New("parent not ready")
 var errProductionStartCutoffElapsed = errors.New("production start cutoff elapsed")
-var errEpochTransitionProductionUnsupported = errors.New("leader production across an epoch transition is not supported")
+var errEpochTransitionProductionUnsupported = errors.New("cannot produce the first block of this epoch")
 var errEpochRewardsProductionUnsupported = errors.New("leader production during partitioned epoch rewards is not supported")
 
 const (
@@ -97,9 +97,11 @@ type LeaderLoop struct {
 	identity              *identity.Holder
 	accountsDb            *accountsdb.AccountsDb
 	broadcaster           turbine.PacketBroadcaster
+	repairHistory         *turbine.RepairHistory
 	shredVersion          uint16
 	userAgent             []byte
 	rewardCerts           RewardCertBuilder
+	finalCert             func() []byte
 	epochSchedule         *sealevel.SysvarEpochSchedule
 	alpenglowClock        bool
 	parentContext         func(uint64) ParentContext
@@ -130,6 +132,7 @@ type LeaderLoop struct {
 	activeSink              *ShredSink
 	parentCtx               ParentContext
 	activeParentID          solana.Hash
+	activeFinalCert         []byte // chosen when the slot opens, checked in the background
 	activeParentChainedRoot solana.Hash
 	activeParentGeneration  uint64
 	activeHoldStartedAt     time.Time
@@ -138,6 +141,9 @@ type LeaderLoop struct {
 	missedScanNext          uint64
 	missedScanStarted       bool
 	productionWindow        leaderProductionWindow
+	epochBoundary           *epochBoundaryJob // the newest computation, finished or not
+	epochBoundaryJobs       sync.WaitGroup
+	epochBoundaryDone       chan struct{}
 }
 
 type leaderProductionWindow struct {
@@ -150,10 +156,12 @@ type leaderProductionWindow struct {
 }
 
 type LeaderLoopConfig struct {
-	Controller     *Controller
-	Identity       *identity.Holder // read when a slot starts; the slot keeps that identity across a swap
-	AccountsDb     *accountsdb.AccountsDb
-	Broadcaster    turbine.PacketBroadcaster
+	Controller  *Controller
+	Identity    *identity.Holder // read when a slot starts; the slot keeps that identity across a swap
+	AccountsDb  *accountsdb.AccountsDb
+	Broadcaster turbine.PacketBroadcaster
+	// RepairHistory, if set, keeps produced shreds for repair serving.
+	RepairHistory  *turbine.RepairHistory
 	ShredVersion   uint16
 	UserAgent      []byte
 	EpochSchedule  *sealevel.SysvarEpochSchedule
@@ -171,8 +179,10 @@ type LeaderLoopConfig struct {
 	// identity is supplied atomically by ParentContext.
 	ParentBlockID func(parentSlot uint64) (solana.Hash, bool)
 	RewardCerts   RewardCertBuilder
-	PollInterval  time.Duration
-	SlotDuration  time.Duration
+	// FinalCert returns the footer's finality certificate, or nil.
+	FinalCert    func() []byte
+	PollInterval time.Duration
+	SlotDuration time.Duration
 	// CompletionReserve is time retained for finalization and broadcast. Zero
 	// uses the 15ms default; tune from measured completion margins.
 	CompletionReserve time.Duration
@@ -205,6 +215,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		identity:              cfg.Identity,
 		accountsDb:            cfg.AccountsDb,
 		broadcaster:           cfg.Broadcaster,
+		repairHistory:         cfg.RepairHistory,
 		shredVersion:          cfg.ShredVersion,
 		userAgent:             cfg.UserAgent,
 		epochSchedule:         cfg.EpochSchedule,
@@ -217,6 +228,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		currentSlot:           cfg.CurrentSlot,
 		leaderForSlot:         cfg.LeaderForSlot,
 		rewardCerts:           cfg.RewardCerts,
+		finalCert:             cfg.FinalCert,
 		pollInterval:          cfg.PollInterval,
 		slotDuration:          cfg.SlotDuration,
 		completionReserve:     cfg.CompletionReserve,
@@ -226,6 +238,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		gateTPU:               cfg.GateTPU && cfg.Hooks != nil,
 		finishedLeaderSlots:   make(map[uint64]struct{}),
 		pendingFailures:       make(map[uint64]leaderSlotFailure),
+		epochBoundaryDone:     make(chan struct{}, 1),
 	}
 }
 
@@ -267,10 +280,13 @@ func (l *LeaderLoop) Run(stop <-chan struct{}) {
 		select {
 		case <-stop:
 			l.finishActiveSlot()
+			l.stopEpochBoundary()
 			return
 		case scheduledAt := <-ticker.C:
 			l.tickScheduled(scheduledAt)
 		case <-released:
+			l.tick()
+		case <-l.epochBoundaryDone:
 			l.tick()
 		case <-deadlineC:
 			l.tick()
@@ -452,7 +468,7 @@ func (l *LeaderLoop) productionWindowTargetLocked(wallSlot uint64) (uint64, bool
 		if target == l.productionWindow.startSlot {
 			switch {
 			case parent.Kind == alpenglow.BlockProductionParentReady &&
-				!parent.Parent.IsZero() && parent.Parent.HasHash() &&
+				parent.Parent.IsParentID() &&
 				parent.Parent.Slot < l.productionWindow.startSlot && !parent.ReadyAt.IsZero():
 				if parent.Parent != l.productionWindow.parent {
 					l.productionWindow.parent = parent.Parent
@@ -494,7 +510,7 @@ func (l *LeaderLoop) productionWindowTargetLocked(wallSlot uint64) (uint64, bool
 	now := l.now()
 	switch parent.Kind {
 	case alpenglow.BlockProductionParentReady:
-		if parent.Parent.IsZero() || !parent.Parent.HasHash() || parent.Parent.Slot >= startSlot {
+		if !parent.Parent.IsParentID() || parent.Parent.Slot >= startSlot {
 			l.rememberLeaderSlotFailureLocked(startSlot, leaderReasonParentReadyInvalid,
 				"verified ParentReady contains an invalid production parent")
 			return 0, false
@@ -543,7 +559,9 @@ func (l *LeaderLoop) inactiveProductionWindowCandidateLocked(wallSlot uint64) (u
 		return 0, alpenglow.BlockProductionParent{}, false
 	}
 	self := l.identity.PublicKey()
-	if currentLeader == self {
+	// Slot 0 is the genesis block, so its window is never produced: its other
+	// slots are skipped and a new network's first block is in the next window.
+	if currentLeader == self && current != 0 {
 		if !l.isLeaderSlotFinishedLocked(current) {
 			return current, l.productionParent(current), true
 		}
@@ -770,6 +788,7 @@ func (l *LeaderLoop) failProductionWindowLocked(slot uint64, reason, detail stri
 }
 
 func (l *LeaderLoop) failProductionWindowWithTerminalLocked(slot uint64, terminal, cause, detail string) {
+	l.cancelEpochBoundaryLocked()
 	if !l.productionWindow.active {
 		l.recordLeaderSlotOutcomeWithTerminalLocked(slot, leaderOutcomeMissed, cause, terminal, cause, detail)
 		return
@@ -801,6 +820,9 @@ func activeLeaderFailureDetail(reason string) string {
 }
 
 func sameReplayParentSnapshot(want, got ParentContext) bool {
+	if got.GenesisParent != want.GenesisParent {
+		return false
+	}
 	if want.ReplayGeneration == 0 || got.ReplayGeneration != want.ReplayGeneration {
 		return false
 	}
@@ -883,6 +905,7 @@ func (l *LeaderLoop) releaseActiveSlotLocked() {
 	l.activeSink = nil
 	l.activeSlot = 0
 	l.activeParentID = solana.Hash{}
+	l.activeFinalCert = nil
 	l.activeParentChainedRoot = solana.Hash{}
 	l.activeParentGeneration = 0
 	l.activeHoldStartedAt = time.Time{}
@@ -981,7 +1004,7 @@ func (l *LeaderLoop) reportExpiredLeaderSlotsLocked(wallSlot uint64) {
 		failure, attempted := l.pendingFailures[slot]
 		if !attempted {
 			leader, ok := l.leaderForSlot(slot)
-			if !ok || leader != l.identity.PublicKey() {
+			if !ok || leader != l.identity.PublicKey() || slot < alpenglow.LeaderWindowSlots { // the genesis window has no leader
 				continue
 			}
 			failure = leaderSlotFailure{
@@ -1147,7 +1170,7 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 
 	pohTip := l.activeBank.EntryHash()
 	tickHash := turbine.AlpentickHash(pohTip)
-	producerTimeNanos := l.clampProducerTimeNanos(slot, time.Now().UnixNano())
+	producerTimeNanos := l.clampProducerTimeNanos(slot, l.now().UnixNano())
 	footerTimestamp := int64(producerTimeNanos / 1_000_000_000)
 
 	var footerRewards rewardcerts.RewardCertificates
@@ -1194,6 +1217,8 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 	l.activeEpochRewards.Attach(producedBlock)
 	producedBlock.SkipRewardCert = append([]byte(nil), footerRewards.Skip...)
 	producedBlock.NotarRewardCert = append([]byte(nil), footerRewards.Notar...)
+	producedBlock.BlockFinalCert = l.activeFinalCert
+	producedBlock.AlpenglowFinalCert = l.activeFinalCert
 	producedBlock.FooterProducerTimeNanos = producerTimeNanos
 	producedBlock.HasAlpenglowFooter = true
 	producedBlock.AlpenglowShredVersion = l.shredVersion
@@ -1266,7 +1291,7 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 	}
 	defer releasePublication()
 	phaseStartedAt = time.Now()
-	if err := l.activeSess.BroadcastFooter(footerBankhash, producerTimeNanos, footerRewards.Skip, footerRewards.Notar); err != nil {
+	if err := l.activeSess.BroadcastFooter(footerBankhash, producerTimeNanos, producedBlock.BlockFinalCert, footerRewards.Skip, footerRewards.Notar); err != nil {
 		releasePublication()
 		l.failProductionWindowLocked(slot, leaderReasonFooterBroadcastFailed, err.Error())
 		l.abortActiveSlotLocked(leaderReasonFooterBroadcastFailed)
@@ -1294,6 +1319,7 @@ func (l *LeaderLoop) finishActiveSlotLocked() {
 		producedBlock.AlpenglowBlockID = blockID
 		producedBlock.HasAlpenglowBlockID = true
 		global.SetAlpenglowBlockID(slot, blockID)
+		l.activeSess.RecordBlock(blockID, parentSlot, l.activeParentID)
 	}
 	if chained := l.activeSess.ChainedMerkleRoot(); chained != (solana.Hash{}) {
 		producedBlock.AlpenglowLastChainedRoot = chained
@@ -1346,7 +1372,7 @@ func (l *LeaderLoop) revalidateProductionParentForStartLocked(slot uint64, selec
 	parent := l.productionParent(slot)
 	switch parent.Kind {
 	case alpenglow.BlockProductionParentReady:
-		if parent.Parent.IsZero() || !parent.Parent.HasHash() || parent.Parent.Slot >= slot ||
+		if !parent.Parent.IsParentID() || parent.Parent.Slot >= slot ||
 			parent.ReadyAt.IsZero() {
 			return fmt.Errorf("%w: invalid ParentReady value while opening leader window %d", errParentNotReady, slot)
 		}
@@ -1400,9 +1426,6 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 	if slot > 0 && parentCtx.ParentBankhash == (solana.Hash{}) {
 		return fmt.Errorf("%w: parent bankhash missing for slot %d", errParentNotReady, parentSlot)
 	}
-	if slot > 0 && epochSchedule != nil && epochSchedule.GetEpoch(parentSlot) != epochSchedule.GetEpoch(slot) {
-		return fmt.Errorf("%w: parent block is slot %d", errEpochTransitionProductionUnsupported, parentSlot)
-	}
 	if parentCtx.EpochRewardsActive && parentCtx.EpochRewardPlan == nil {
 		return errEpochRewardsProductionUnsupported
 	}
@@ -1416,7 +1439,18 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		return fmt.Errorf("%w: bank sysvar snapshot missing for replay parent slot %d", errParentNotReady, parentSlot)
 	}
 	if slot > 0 && l.accountsDb != nil {
-		if err := parentCtx.BankSysvars.ValidateForExecution(); err != nil {
+		validationSysvars := parentCtx.BankSysvars
+		if parentCtx.GenesisParent != nil {
+			firstHashes, err := parentCtx.GenesisParent.FirstChildSlotHashes(slot, parentSlot, parentCtx.ParentBankhash, validationSysvars)
+			if err != nil {
+				return err
+			}
+			validationSysvars, err = validationSysvars.WithAccounts(firstHashes)
+			if err != nil {
+				return err
+			}
+		}
+		if err := validationSysvars.ValidateForExecution(); err != nil {
 			return fmt.Errorf("%w: invalid bank sysvar snapshot for replay parent slot %d: %v", errParentNotReady, parentSlot, err)
 		}
 	}
@@ -1437,6 +1471,13 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 
 	parentChainedRoot := parentCtx.ParentChainedMerkleRoot
 
+	var boundary *replay.LeaderEpochBoundary
+	if slot > 0 && epochSchedule != nil && epochSchedule.GetEpoch(parentSlot) != epochSchedule.GetEpoch(slot) {
+		if boundary, err = l.epochBoundaryLocked(slot, parentCtx); err != nil {
+			return err
+		}
+	}
+
 	// The whole slot is produced and signed under the identity it opened with.
 	leaderKey := l.identity.Current()
 	session := turbine.NewBroadcastSession(turbine.BroadcastSessionConfig{
@@ -1447,6 +1488,7 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		ParentChainedMerkleRoot: parentChainedRoot,
 		Version:                 l.shredVersion,
 		Broadcaster:             l.broadcaster,
+		RepairHistory:           l.repairHistory,
 		UserAgent:               l.userAgent,
 	})
 	slotCtx, err := NewLeaderSlotCtx(slot, parentSlot, l.accountsDb, parentCtx, epochSchedule)
@@ -1454,17 +1496,29 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		return fmt.Errorf("new leader slot ctx: %w", err)
 	}
 	var epochRewards *replay.LeaderEpochRewards
+	if boundary != nil {
+		if epochRewards, err = boundary.Apply(slotCtx); err != nil {
+			return fmt.Errorf("%w: %v", errEpochTransitionProductionUnsupported, err)
+		}
+	}
 	if l.accountsDb != nil && epochSchedule != nil {
 		prepBlock := &b.Block{
-			Slot:           slot,
-			ParentSlot:     parentSlot,
-			Epoch:          epochSchedule.GetEpoch(slot),
-			ParentBankhash: parentCtx.ParentBankhash,
-			BlockHeight:    parentCtx.ParentBlockHeight + 1,
+			Slot:                   slot,
+			ParentSlot:             parentSlot,
+			Epoch:                  epochSchedule.GetEpoch(slot),
+			ParentBankhash:         parentCtx.ParentBankhash,
+			BlockHeight:            parentCtx.ParentBlockHeight + 1,
+			Features:               slotCtx.Features,
+			VoteTimestamps:         slotCtx.VoteTimestamps,
+			EpochStakesPerVoteAcct: slotCtx.VoteAccts,
+			TotalEpochStake:        slotCtx.TotalEpochStake,
 		}
-		epochRewards, err = replay.PrepareLeaderEpochRewards(slotCtx, prepBlock, parentCtx.EpochRewardPlan)
-		if err != nil {
-			return fmt.Errorf("%w: %v", errEpochRewardsProductionUnsupported, err)
+		// An epoch's first block starts the distribution and pays nothing yet.
+		if boundary == nil {
+			epochRewards, err = replay.PrepareLeaderEpochRewards(slotCtx, prepBlock, parentCtx.EpochRewardPlan)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errEpochRewardsProductionUnsupported, err)
+			}
 		}
 		if err := replay.PrepareLeaderSlotSysvars(slotCtx, prepBlock, l.alpenglowClock); err != nil {
 			return fmt.Errorf("prepare leader sysvars: %w", err)
@@ -1530,9 +1584,14 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 	l.activeSlot = slot
 	l.activeBank = bank
 	l.activeEpochRewards = epochRewards
+	l.epochBoundary = nil
 	l.activeSess = session
 	l.activeSink = sink
 	l.activeParentID = parentID
+	if l.finalCert != nil {
+		l.activeFinalCert = l.finalCert()
+		replay.PrefetchLeaderFinalCert(slot, l.activeFinalCert, epochSchedule, l.shredVersion)
+	}
 	l.activeParentChainedRoot = parentChainedRoot
 	l.activeParentGeneration = parentCtx.ReplayGeneration
 	if l.hooks != nil {

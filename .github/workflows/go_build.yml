@@ -59,8 +59,17 @@ jobs:
           MITHRIL_SBPF_ASM_LOOP: "0"
         run: go test -count=1 ./pkg/sealevel
 
+      - name: Native genesis initialization and recovery race regressions
+        run: >-
+          go test -race -p 2 -count=1
+          ./pkg/genesis ./pkg/genesisinit ./pkg/state ./pkg/accountsdb
+          ./pkg/snapshot ./pkg/snapshotbuild ./cmd/mithril/genesiscmd
+
       - name: Sealevel interpreter, syscall and vote ownership regressions
         run: go test -race -count=1 ./pkg/sealevel
+
+      - name: Gossip and networking regressions
+        run: go test -race -p 2 -count=1 ./pkg/gossip ./pkg/repair ./pkg/blockstream
 
       - name: Account hashing, accelerated and portable
         # The AVX-512 output tests skip on runners without AVX-512F; the

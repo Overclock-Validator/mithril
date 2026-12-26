@@ -218,7 +218,8 @@ func TestLocalVoteSelfVerificationUsesVoteSlotEpoch(t *testing.T) {
 		TotalStake: current.TotalStake,
 	}
 
-	require.NoError(t, engine.injectLocalVote(message, result))
+	_, err = engine.injectLocalVote(message, result)
+	require.NoError(t, err)
 	require.True(t, engine.ensurePool().HasVerifiedVote(message))
 	require.NoError(t, engine.AlpenglowSafetyError())
 }

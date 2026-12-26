@@ -138,6 +138,56 @@ func TestShredSpoolInvalidationWaitsBeforeReplacement(t *testing.T) {
 	}
 }
 
+// A repair read only reads: it serves the intact records of a torn file at once,
+// without waiting for the journal, and leaves truncation to replay's side.
+func TestShredSpoolRepairReadLeavesTornFileAlone(t *testing.T) {
+	dir := t.TempDir()
+	shred := generatedAlpenglowDataShreds(t)[0]
+	s, err := OpenShredSpool(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.AppendShred(shred, shred.Payload) {
+		t.Fatal("append shred")
+	}
+	s.Close()
+	path := s.pathFor(shred.Slot)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("torn")); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenShredSpool(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := gateSpoolJournal(t, s)
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(gate.release) }); s.Close() })
+	s.MarkComplete(shred.Slot, shred.Index, 1)
+	waitSpoolTest(t, gate.started)
+	packet, ok, err := s.GetDataShred(shred.Slot, uint64(shred.Index))
+	if err != nil || !ok || !bytes.Equal(packet, shred.Payload) {
+		t.Fatalf("repair read: ok=%v err=%v", ok, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, before) {
+		t.Fatalf("repair read changed the file: %v", err)
+	}
+	if _, ok := s.IsComplete(shred.Slot); !ok {
+		t.Fatal("repair read dropped the completion marker")
+	}
+}
+
 type faultySpoolJournal struct {
 	*os.File
 	failTruncate bool // only changed while worker is fenced by invalidate's reply

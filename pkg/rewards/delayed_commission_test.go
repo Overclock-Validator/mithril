@@ -45,7 +45,7 @@ func TestDelayedCommissionUsesPersistedHistoryInAgaveOrder(t *testing.T) {
 			} else {
 				current.V4.InflationRewardsCommissionBps = 5000
 			}
-			got, err := buildDelayedCommissionVoteStateCache(map[solana.PublicKey]*sealevel.VoteStateVersions{key: current}, epoch)
+			got, err := buildDelayedCommissionVoteStateCache(map[solana.PublicKey]*sealevel.VoteStateVersions{key: current}, epoch, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got[key].InflationRewardsCommissionBps())
 			if tc.want == 10000 {
@@ -65,7 +65,7 @@ func TestDelayedCommissionRejectsUnknownHistoricalRate(t *testing.T) {
 	for _, missing := range []*epochstakes.VoteAccount{nil, {}} {
 		global.PutEpochStakes(epoch, map[solana.PublicKey]uint64{key: 1}, map[solana.PublicKey]*epochstakes.VoteAccount{key: missing}, 1)
 		global.PutEpochStakes(epoch+1, map[solana.PublicKey]uint64{key: 1}, map[solana.PublicKey]*epochstakes.VoteAccount{key: {InflationRewardsCommissionBps: new(uint16(1234))}}, 1)
-		_, err := buildDelayedCommissionVoteStateCache(map[solana.PublicKey]*sealevel.VoteStateVersions{key: {Type: sealevel.VoteStateVersionV4}}, epoch)
+		_, err := buildDelayedCommissionVoteStateCache(map[solana.PublicKey]*sealevel.VoteStateVersions{key: {Type: sealevel.VoteStateVersionV4}}, epoch, nil)
 		require.ErrorContains(t, err, "missing historical inflation commission")
 	}
 	t.Cleanup(func() { global.ClearEpochStakes(epoch); global.ClearEpochStakes(epoch + 1) })

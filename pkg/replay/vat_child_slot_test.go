@@ -50,9 +50,9 @@ func TestVATAdmissionUsesChildSlotAtSlotTimeChange(t *testing.T) {
 			if tc.reduceTime {
 				f.EnableFeature(features.ReduceSlotTimeTo200ms, activationSlot)
 			}
-			parentMinimum, err := minimumVoteAccountBalanceForVAT(f, schedule, tc.parentSlot)
+			parentMinimum, err := minimumVoteAccountBalanceForVAT(sealevel.SysvarCache.Rent.Sysvar, f, schedule, tc.parentSlot)
 			require.NoError(t, err)
-			childMinimum, err := minimumVoteAccountBalanceForVAT(f, schedule, tc.childSlot)
+			childMinimum, err := minimumVoteAccountBalanceForVAT(sealevel.SysvarCache.Rent.Sysvar, f, schedule, tc.childSlot)
 			require.NoError(t, err)
 			require.Equal(t, reserve+1_600_000_000, parentMinimum)
 			require.Equal(t, reserve+tc.wantBurn, childMinimum)
@@ -80,7 +80,7 @@ func TestVATAdmissionUsesChildSlotAtSlotTimeChange(t *testing.T) {
 			generation := schedule.LeaderScheduleEpoch(tc.childSlot)
 			global.ClearEpochStakes(generation)
 			t.Cleanup(func() { global.ClearEpochStakes(generation) })
-			updateEpochStakesAndRefreshVoteCache(generation, b, db, tc.parentSlot, scan, f, schedule)
+			updateEpochStakesAndRefreshVoteCache(generation, b, replayEpochBoundary(db), tc.parentSlot, scan, f, schedule)
 			loaded := global.VoteCacheItem(key)
 			require.NotNil(t, loaded)
 			require.NotNil(t, loaded.BlsPubkeyCompressed())

@@ -177,8 +177,11 @@ type chainBlockState struct {
 	observed     bool
 	parentSlot   uint64
 	parentHash   solana.Hash
+	onGenesis    bool // parentSlot 0 is genesis, not unknown
 	certificates map[CertificateType]Certificate
 }
+
+func (s *chainBlockState) hasParent() bool { return s.parentSlot != 0 || s.onGenesis }
 
 type chainIndirectSkip struct {
 	slot            uint64
@@ -461,13 +464,13 @@ func (t *ChainTracker) ObserveReplayBlock(obs ReplayBlockObservation) ChainRepla
 	wasObserved := state.observed
 	conflictsBefore := len(t.conflicts)
 	state.observed = true
-	prevParentSlot, prevParentHash := state.parentSlot, state.parentHash
-	if obs.ParentSlot != 0 {
+	prevParentSlot, prevParentHash, prevOnGenesis := state.parentSlot, state.parentHash, state.onGenesis
+	if obs.ParentSlot != 0 || obs.GenesisParent {
 		switch {
 		case obs.ParentSlot >= obs.Block.Slot:
 			t.recordConflictLocked(obs.Block.Slot, "replayed block has a non-ancestor parent slot")
 			return t.replayBlockUpdateLocked(wasObserved, conflictsBefore, obs.Block.Slot)
-		case state.parentSlot != 0 && state.parentSlot != obs.ParentSlot:
+		case state.hasParent() && state.parentSlot != obs.ParentSlot:
 			t.recordConflictLocked(obs.Block.Slot, "replayed block identity has conflicting parent slots")
 			return t.replayBlockUpdateLocked(wasObserved, conflictsBefore, obs.Block.Slot)
 		case !state.parentHash.IsZero() && !obs.ParentHash.IsZero() && state.parentHash != obs.ParentHash:
@@ -475,11 +478,12 @@ func (t *ChainTracker) ObserveReplayBlock(obs ReplayBlockObservation) ChainRepla
 			return t.replayBlockUpdateLocked(wasObserved, conflictsBefore, obs.Block.Slot)
 		}
 		state.parentSlot = obs.ParentSlot
+		state.onGenesis = obs.ParentSlot == 0
 		if !obs.ParentHash.IsZero() {
 			state.parentHash = obs.ParentHash
 		}
 	}
-	parentChanged := state.parentSlot != prevParentSlot || state.parentHash != prevParentHash
+	parentChanged := state.parentSlot != prevParentSlot || state.parentHash != prevParentHash || state.onGenesis != prevOnGenesis
 
 	invalidReason, invalid := t.invalidBlocks[obs.Block]
 	if !invalid && state.parentSlot != 0 && !state.parentHash.IsZero() {
@@ -693,7 +697,7 @@ func (t *ChainTracker) markChainFinalizedAncestorsLocked(block BlockID, certType
 			return
 		}
 		state := t.blocks[block]
-		if state == nil || !state.observed || state.parentSlot == 0 || state.parentSlot >= block.Slot {
+		if state == nil || !state.observed || !state.hasParent() || state.parentSlot >= block.Slot {
 			return
 		}
 		// Every omitted slot on every parent edge of a finalized chain is
@@ -1122,7 +1126,7 @@ func (t *ChainTracker) pruneBeforeSlotLocked(slot uint64) {
 
 func (t *ChainTracker) deriveIndirectSkipsLocked(block BlockID, certType CertificateType) {
 	state := t.blocks[block]
-	if state == nil || !state.observed || state.parentSlot == 0 || state.parentSlot >= block.Slot {
+	if state == nil || !state.observed || !state.hasParent() || state.parentSlot >= block.Slot {
 		return
 	}
 	if t.isObjectivelyInvalidBlockLocked(block) {

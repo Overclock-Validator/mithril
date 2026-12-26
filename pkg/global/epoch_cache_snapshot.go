@@ -5,6 +5,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/leaderschedule"
+	"github.com/gagliardetto/solana-go"
 )
 
 // EpochCacheSnapshot retains only small outer maps. Epoch stake payloads and
@@ -23,6 +24,30 @@ func CaptureEpochCaches() *EpochCacheSnapshot {
 	view.legacySchedule = instance.leaderSchedule
 	instance.leaderScheduleMutex.RUnlock()
 	return view
+}
+
+// EpochStakesSnapshots returns the immutable epoch-stakes views pinned in snapshot.
+func (s *EpochCacheSnapshot) EpochStakesSnapshots() []epochstakes.Snapshot {
+	if s == nil {
+		return nil
+	}
+	return s.stakes.Epochs()
+}
+
+// LeaderForSlot returns the leader of slot in the schedules pinned in snapshot.
+func (s *EpochCacheSnapshot) LeaderForSlot(slot uint64) (solana.PublicKey, bool) {
+	if s == nil {
+		return solana.PublicKey{}, false
+	}
+	if s.legacySchedule != nil {
+		return s.legacySchedule.LeaderForSlot(slot)
+	}
+	for _, schedule := range s.schedules {
+		if leader, ok := schedule.LeaderForSlot(slot); ok {
+			return leader, true
+		}
+	}
+	return solana.PublicKey{}, false
 }
 
 func RestoreEpochCaches(view *EpochCacheSnapshot) {

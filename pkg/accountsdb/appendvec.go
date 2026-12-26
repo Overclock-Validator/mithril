@@ -117,6 +117,35 @@ func (parser *appendVecParser) parseNextAcct(pk *solana.PublicKey, a *AccountInd
 	return nil
 }
 
+// AccountRecordSize returns the size of the account record that data starts
+// with, without the padding after it. data can be cut off anywhere.
+func AccountRecordSize(data []byte) uint64 {
+	if len(data) < hdrLen {
+		return hdrLen
+	}
+	return hdrLen + binary.LittleEndian.Uint64(data[dataLenOffset:])
+}
+
+// AccountInFile reads the account at offset of an appendvec. Its data points
+// into the file's.
+func AccountInFile(file []byte, offset uint64, acct *accounts.Account) error {
+	if offset > uint64(len(file)) || len(file)-int(offset) < hdrLen {
+		return fmt.Errorf("account header at offset %d is cut off", offset)
+	}
+	head := file[offset : offset+hdrLen]
+	size := binary.LittleEndian.Uint64(head[dataLenOffset:])
+	rest := file[offset+hdrLen:]
+	if size > uint64(len(rest)) {
+		return fmt.Errorf("account data at offset %d is cut off: %d of %d bytes", offset, len(rest), size)
+	}
+	*acct = accounts.Account{
+		Key: solana.PublicKey(head[pubkeyOffset : pubkeyOffset+32]), Owner: [32]byte(head[ownerOffset : ownerOffset+32]),
+		Lamports: binary.LittleEndian.Uint64(head[lamportsOffset:]), RentEpoch: binary.LittleEndian.Uint64(head[56:]),
+		Executable: head[96] != 0, Data: rest[:size:size],
+	}
+	return nil
+}
+
 func (acct *AppendVecAccount) Unmarshal(buf io.Reader) error {
 	var err error
 	var hdrBytes [hdrLen]byte

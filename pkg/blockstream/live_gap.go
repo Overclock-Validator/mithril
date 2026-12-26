@@ -656,7 +656,7 @@ func (bs *BlockSource) queueAlpenglowParentSwitchLocked(blk *b.Block) bool {
 		!blk.FromLiveStream || !blk.HasAlpenglowBlockID || !blk.HasAlpenglowParentBlockID {
 		return false
 	}
-	if blk.SourceParentSlot == 0 || blk.SourceParentSlot >= bs.lastEmittedBlockSlot || blk.SourceParentSlot >= blk.Slot {
+	if blk.SourceParentSlot >= bs.lastEmittedBlockSlot || blk.SourceParentSlot >= blk.Slot {
 		return false
 	}
 	// Finite replay uses an exclusive end frontier. A far-ahead live child may
@@ -793,7 +793,7 @@ func (bs *BlockSource) queueBufferedAlpenglowParentSwitchLocked() bool {
 		// map iteration happened to encounter it first.
 		if bs.sourceType != BlockSourceTurbine || !bs.turbineAlpenglowBlockIDHints ||
 			!candidate.FromLiveStream || !candidate.HasAlpenglowBlockID || !candidate.HasAlpenglowParentBlockID ||
-			candidate.SourceParentSlot == 0 || candidate.SourceParentSlot >= bs.lastEmittedBlockSlot ||
+			candidate.SourceParentSlot >= bs.lastEmittedBlockSlot ||
 			candidate.SourceParentSlot >= candidate.Slot {
 			continue
 		}

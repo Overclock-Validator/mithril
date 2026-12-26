@@ -149,12 +149,12 @@ func TestLoaderV3ProgramDataFloorActivation(t *testing.T) {
 		Key: key, Lamports: 695960, Owner: addresses.FeatureAddr, Data: make([]byte, 9),
 	}}, activationSlot-1)
 
-	inactive, modified, parents := scanAndEnableFeatures(db, &ReplayCtx{}, activationSlot-1, false)
+	inactive, modified, parents := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, activationSlot-1, false)
 	require.False(t, inactive.IsActive(features.LoaderV3ProgramDataSizeFloor))
 	require.Empty(t, modified)
 	require.Empty(t, parents)
 
-	active, modified, parents := scanAndEnableFeatures(db, &ReplayCtx{}, activationSlot, true)
+	active, modified, parents := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, activationSlot, true)
 	require.True(t, active.IsActive(features.LoaderV3ProgramDataSizeFloor))
 	require.Len(t, modified, 1)
 	require.Len(t, parents, 1)
@@ -168,7 +168,7 @@ func TestLoaderV3ProgramDataFloorActivation(t *testing.T) {
 
 	seedDurableAccounts(t, db, modified, activationSlot)
 	for _, slot := range []uint64{activationSlot, activationSlot + 1} {
-		resumed, modified, parents := scanAndEnableFeatures(db, &ReplayCtx{}, slot, false)
+		resumed, modified, parents := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, slot, false)
 		require.True(t, resumed.IsActive(features.LoaderV3ProgramDataSizeFloor))
 		at, ok := resumed.ActivationSlot(features.LoaderV3ProgramDataSizeFloor)
 		require.True(t, ok)

@@ -54,7 +54,7 @@ func (l *LeaderLoop) resolveProductionParent(leaderSlot uint64) (alpenglow.Block
 	parent := l.productionParent(leaderSlot)
 	switch parent.Kind {
 	case alpenglow.BlockProductionParentReady:
-		if parent.Parent.IsZero() || !parent.Parent.HasHash() || parent.Parent.Slot >= leaderSlot {
+		if !parent.Parent.IsParentID() || parent.Parent.Slot >= leaderSlot {
 			return alpenglow.BlockID{}, true, fmt.Errorf("%w: invalid ParentReady value for leader window %d", errParentNotReady, leaderSlot)
 		}
 		return parent.Parent, true, nil

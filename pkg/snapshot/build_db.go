@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/progress"
+	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/statsd"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/cockroachdb/pebble/v2"
@@ -51,10 +53,45 @@ var (
 func CleanAccountsDbDir(accountsDbDir string) { CleanAccountsDbDirs([]string{accountsDbDir}) }
 
 func CleanAccountsDbDirs(accountsPaths []string) {
-	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
+	guard, err := prepareSnapshotStore(accountsPaths)
+	if err != nil {
 		mlog.Log.Errorf("refusing AccountsDB cleanup: %v", err)
 		return
 	}
+	if err := guard.Close(); err != nil {
+		mlog.Log.Errorf("closing AccountsDB cleanup guard: %v", err)
+	}
+}
+
+// prepareSnapshotStore keeps cleanup and subsequent construction under one
+// ownership lease, transferred to the opened database on successful build.
+func prepareSnapshotStore(accountsPaths []string) (_ *accountsdb.AccountsDbStoreGuard, retErr error) {
+	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
+		return nil, err
+	}
+	root := accountsPaths[0]
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return nil, err
+	}
+	guard, err := accountsdb.AcquireExclusiveAccountsDbStore(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, guard.Close())
+		}
+	}()
+	if err := state.RejectGenesisLaunch(root); err != nil {
+		return nil, err
+	}
+	if err := cleanAccountsDbDirs(accountsPaths); err != nil {
+		return nil, err
+	}
+	return guard, nil
+}
+
+func cleanAccountsDbDirs(accountsPaths []string) error {
 	// List of all files/directories that may be left from a previous incomplete run
 	artifacts := []string{
 		"accounts",
@@ -77,23 +114,26 @@ func CleanAccountsDbDirs(accountsPaths []string) {
 	for _, artifact := range artifacts {
 		path := filepath.Join(accountsPaths[0], artifact)
 		if err := os.RemoveAll(path); err != nil {
-			mlog.Log.Errorf("failed to remove %s: %v", path, err)
+			return fmt.Errorf("failed to remove %s: %w", path, err)
 		}
 	}
 	// remove the accounts dir in the other accounts directories too
 	for _, p := range accountsPaths[1:] {
 		path := filepath.Join(p, "accounts")
 		if err := os.RemoveAll(path); err != nil {
-			mlog.Log.Errorf("failed to remove %s: %v", path, err)
+			return fmt.Errorf("failed to remove %s: %w", path, err)
 		}
 	}
-	partials, _ := filepath.Glob(filepath.Join(accountsPaths[0], ".snapshot-status-cache-*.partial"))
+	partials, err := filepath.Glob(filepath.Join(accountsPaths[0], ".snapshot-status-cache-*.partial"))
+	if err != nil {
+		return err
+	}
 	for _, partial := range partials {
 		if err := os.Remove(partial); err != nil && !os.IsNotExist(err) {
-			mlog.Log.Errorf("failed to remove stale status-cache partial %s: %v", partial, err)
+			return fmt.Errorf("failed to remove stale status-cache partial %s: %w", partial, err)
 		}
 	}
-
+	return nil
 }
 
 // CleanSnapshotDownloadDir removes old snapshot files based on retention settings.
@@ -307,14 +347,15 @@ func BuildAccountsDbPaths(
 	incrementalSnapshotFile string,
 	accountsPaths []string,
 	dp *progress.DualProgress,
-) (*accountsdb.AccountsDb, *SnapshotManifest, error) {
-	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
+) (_ *accountsdb.AccountsDb, _ *SnapshotManifest, retErr error) {
+	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
+	guard, err := prepareSnapshotStore(accountsPaths)
+	if err != nil {
 		return nil, nil, err
 	}
+	defer func() { retErr = errors.Join(retErr, guard.Close()) }()
 	// The first path holds all metadata; every path holds an accounts dir with its share of the appendvecs.
 	accountsDbDir := accountsPaths[0]
-	// Clean any leftover artifacts from previous incomplete runs (e.g., Ctrl+C)
-	CleanAccountsDbDirs(accountsPaths)
 
 	mlog.Log.Infof("Parsing full snapshot manifest...")
 	manifest, err := UnmarshalManifestFromSnapshot(ctx, snapshotFile, accountsDbDir)
@@ -359,6 +400,7 @@ func BuildAccountsDbPaths(
 	defer cleanupIndexWorkDir()
 	numShards := snapshotIndexShards()
 	sl := NewShardLogger(numShards, logsDir)
+	sl.check = newAccountsCheck(appendVecDirs)
 
 	// Create stake pubkey collector for building stake index during appendvec processing
 	stakeCollector := &stakeIndexCollector{
@@ -439,6 +481,15 @@ func BuildAccountsDbPaths(
 	if err != nil {
 		return nil, nil, fmt.Errorf("closing shard logger: %w", err)
 	}
+	if incrementalManifest != nil {
+		err = sl.check.verify(incrementalManifest)
+	} else {
+		err = sl.check.verify(manifest)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	sl.check.report()
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	index, err := ingestSSTFiles(indexDir, logsDir)
 	if err != nil {
@@ -492,7 +543,7 @@ func BuildAccountsDbPaths(
 	}
 	bankhashDb.Close()
 
-	accountsDb, err := accountsdb.OpenDbPaths(accountsPaths)
+	accountsDb, err := accountsdb.OpenDbPathsWithStoreGuard(accountsPaths, guard)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -824,6 +875,13 @@ func initWorkerPools(
 			return
 		}
 
+		if sl.check != nil {
+			if err := sl.check.addFile(task.Data[:task.FileSize], entries); err != nil {
+				workerErrors.Record(fmt.Errorf("hashing accounts of %d.%d: %w", task.Slot, task.FileId, err))
+				return
+			}
+		}
+
 		// Collect stake entries with appendvec location hints for building stake index
 		stakeCollector.Add(stakeEntries)
 
@@ -918,6 +976,7 @@ func initWorkerPools(
 
 		dir, fileId := appendVecDirs.place(origFileId, int(fileSize))
 		outPath := filepath.Join(appendVecDirs.dirs[dir], accountsdb.SegmentDataName(slot, fileId))
+		appendVecDirs.writing(outPath)
 		err := os.WriteFile(outPath, appendVecBytes[:fileSize], 0644)
 		appendVecDirs.finish(dir, int(fileSize))
 		if err != nil {

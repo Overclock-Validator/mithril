@@ -304,13 +304,13 @@ func TestRepairCatchupRetainsHeadDuringReplayBackpressure(t *testing.T) {
 
 			// The head has left the reorder buffer, but a full replay channel
 			// still holds up its delivery. Repair must not reset this block.
-			if inFlight, _ := bs.repairCatchupHeadInFlight(slot); !inFlight {
+			if inFlight := bs.repairCatchupHeadInFlight(slot); !inFlight {
 				t.Fatal("backpressured replay send was classified as a lost block")
 			}
 			if stop {
 				bs.Stop()
 				waitInvalidTestDone(t, done, "cancelled replay send")
-				if inFlight, _ := bs.repairCatchupHeadInFlight(slot); inFlight {
+				if inFlight := bs.repairCatchupHeadInFlight(slot); inFlight {
 					t.Fatal("cancelled send retained ownership of an undelivered block")
 				}
 			} else {
@@ -320,10 +320,10 @@ func TestRepairCatchupRetainsHeadDuringReplayBackpressure(t *testing.T) {
 					defer bs.reorderMu.Unlock()
 					return bs.nextSlotToSend == slot+1 && bs.replayEmissionBlock == nil
 				})
-				if inFlight, _ := bs.repairCatchupHeadInFlight(slot); !inFlight {
+				if inFlight := bs.repairCatchupHeadInFlight(slot); !inFlight {
 					t.Fatal("stale monitor head would reset an already delivered block")
 				}
-				if inFlight, _ := bs.repairCatchupHeadInFlight(slot + 1); inFlight {
+				if inFlight := bs.repairCatchupHeadInFlight(slot + 1); inFlight {
 					t.Fatal("genuinely missing next head was classified as in flight")
 				}
 				var delivered *b.Block
@@ -364,7 +364,7 @@ func TestRepairCatchupRetainsHeadDuringEmitterIntake(t *testing.T) {
 	bs.trackLiveDelivery(slot)
 	bs.resultQueue <- fetchResult{slot: slot, block: blk}
 	waitInvalidTestDone(t, intake, "emitter intake")
-	if inFlight, _ := bs.repairCatchupHeadInFlight(slot); !inFlight {
+	if inFlight := bs.repairCatchupHeadInFlight(slot); !inFlight {
 		t.Fatal("intake released delivery ownership before committing to the reorder buffer")
 	}
 }

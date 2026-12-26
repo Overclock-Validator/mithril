@@ -68,6 +68,58 @@ func TestBuildHighestWindowIndexRequest(t *testing.T) {
 	}
 }
 
+func TestDecodeRequest(t *testing.T) {
+	pub, identity, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey returned error: %v", err)
+	}
+	var recipient gossip.Pubkey
+	for i := range recipient {
+		recipient[i] = byte(31 - i)
+	}
+	packet, err := buildRequest(identity, recipient, repairProtocolHighestWindowIndex, 123, 456, 789, 101112)
+	if err != nil {
+		t.Fatalf("buildRequest returned error: %v", err)
+	}
+
+	request, ok := DecodeRequest(packet)
+	if !ok {
+		t.Fatal("DecodeRequest rejected a valid request")
+	}
+	if request.Kind != RequestHighestWindowIndex || request.Slot != 123 || request.ShredIndex != 456 || request.Nonce != 789 || request.Timestamp != 101112 {
+		t.Fatalf("decoded request = %+v", request)
+	}
+	if string(request.Sender[:]) != string(pub) || request.Recipient != recipient {
+		t.Fatalf("decoded identities = sender %x recipient %x", request.Sender, request.Recipient)
+	}
+	if !VerifySignedRequest(packet, request.Sender) {
+		t.Fatal("decoded request signature did not verify")
+	}
+}
+
+func TestDecodeRequestRejectsNonCanonicalPacket(t *testing.T) {
+	_, identity, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey returned error: %v", err)
+	}
+	packet, err := buildRequest(identity, gossip.Pubkey{}, repairProtocolWindowIndex, 1, 2, 3, 4)
+	if err != nil {
+		t.Fatalf("buildRequest returned error: %v", err)
+	}
+
+	if _, ok := DecodeRequest(packet[:len(packet)-1]); ok {
+		t.Fatal("DecodeRequest accepted a truncated request")
+	}
+	if _, ok := DecodeRequest(append(append([]byte(nil), packet...), 0)); ok {
+		t.Fatal("DecodeRequest accepted trailing bytes")
+	}
+	unsupported := append([]byte(nil), packet...)
+	binary.LittleEndian.PutUint32(unsupported[:4], repairProtocolPong)
+	if _, ok := DecodeRequest(unsupported); ok {
+		t.Fatal("DecodeRequest accepted an unsupported request variant")
+	}
+}
+
 func TestDecodeRepairPingAndBuildPong(t *testing.T) {
 	peerPub, peerIdentity, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -129,5 +181,58 @@ func TestDecodeRepairPingRejectsInvalidSignature(t *testing.T) {
 	copy(packet[4:36], pub)
 	if _, ok := DecodePing(packet); ok {
 		t.Fatalf("DecodePing accepted invalid signature")
+	}
+}
+
+func TestDecodeEveryRequestKind(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, blockID := gossip.Pubkey{7}, gossip.Hash{1, 2, 3}
+	build := func(packet []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return packet
+	}
+	for _, tc := range []struct {
+		packet  []byte
+		variant uint32
+		size    int
+		want    Request
+	}{
+		{build(BuildWindowIndexRequest(key, recipient, 9, 4, 5)), 8, 160, Request{Kind: RequestWindowIndex, ShredIndex: 4}},
+		{build(BuildHighestWindowIndexRequest(key, recipient, 9, 4, 5)), 9, 160, Request{Kind: RequestHighestWindowIndex, ShredIndex: 4}},
+		{build(BuildOrphanRequest(key, recipient, 9, 5)), 10, 152, Request{Kind: RequestOrphan}},
+		{build(BuildParentAndFECSetCountRequest(key, recipient, 9, blockID, 5)), 12, 184, Request{Kind: RequestParentAndFECSetCount, BlockID: blockID}},
+		{build(BuildFECSetRootRequest(key, recipient, 9, blockID, 64, 5)), 13, 188, Request{Kind: RequestFECSetRoot, BlockID: blockID, ShredIndex: 64}},
+		{build(BuildWindowIndexForBlockIDRequest(key, recipient, 9, 4, blockID, 5)), 14, 188, Request{Kind: RequestWindowIndexForBlockID, BlockID: blockID, ShredIndex: 4}},
+	} {
+		if got := binary.LittleEndian.Uint32(tc.packet); got != tc.variant || len(tc.packet) != tc.size {
+			t.Fatalf("variant %d with %d bytes, want %d with %d", got, len(tc.packet), tc.variant, tc.size)
+		}
+		got, ok := DecodeRequest(tc.packet)
+		if !ok || !VerifySignedRequest(tc.packet, gossip.Pubkey(key.Public().(ed25519.PublicKey))) {
+			t.Fatalf("variant %d: decoded=%v", tc.variant, ok)
+		}
+		tc.want.Sender, tc.want.Recipient = gossip.Pubkey(key.Public().(ed25519.PublicKey)), recipient
+		tc.want.Slot, tc.want.Nonce, tc.want.Timestamp = 9, 5, got.Timestamp
+		if got != tc.want {
+			t.Fatalf("variant %d = %+v, want %+v", tc.variant, got, tc.want)
+		}
+		for size := 0; size < tc.size; size++ {
+			if _, ok := DecodeRequest(tc.packet[:size]); ok {
+				t.Fatalf("variant %d accepted at %d bytes", tc.variant, size)
+			}
+		}
+		if _, ok := DecodeRequest(append(tc.packet, 0)); ok {
+			t.Fatalf("variant %d accepted with a trailing byte", tc.variant)
+		}
+		tc.packet[len(tc.packet)-1] ^= 1
+		if VerifySignedRequest(tc.packet, gossip.Pubkey(key.Public().(ed25519.PublicKey))) {
+			t.Fatalf("variant %d: signature does not cover the last byte", tc.variant)
+		}
 	}
 }

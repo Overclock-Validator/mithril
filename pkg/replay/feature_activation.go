@@ -41,14 +41,14 @@ type rentActivation struct {
 	rent sealevel.SysvarRent
 }
 
-func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx, slot uint64, startOfEpoch bool) (*features.Features, []*accounts.Account, []*accounts.Account) {
+func scanAndEnableFeatures(bank *epochBoundaryBank, replayCtx *ReplayCtx, slot uint64, startOfEpoch bool) (*features.Features, []*accounts.Account, []*accounts.Account) {
 	parentAccts := make([]*accounts.Account, 0)
 	modifiedAccts := make([]*accounts.Account, 0)
 
 	f := features.NewFeaturesDefault()
 
 	for _, featureGate := range features.AllFeatureGates {
-		acct, err := acctsDb.GetAccount(slot, featureGate.Address)
+		acct, err := bank.GetAccount(slot, featureGate.Address)
 		if err != nil {
 			continue
 		}
@@ -85,7 +85,7 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 		}
 	}
 
-	modifiedRentAcct, parentRentAcct, err := applyRentFeatureActivations(acctsDb, replayCtx, slot, modifiedAccts)
+	modifiedRentAcct, parentRentAcct, err := applyRentFeatureActivations(bank, replayCtx, slot, modifiedAccts)
 	if err != nil {
 		panic(err)
 	}
@@ -97,7 +97,7 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 	stakeDataIndex := -1
 	for _, featureAcct := range modifiedAccts {
 		if f.IsActive(features.ReplaceSplTokenWithPToken) && featureAcct.Key == features.ReplaceSplTokenWithPToken.Address {
-			migratedAccts, parentMigratedAccts, err := applyReplaceSplTokenWithPTokenActivation(acctsDb, replayCtx, slot, f)
+			migratedAccts, parentMigratedAccts, err := applyReplaceSplTokenWithPTokenActivation(bank, replayCtx, slot, f)
 			if err != nil {
 				mlog.Log.Warnf("Failed to replace SPL Token with p-token buffer '%s': %v", pTokenProgramBuffer, err)
 				continue
@@ -123,7 +123,7 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 		if stakeDataIndex >= 0 {
 			stagedData = modifiedAccts[stakeDataIndex]
 		}
-		upgraded, parents, err := applyStakeProgramUpgrade(acctsDb, replayCtx, slot, f, buffer, stagedData)
+		upgraded, parents, err := applyStakeProgramUpgrade(bank, replayCtx, slot, f, buffer, stagedData)
 		if err != nil {
 			mlog.Log.Warnf("Failed to upgrade stake program with buffer '%s': %v", buffer, err)
 			continue
@@ -143,7 +143,7 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 	return f, modifiedAccts, parentAccts
 }
 
-func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx, slot uint64, activated []*accounts.Account) (*accounts.Account, *accounts.Account, error) {
+func applyRentFeatureActivations(bank *epochBoundaryBank, replayCtx *ReplayCtx, slot uint64, activated []*accounts.Account) (*accounts.Account, *accounts.Account, error) {
 	activatedHere := func(gate features.FeatureGate) bool {
 		return slices.ContainsFunc(activated, func(acct *accounts.Account) bool { return acct.Key == gate.Address })
 	}
@@ -174,7 +174,7 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		return nil, nil, nil
 	}
 
-	parentRentAcct, err := acctsDb.GetAccount(slot, sealevel.SysvarRentAddr)
+	parentRentAcct, err := bank.GetAccount(slot, sealevel.SysvarRentAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load parent Rent sysvar for feature activation: %w", err)
 	}
@@ -206,8 +206,7 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 	if replayCtx != nil {
 		replayCtx.activatedRent = &rentActivation{slot: slot, rent: rentSysvar}
 	}
-	sealevel.SysvarCache.Rent.Sysvar = &rentSysvar
-	sealevel.SysvarCache.Rent.Acct = rentAcct
+	bank.setRent(&rentSysvar, rentAcct)
 
 	return rentAcct, parentRentAcct.Clone(), nil
 }
@@ -522,17 +521,17 @@ func applyCapitalizationChange(replayCtx *ReplayCtx, lamportsToBurn uint64, lamp
 }
 
 func applyReplaceSplTokenWithPTokenActivation(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	replayCtx *ReplayCtx,
 	slot uint64,
 	f *features.Features,
 ) ([]*accounts.Account, []*accounts.Account, error) {
-	targetProgram, err := acctsDb.GetAccount(slot, splTokenProgramID)
+	targetProgram, err := bank.GetAccount(slot, splTokenProgramID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	sourceBuffer, err := acctsDb.GetAccount(slot, pTokenProgramBuffer)
+	sourceBuffer, err := bank.GetAccount(slot, pTokenProgramBuffer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -543,7 +542,7 @@ func applyReplaceSplTokenWithPTokenActivation(
 	}
 
 	var existingProgramData *accounts.Account
-	existingProgramData, err = acctsDb.GetAccount(slot, programDataAddress)
+	existingProgramData, err = bank.GetAccount(slot, programDataAddress)
 	if err != nil && !errors.Is(err, accountsdb.ErrNoAccount) {
 		return nil, nil, err
 	}
@@ -560,7 +559,7 @@ func applyReplaceSplTokenWithPTokenActivation(
 
 	migration, err := buildLoaderV2ProgramUpgradeToLoaderV3(
 		slot,
-		sealevel.SysvarCache.Rent.Sysvar,
+		bank.rent(),
 		targetProgram,
 		sourceBuffer,
 		existingProgramData,
@@ -574,20 +573,20 @@ func applyReplaceSplTokenWithPTokenActivation(
 		return nil, nil, err
 	}
 
-	acctsDb.RemoveProgramFromCache(splTokenProgramID)
+	bank.db.RemoveProgramFromCache(splTokenProgramID)
 
 	return migration.modifiedAccts, migration.parentAccts, nil
 }
 
 func applyStakeProgramUpgrade(
-	acctsDb *accountsdb.AccountsDb,
+	bank *epochBoundaryBank,
 	replayCtx *ReplayCtx,
 	slot uint64,
 	f *features.Features,
 	buffer solana.PublicKey,
 	targetProgramData *accounts.Account,
 ) ([]*accounts.Account, []*accounts.Account, error) {
-	targetProgram, err := acctsDb.GetAccount(slot, a.StakeProgramAddr)
+	targetProgram, err := bank.GetAccount(slot, a.StakeProgramAddr)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -598,13 +597,13 @@ func applyStakeProgramUpgrade(
 	}
 
 	if targetProgramData == nil {
-		targetProgramData, err = acctsDb.GetAccount(slot, programDataAddress)
+		targetProgramData, err = bank.GetAccount(slot, programDataAddress)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 
-	sourceBuffer, err := acctsDb.GetAccount(slot, buffer)
+	sourceBuffer, err := bank.GetAccount(slot, buffer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -618,7 +617,7 @@ func applyStakeProgramUpgrade(
 
 	migration, err := buildCoreBpfProgramUpgrade(
 		slot,
-		sealevel.SysvarCache.Rent.Sysvar,
+		bank.rent(),
 		targetProgram,
 		targetProgramData,
 		sourceBuffer,
@@ -632,7 +631,7 @@ func applyStakeProgramUpgrade(
 		return nil, nil, err
 	}
 
-	acctsDb.RemoveProgramFromCache(programDataAddress)
+	bank.db.RemoveProgramFromCache(programDataAddress)
 
 	return migration.modifiedAccts, migration.parentAccts, nil
 }

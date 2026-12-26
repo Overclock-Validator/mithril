@@ -151,11 +151,11 @@ func TestSnapshotWorkersSupportArchiveSizedAppendVecs(t *testing.T) {
 			}
 			require.NoError(t, err)
 			closeShardLogger()
-			logged := 0
+			logged := int64(0)
 			for _, sh := range shardLogger.shards {
 				logged += sh.logSize
 			}
-			require.Equal(t, tt.wantEntries*(32+vlen), logged)
+			require.EqualValues(t, tt.wantEntries*(32+vlen), logged)
 			require.Equal(t, fileID, dirs.largest.Load())
 			require.Len(t, stakes.entries, tt.wantEntries)
 			for i, entry := range stakes.entries {

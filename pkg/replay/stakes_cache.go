@@ -213,8 +213,16 @@ func (c *StakesCache) WaitHydrated() error {
 	if c == nil {
 		return fmt.Errorf("stakes cache is nil")
 	}
-	<-c.hydrateDone
-	return c.hydrateErr
+	return c.waitHydrated(context.Background())
+}
+
+func (c *StakesCache) waitHydrated(ctx context.Context) error {
+	select {
+	case <-c.hydrateDone:
+		return c.hydrateErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Close cancels any in-flight hydration and waits for its goroutine to exit so
@@ -588,9 +596,15 @@ func scanStakesFromShards(
 // the cache-bypassing bulk scanner into 64 in-memory shards. Used as the
 // fallback when StakesCache is unavailable and for shadow verification.
 func collectShardsFromDB(acctsDb *accountsdb.AccountsDb, slot uint64) ([][]rewards.StakeDelegationRecord, error) {
+	return collectStakeShards(context.Background(), acctsDb, nil, slot)
+}
+
+// collectStakeShards is collectShardsFromDB for a bank whose newest account
+// versions may still be in unfolded.
+func collectStakeShards(ctx context.Context, acctsDb *accountsdb.AccountsDb, unfolded global.UnfoldedAccounts, slot uint64) ([][]rewards.StakeDelegationRecord, error) {
 	shards := make([][]rewards.StakeDelegationRecord, stakesCacheShards)
 	var locks [stakesCacheShards]sync.Mutex
-	_, err := global.StreamStakeAccountsWithMeta(context.Background(), acctsDb, slot,
+	_, err := global.StreamStakeAccountsFrom(ctx, acctsDb, unfolded, slot,
 		func(pk solana.PublicKey, delegation *sealevel.Delegation, creditsObs, lamports, dataLen uint64) {
 			rec := rewards.StakeDelegationRecord{
 				Pubkey:          pk,

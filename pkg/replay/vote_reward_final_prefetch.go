@@ -82,6 +82,12 @@ func startFinalCertPrefetchRaw(slot uint64, raw []byte, epochSchedule *sealevel.
 	}()
 }
 
+// PrefetchLeaderFinalCert checks the finality certificate a leader will put in
+// its footer in the background, so that closing the block need not wait for it.
+func PrefetchLeaderFinalCert(slot uint64, raw []byte, epochSchedule *sealevel.SysvarEpochSchedule, shredVersion uint16) {
+	startFinalCertPrefetchRaw(slot, raw, epochSchedule, shredVersion, false)
+}
+
 // takeFinalCertPrefetch returns a successful background validation of exactly
 // these inputs, waiting for it to finish, or false.
 func takeFinalCertPrefetch(slot uint64, raw []byte, epoch uint64, material *voteRewardVerifierMaterial) (*rewardcerts.ValidatedFinalCert, bool) {

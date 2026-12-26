@@ -1,0 +1,70 @@
+# Programs for a new network. Append this to a genesis specification and copy
+# the files into a "programs" folder next to it. They are part of Agave v4.5.1:
+# https://github.com/anza-xyz/agave/tree/v4.5.1/program-binaries/src/programs
+#
+# Set upgrade_authority on a BPFLoaderUpgradeab1e program to be able to replace
+# it later. Without one it is final.
+
+# Agave used to have these four built in. Staking after launch needs Stake.
+
+[[programs]] # Stake
+address = "Stake11111111111111111111111111111111111111"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/core_bpf_stake-5.1.0.so"
+sha256 = "3d2d39c596ce8be2d47816b4ee5db9fc759d80fde54b08c930ad0b6daed64c2c"
+
+[[programs]] # Address Lookup Table
+address = "AddressLookupTab1e1111111111111111111111111"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/core_bpf_address_lookup_table-3.0.0.so"
+sha256 = "e264e1537c5ee1252aae1fa476c25000b641357bc6af4efab65f314160a99570"
+
+[[programs]] # Config
+address = "Config1111111111111111111111111111111111111"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/core_bpf_config-3.0.0.so"
+sha256 = "06dd0ed33dda54b37fbbb9df5e08d28a71aa817dbc57d7b0a57e348d2f4e34fa"
+
+[[programs]] # Feature Gate
+address = "Feature111111111111111111111111111111111111"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/core_bpf_feature_gate-0.0.1.so"
+sha256 = "4889655084aa7b8a58cb44f56a8396881a7329a1e3b91cebd9763cdf9ad04e88"
+
+# Tokens and memos.
+
+[[programs]] # SPL Token
+address = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/spl_p_token-1.0.0.so"
+sha256 = "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
+
+[[programs]] # Token-2022
+address = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/spl_token_2022-10.0.0.so"
+sha256 = "a794161408080f690dac00832f45b3c3e2b71f1339586667ad1f979cf91d5b68"
+
+[[programs]] # Associated Token Account
+address = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+loader = "BPFLoader2111111111111111111111111111111111"
+file = "programs/spl_associated_token_account-1.1.1.so"
+sha256 = "e5e7aed11ad3969eea2aa76c8b4d2e73ea25be7e6b5cce989b7710cf5452496e"
+
+[[programs]] # Memo 1
+address = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"
+loader = "BPFLoader2111111111111111111111111111111111"
+file = "programs/spl_memo-1.0.0.so"
+sha256 = "9b097bd59cc2b02b0d78e8d1cdb2b5f92292b9507a4fd3c1b436c61c1931c63b"
+
+[[programs]] # Memo 3
+address = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+loader = "BPFLoader2111111111111111111111111111111111"
+file = "programs/spl_memo-3.0.0.so"
+sha256 = "f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c46ef67954"
+
+[[programs]] # Memo 4
+address = "Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH"
+loader = "BPFLoaderUpgradeab1e11111111111111111111111"
+file = "programs/spl_memo-4.0.0.so"
+sha256 = "0c92063c6838d9ad8af50aaefea9a166b5bb41a2bfa2bc6327d7db320849bc78"

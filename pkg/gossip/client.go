@@ -2,8 +2,6 @@ package gossip
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -21,16 +19,19 @@ const (
 	defaultPushInterval  = 2 * time.Second
 	defaultPingInterval  = 10 * time.Second
 	defaultEchoTimeout   = 5 * time.Second
-	maxKnownGossipPeers  = 128
+	maxKnownGossipPeers  = 128 // nodes this one pushes to
 	peerExpirationWindow = 15 * time.Minute
 )
 
 var ErrIdentityInUse = errors.New("validator identity is already active in gossip")
 
 type Config struct {
+	// Entrypoint is a node to join through. The first node of a cluster has
+	// none; it then needs AdvertisedIP and ShredVersion.
 	Entrypoint        string
 	BindAddr          string
 	TVUAddr           string
+	ServeRepairAddr   string
 	AlpenglowAddr     string
 	AdvertisedIP      string
 	ShredVersion      uint16
@@ -44,11 +45,12 @@ type Config struct {
 type Client struct {
 	cfg Config
 
-	entrypoint *net.UDPAddr
-	bindAddr   *net.UDPAddr
-	tvuAddr    *net.UDPAddr
-	alpenglow  *net.UDPAddr
-	identity   *identity.Holder
+	entrypoint  *net.UDPAddr
+	bindAddr    *net.UDPAddr
+	tvuAddr     *net.UDPAddr
+	serveRepair *net.UDPAddr
+	alpenglow   *net.UDPAddr
+	identity    *identity.Holder
 
 	contactMu sync.RWMutex
 	// contact is replaced on every update and never modified once published,
@@ -57,10 +59,14 @@ type Client struct {
 	// pendingContact holds updates made before Run initializes contact.
 	pendingContact []func(*ContactInfo) error
 	contactChanged chan struct{}
+	relay          contactRelay
+	pinged         *PingCache
+	pullAnswers    pullBudget // receive loop only
 
 	identityConflictMu        sync.Mutex
 	identityConflictGossip    contactEndpoint
 	identityConflictTVU       contactEndpoint
+	identityConflictRepair    contactEndpoint
 	identityConflictAlpenglow contactEndpoint
 	identityConflictWallclock uint64
 	identityConflictCh        chan error
@@ -76,6 +82,9 @@ type Client struct {
 
 	alpenglowPeerMu sync.Mutex
 	alpenglowPeers  map[Pubkey]AlpenglowPeer
+
+	tpuPeerMu sync.Mutex
+	tpuPeers  map[Pubkey]AlpenglowPeer // AlpenglowAddr holds the TPU QUIC socket
 
 	rxPackets        atomic.Uint64
 	txPackets        atomic.Uint64
@@ -115,6 +124,7 @@ type TVUPeer struct {
 	Pubkey   Pubkey
 	TVUAddr  *net.UDPAddr
 	LastSeen time.Time
+	version  contactVersion
 }
 
 // AlpenglowPeer is a gossip contact's Votor QUIC endpoint. Voting code applies
@@ -150,8 +160,8 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Name == "" {
 		cfg.Name = ClientName
 	}
-	if cfg.Entrypoint == "" {
-		return nil, fmt.Errorf("gossip entrypoint is required")
+	if cfg.Entrypoint == "" && (cfg.ShredVersion == 0 || cfg.AdvertisedIP == "") {
+		return nil, fmt.Errorf("gossip without an entrypoint needs an advertised IP and a shred version")
 	}
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = DefaultBindAddr
@@ -165,9 +175,13 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.EntrypointTimeout == 0 {
 		cfg.EntrypointTimeout = defaultEchoTimeout
 	}
-	entrypoint, err := net.ResolveUDPAddr("udp", cfg.Entrypoint)
-	if err != nil {
-		return nil, fmt.Errorf("resolve gossip entrypoint: %w", err)
+	var entrypoint *net.UDPAddr
+	if cfg.Entrypoint != "" {
+		var err error
+		entrypoint, err = net.ResolveUDPAddr("udp", cfg.Entrypoint)
+		if err != nil {
+			return nil, fmt.Errorf("resolve gossip entrypoint: %w", err)
+		}
 	}
 	bindAddr, err := net.ResolveUDPAddr("udp", cfg.BindAddr)
 	if err != nil {
@@ -176,6 +190,16 @@ func NewClient(cfg Config) (*Client, error) {
 	tvuAddr, err := net.ResolveUDPAddr("udp", cfg.TVUAddr)
 	if err != nil {
 		return nil, fmt.Errorf("resolve TVU address: %w", err)
+	}
+	var serveRepairAddr *net.UDPAddr
+	if cfg.ServeRepairAddr != "" {
+		serveRepairAddr, err = net.ResolveUDPAddr("udp", cfg.ServeRepairAddr)
+		if err != nil {
+			return nil, fmt.Errorf("resolve serve repair address: %w", err)
+		}
+		if serveRepairAddr.Port == 0 {
+			return nil, fmt.Errorf("serve repair address must use a fixed non-zero port")
+		}
 	}
 	var alpenglowAddr *net.UDPAddr
 	if cfg.AlpenglowAddr != "" {
@@ -194,14 +218,17 @@ func NewClient(cfg Config) (*Client, error) {
 		entrypoint:         entrypoint,
 		bindAddr:           bindAddr,
 		tvuAddr:            tvuAddr,
+		serveRepair:        serveRepairAddr,
 		alpenglow:          alpenglowAddr,
 		identity:           holder,
 		identityConflictCh: make(chan error, 1),
 		contactChanged:     make(chan struct{}, 1),
+		pinged:             NewPingCache(maxPingedPeers),
 		peers:              make(map[udpAddrKey]knownPeer),
 		repairPeers:        make(map[Pubkey]RepairPeer),
 		tvuPeers:           make(map[Pubkey]TVUPeer),
 		alpenglowPeers:     make(map[Pubkey]AlpenglowPeer),
+		tpuPeers:           make(map[Pubkey]AlpenglowPeer),
 	}, nil
 }
 
@@ -232,6 +259,7 @@ func (c *Client) adoptIdentity(prev, next *identity.Keypair) {
 	c.identityConflictMu.Lock()
 	c.identityConflictGossip = contactEndpoint{}
 	c.identityConflictTVU = contactEndpoint{}
+	c.identityConflictRepair = contactEndpoint{}
 	c.identityConflictAlpenglow = contactEndpoint{}
 	c.identityConflictWallclock = 0
 	c.identityConflictMu.Unlock()
@@ -277,6 +305,7 @@ func (c *Client) Run(ctx context.Context) error {
 	c.contactMu.RUnlock()
 	if contact != nil {
 		alpenglowAddr := "disabled"
+		serveRepairAddr := "disabled"
 		tpuVoteAddr := "disabled"
 		tpuVoteQuicAddr := "disabled"
 		if contact.AlpenglowAddr != nil {
@@ -288,10 +317,13 @@ func (c *Client) Run(ctx context.Context) error {
 		if contact.TPUVoteQuicAddr != nil {
 			tpuVoteQuicAddr = contact.TPUVoteQuicAddr.String()
 		}
-		mlog.Log.Infof("gossip joined: advertised tvu=%s alpenglow=%s | shred_version=%d",
-			contact.TVUAddr.String(), alpenglowAddr, contact.ShredVer)
-		mlog.Log.FileOnlyf("gossip client listening: local=%s advertised_gossip=%s advertised_tvu=%s advertised_alpenglow=%s advertised_tpu_vote=%s advertised_tpu_vote_quic=%s shred_version=%d client=%s",
-			conn.LocalAddr().String(), contact.GossipAddr.String(), contact.TVUAddr.String(), alpenglowAddr, tpuVoteAddr, tpuVoteQuicAddr, contact.ShredVer, c.cfg.Name)
+		if contact.ServeRepairAddr != nil {
+			serveRepairAddr = contact.ServeRepairAddr.String()
+		}
+		mlog.Log.Infof("gossip joined: advertised tvu=%s serve_repair=%s alpenglow=%s | shred_version=%d",
+			contact.TVUAddr.String(), serveRepairAddr, alpenglowAddr, contact.ShredVer)
+		mlog.Log.FileOnlyf("gossip client listening: local=%s advertised_gossip=%s advertised_tvu=%s advertised_serve_repair=%s advertised_alpenglow=%s advertised_tpu_vote=%s advertised_tpu_vote_quic=%s shred_version=%d client=%s",
+			conn.LocalAddr().String(), contact.GossipAddr.String(), contact.TVUAddr.String(), serveRepairAddr, alpenglowAddr, tpuVoteAddr, tpuVoteQuicAddr, contact.ShredVer, c.cfg.Name)
 	}
 	c.recordPeer(c.entrypoint)
 
@@ -306,6 +338,7 @@ func (c *Client) Run(ctx context.Context) error {
 	go func() {
 		errCh <- c.recvLoop(ctx, conn)
 	}()
+	go c.serveIPEcho(ctx, conn.LocalAddr().(*net.UDPAddr))
 
 	if err := c.pushContact(conn); err != nil {
 		return err
@@ -316,6 +349,9 @@ func (c *Client) Run(ctx context.Context) error {
 	defer pushTicker.Stop()
 	pingTicker := time.NewTicker(c.cfg.PingInterval)
 	defer pingTicker.Stop()
+	pullDelay := min(firstPullDelay, c.cfg.PingInterval)
+	pullTimer := time.NewTimer(pullDelay)
+	defer pullTimer.Stop()
 	statsTicker := time.NewTicker(10 * time.Second)
 	defer statsTicker.Stop()
 
@@ -340,9 +376,10 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 		case <-pingTicker.C:
 			_ = c.sendPing(conn, c.entrypoint)
-			// Pull peers' CRDS tables so discovery isn't purely passive (fixes
-			// peers=1). Peers ping us first if unponged; we answer, so this converges.
+		case <-pullTimer.C:
 			_ = c.sendPullRequests(conn)
+			pullDelay = min(2*pullDelay, c.cfg.PingInterval)
+			pullTimer.Reset(pullDelay)
 		case <-statsTicker.C:
 			stats := c.Stats()
 			mlog.Log.FileOnlyf("gossip client stats: rx=%d tx=%d peers=%d repair_peers=%d decode_errors=%d tx_errors=%d pings=%d/%d pongs=%d/%d contacts_rx=%d contacts_accepted=%d pull_requests=%d pull_responses=%d last_rx=%s last_tx=%s",
@@ -544,6 +581,15 @@ func (c *Client) initializeContact(localGossipAddr *net.UDPAddr) error {
 	if err != nil {
 		return err
 	}
+	if c.serveRepair != nil {
+		serveRepairAddr := &net.UDPAddr{IP: advertisedIP, Port: c.serveRepair.Port}
+		if serveRepairIP := normalizedIP(c.serveRepair.IP); serveRepairIP != nil && !serveRepairIP.IsUnspecified() {
+			serveRepairAddr.IP = serveRepairIP
+		}
+		if err := contact.SetServeRepairAddr(serveRepairAddr); err != nil {
+			return fmt.Errorf("set serve repair gossip socket: %w", err)
+		}
+	}
 	if c.alpenglow != nil {
 		alpenglowAddr := &net.UDPAddr{IP: advertisedIP, Port: c.alpenglow.Port}
 		if alpenglowIP := normalizedIP(c.alpenglow.IP); alpenglowIP != nil && !alpenglowIP.IsUnspecified() {
@@ -585,6 +631,10 @@ func (c *Client) currentContactValue() (CrdsValue, *identity.Keypair, error) {
 }
 
 func (c *Client) pushContact(conn *net.UDPConn) error {
+	// Standalone gossip clients may have no consumer calling TVUPeers.
+	c.tvuPeerMu.Lock()
+	c.pruneTVUPeersLocked(time.Now())
+	c.tvuPeerMu.Unlock()
 	value, kp, err := c.currentContactValue()
 	if err != nil {
 		return err
@@ -593,78 +643,41 @@ func (c *Client) pushContact(conn *net.UDPConn) error {
 	if err != nil {
 		return err
 	}
-	for _, peer := range c.currentPeers() {
-		if err := sendUDP(conn, packet, peer); err != nil {
-			c.txErrors.Add(1)
+	packets := [][]byte{packet}
+	if values := c.relay.values(wallclockMillis()); len(values) != 0 {
+		packet, err := encodePushMessage(Pubkey(kp.PublicKey()), values)
+		if err != nil {
 			return err
 		}
-		c.recordTx()
-		c.txPushMessages.Add(1)
+		packets = append(packets, packet)
+	}
+	for _, peer := range c.currentPeers() {
+		for _, packet := range packets {
+			if err := sendUDP(conn, packet, peer); err != nil {
+				c.txErrors.Add(1)
+				break
+			}
+			c.recordTx()
+			c.txPushMessages.Add(1)
+		}
 	}
 	return nil
 }
 
-func (c *Client) sendPullResponse(conn *net.UDPConn, addr *net.UDPAddr) error {
-	value, kp, err := c.currentContactValue()
-	if err != nil {
-		return err
-	}
-	packet, err := encodePullResponse(Pubkey(kp.PublicKey()), []CrdsValue{value})
-	if err != nil {
-		return err
-	}
+// send writes one datagram and counts it.
+func (c *Client) send(conn *net.UDPConn, packet []byte, addr *net.UDPAddr) error {
 	if err := sendUDP(conn, packet, addr); err != nil {
 		c.txErrors.Add(1)
 		return err
 	}
 	c.recordTx()
-	c.txPullResponses.Add(1)
 	return nil
 }
-
-// sendPullRequests asks every known peer to dump its CRDS table (match-everything
-// filter), bootstrapping our peer/repair set. Peers ping us first if we're not yet
-// ponged; we answer pings, so repeated ticks converge. Best-effort per peer.
-func (c *Client) sendPullRequests(conn *net.UDPConn) error {
-	value, _, err := c.currentContactValue()
-	if err != nil {
-		return err
-	}
-	var seedBytes [8]byte
-	if _, err := rand.Read(seedBytes[:]); err != nil {
-		return err
-	}
-	packet, err := encodePullRequest(value, binary.LittleEndian.Uint64(seedBytes[:]))
-	if err != nil {
-		return err
-	}
-	// Pull from a bounded window each tick rather than flooding every peer (avoids
-	// peers rate-limiting our gossip, which the shared turbine path relies on). Start
-	// offset is derived from the random seed so the window rotates over time.
-	peers := c.currentPeers()
-	if len(peers) == 0 {
-		return nil
-	}
-	start := int(binary.LittleEndian.Uint64(seedBytes[:]) % uint64(len(peers)))
-	n := maxPullRequestsPerTick
-	if n > len(peers) {
-		n = len(peers)
-	}
-	for i := 0; i < n; i++ {
-		if err := sendUDP(conn, packet, peers[(start+i)%len(peers)]); err != nil {
-			c.txErrors.Add(1)
-			continue
-		}
-		c.recordTx()
-	}
-	return nil
-}
-
-// maxPullRequestsPerTick bounds outbound CRDS pull requests per ping tick so a
-// large peer table doesn't turn into a gossip flood.
-const maxPullRequestsPerTick = 8
 
 func (c *Client) sendPing(conn *net.UDPConn, addr *net.UDPAddr) error {
+	if addr == nil { // no entrypoint
+		return nil
+	}
 	ping, err := newPing(c.identity.Current().PrivateKey())
 	if err != nil {
 		return err
@@ -728,20 +741,30 @@ func (c *Client) handlePacket(conn *net.UDPConn, packet []byte, from *net.UDPAdd
 		return c.sendPong(conn, decoded.Ping, from)
 	case packetPong:
 		c.rxPongs.Add(1)
-		if decoded.Pong.Verify() {
-			c.recordPeer(from)
+		pong, now := decoded.Pong, time.Now()
+		addr := canonicalAddrPort(from)
+		if c.pinged.Outstanding(pong.From, pong.Hash, addr, now) {
+			if pong.Verify() && c.pinged.Accept(pong.From, pong.Hash, addr, now) {
+				c.recordPeer(from)
+			}
+		} else if sameAddr(from, c.entrypoint) && pong.Verify() {
+			c.recordPeer(from) // pinged every tick to keep it listed
 		}
 	case packetContacts:
 		c.rxContacts.Add(uint64(decoded.ContactCount))
 	case packetPullRequest:
 		c.rxPullRequests.Add(1)
-		return c.sendPullResponse(conn, from)
+		return c.handlePullRequest(conn, decoded.PullRequest, from, shredVersion)
 	}
 	return nil
 }
 
 func (c *Client) handleContactRecord(record contactRecord, shredVersion uint16) {
 	if record.ShredVer != shredVersion || !record.GossipAddr.ok {
+		return
+	}
+	addr := record.GossipAddr.UDPAddr()
+	if addr == nil || addr.Port == 0 || addr.IP.IsUnspecified() || addr.IP.IsMulticast() {
 		return
 	}
 	// CRDS is keyed by validator identity. If another process publishes that
@@ -755,6 +778,23 @@ func (c *Client) handleContactRecord(record contactRecord, shredVersion uint16) 
 		c.observeOwnContactRecord(record)
 		return
 	}
+	// Route ordering outlives the bounded relay byte cache. Keep a nil TVU
+	// entry for withdrawals until the existing peer lifetime expires.
+	c.tvuPeerMu.Lock()
+	defer c.tvuPeerMu.Unlock()
+	version := record.version()
+	previous, known := c.tvuPeers[record.Pubkey]
+	if known && !version.newerThan(previous.version) {
+		return
+	}
+	// Identities cost nothing to make. Expired entries leave on every push.
+	if !known && len(c.tvuPeers) >= 4*maxContacts {
+		return
+	}
+	// The decoder verified the original signed bytes. Retain those bytes for relay.
+	if !c.relay.accept(record, wallclockMillis()) {
+		return
+	}
 	// The entrypoint is commonly a validator itself. Do not add its gossip
 	// socket to the rotating pull-peer table, but retain the service endpoints
 	// from its signed ContactInfo so Turbine, repair, and Votor can route to it.
@@ -762,8 +802,15 @@ func (c *Client) handleContactRecord(record contactRecord, shredVersion uint16) 
 		c.recordPeerEndpoint(record.GossipAddr)
 	}
 	c.recordRepairPeerRecord(record)
-	c.recordTVUPeerRecord(record)
 	c.recordAlpenglowPeerRecord(record)
+	c.recordTPUPeerRecord(record)
+	// Expire ordering no earlier than the service endpoints it protects.
+	c.tvuPeers[record.Pubkey] = TVUPeer{
+		Pubkey:   record.Pubkey,
+		TVUAddr:  record.TVUAddr.UDPAddr(),
+		LastSeen: time.Now(),
+		version:  version,
+	}
 	c.acceptedContacts.Add(1)
 }
 
@@ -780,6 +827,7 @@ func (c *Client) observeOwnContactRecord(record contactRecord) {
 	alpenglow := record.Sockets[socketTagAlpenglow]
 	if sameEndpointUDPAddr(record.GossipAddr, local.GossipAddr) &&
 		sameEndpointUDPAddr(record.TVUAddr, local.TVUAddr) &&
+		sameEndpointUDPAddr(record.ServeRepairAddr, local.ServeRepairAddr) &&
 		sameEndpointUDPAddr(alpenglow, local.AlpenglowAddr) {
 		return
 	}
@@ -790,16 +838,18 @@ func (c *Client) observeOwnContactRecord(record contactRecord) {
 	c.identityConflictMu.Lock()
 	sameInstance := record.GossipAddr == c.identityConflictGossip &&
 		record.TVUAddr == c.identityConflictTVU &&
+		record.ServeRepairAddr == c.identityConflictRepair &&
 		alpenglow == c.identityConflictAlpenglow
 	previousWallclock := c.identityConflictWallclock
 	if !sameInstance || previousWallclock == 0 {
 		c.identityConflictGossip = record.GossipAddr
 		c.identityConflictTVU = record.TVUAddr
+		c.identityConflictRepair = record.ServeRepairAddr
 		c.identityConflictAlpenglow = alpenglow
 		c.identityConflictWallclock = record.Wallclock
 		c.identityConflictMu.Unlock()
-		mlog.Log.Warnf("validator identity %s also appeared in gossip at gossip=%s tvu=%s alpenglow=%s; waiting for a newer record to confirm that the other instance is live",
-			c.identity.PublicKey().String(), endpointString(record.GossipAddr), endpointString(record.TVUAddr), endpointString(alpenglow))
+		mlog.Log.Warnf("validator identity %s also appeared in gossip at gossip=%s tvu=%s serve_repair=%s alpenglow=%s; waiting for a newer record to confirm that the other instance is live",
+			c.identity.PublicKey().String(), endpointString(record.GossipAddr), endpointString(record.TVUAddr), endpointString(record.ServeRepairAddr), endpointString(alpenglow))
 		return
 	}
 	if record.Wallclock <= previousWallclock {
@@ -809,9 +859,9 @@ func (c *Client) observeOwnContactRecord(record contactRecord) {
 	c.identityConflictWallclock = record.Wallclock
 	c.identityConflictMu.Unlock()
 
-	err := fmt.Errorf("%w: %s is publishing conflicting endpoints (ours gossip=%s tvu=%s alpenglow=%s; other gossip=%s tvu=%s alpenglow=%s); stop the other validator before starting Mithril",
-		ErrIdentityInUse, c.identity.PublicKey().String(), addrString(local.GossipAddr), addrString(local.TVUAddr), addrString(local.AlpenglowAddr),
-		endpointString(record.GossipAddr), endpointString(record.TVUAddr), endpointString(alpenglow))
+	err := fmt.Errorf("%w: %s is publishing conflicting endpoints (ours gossip=%s tvu=%s serve_repair=%s alpenglow=%s; other gossip=%s tvu=%s serve_repair=%s alpenglow=%s); stop the other validator before starting Mithril",
+		ErrIdentityInUse, c.identity.PublicKey().String(), addrString(local.GossipAddr), addrString(local.TVUAddr), addrString(local.ServeRepairAddr), addrString(local.AlpenglowAddr),
+		endpointString(record.GossipAddr), endpointString(record.TVUAddr), endpointString(record.ServeRepairAddr), endpointString(alpenglow))
 	select {
 	case c.identityConflictCh <- err:
 	default:
@@ -860,16 +910,17 @@ func (c *Client) recordRepairPeer(contact *ContactInfo) {
 }
 
 func (c *Client) recordRepairPeerRecord(record contactRecord) {
+	c.repairPeerMu.Lock()
+	defer c.repairPeerMu.Unlock()
 	if !record.ServeRepairAddr.ok || record.ServeRepairAddr.port == 0 {
+		delete(c.repairPeers, record.Pubkey)
 		return
 	}
 	now := time.Now()
 	key := record.Pubkey
-	c.repairPeerMu.Lock()
 	if existing, ok := c.repairPeers[key]; ok && sameEndpointUDPAddr(record.ServeRepairAddr, existing.Addr) {
 		existing.LastSeen = now
 		c.repairPeers[key] = existing
-		c.repairPeerMu.Unlock()
 		return
 	}
 	c.repairPeers[key] = RepairPeer{
@@ -877,7 +928,6 @@ func (c *Client) recordRepairPeerRecord(record contactRecord) {
 		Addr:     record.ServeRepairAddr.UDPAddr(),
 		LastSeen: now,
 	}
-	c.repairPeerMu.Unlock()
 }
 
 // TVUPeers returns non-expired TVU endpoints learned from gossip.
@@ -885,17 +935,24 @@ func (c *Client) TVUPeers() []TVUPeer {
 	now := time.Now()
 	c.tvuPeerMu.Lock()
 	defer c.tvuPeerMu.Unlock()
+	c.pruneTVUPeersLocked(now)
+	out := make([]TVUPeer, 0, len(c.tvuPeers))
+	for _, peer := range c.tvuPeers {
+		if peer.TVUAddr == nil {
+			continue
+		}
+		peer.TVUAddr = cloneUDPAddr(peer.TVUAddr)
+		out = append(out, peer)
+	}
+	return out
+}
+
+func (c *Client) pruneTVUPeersLocked(now time.Time) {
 	for key, peer := range c.tvuPeers {
 		if now.Sub(peer.LastSeen) > peerExpirationWindow {
 			delete(c.tvuPeers, key)
 		}
 	}
-	out := make([]TVUPeer, 0, len(c.tvuPeers))
-	for _, peer := range c.tvuPeers {
-		peer.TVUAddr = cloneUDPAddr(peer.TVUAddr)
-		out = append(out, peer)
-	}
-	return out
 }
 
 // SelfTVUAddr returns this node's configured TVU endpoint.
@@ -957,32 +1014,50 @@ func (c *Client) LookupAlpenglow(pubkey solana.PublicKey) (*net.UDPAddr, bool) {
 	return cloneUDPAddr(peer.AlpenglowAddr), true
 }
 
-func (c *Client) recordTVUPeerRecord(record contactRecord) {
-	addr := record.TVUAddr.UDPAddr()
-	if addr == nil {
-		return
-	}
-	c.tvuPeerMu.Lock()
-	c.tvuPeers[record.Pubkey] = TVUPeer{
-		Pubkey:   record.Pubkey,
-		TVUAddr:  addr,
-		LastSeen: time.Now(),
-	}
-	c.tvuPeerMu.Unlock()
-}
-
 func (c *Client) recordAlpenglowPeerRecord(record contactRecord) {
 	addr := record.Sockets[socketTagAlpenglow].UDPAddr()
+	c.alpenglowPeerMu.Lock()
+	defer c.alpenglowPeerMu.Unlock()
 	if addr == nil {
+		delete(c.alpenglowPeers, record.Pubkey)
 		return
 	}
-	c.alpenglowPeerMu.Lock()
 	c.alpenglowPeers[record.Pubkey] = AlpenglowPeer{
 		Pubkey:        record.Pubkey,
 		AlpenglowAddr: addr,
 		LastSeen:      time.Now(),
 	}
-	c.alpenglowPeerMu.Unlock()
+}
+
+func (c *Client) recordTPUPeerRecord(record contactRecord) {
+	addr := record.Sockets[socketTagTPUQUIC].UDPAddr()
+	c.tpuPeerMu.Lock()
+	defer c.tpuPeerMu.Unlock()
+	if addr == nil {
+		delete(c.tpuPeers, record.Pubkey)
+		return
+	}
+	c.tpuPeers[record.Pubkey] = AlpenglowPeer{Pubkey: record.Pubkey, AlpenglowAddr: addr, LastSeen: time.Now()}
+}
+
+// TPUQUICPeers returns the non-expired TPU QUIC sockets other nodes publish
+// in their signed contacts, by identity.
+func (c *Client) TPUQUICPeers() map[solana.PublicKey]*net.UDPAddr {
+	if c == nil {
+		return nil
+	}
+	now := time.Now()
+	c.tpuPeerMu.Lock()
+	defer c.tpuPeerMu.Unlock()
+	out := make(map[solana.PublicKey]*net.UDPAddr, len(c.tpuPeers))
+	for key, peer := range c.tpuPeers {
+		if now.Sub(peer.LastSeen) > peerExpirationWindow {
+			delete(c.tpuPeers, key)
+			continue
+		}
+		out[solana.PublicKey(key)] = cloneUDPAddr(peer.AlpenglowAddr)
+	}
+	return out
 }
 
 func (c *Client) recordTx() {

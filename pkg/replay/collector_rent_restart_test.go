@@ -91,7 +91,7 @@ func TestCollectorRentRestartParity(t *testing.T) {
 			seedDurableAccounts(t, db, seed, parentSlot)
 			parentBank, err := sealevel.NewBankSysvars(parentSlot, rentAccount, epochAccount)
 			require.NoError(t, err)
-			parentFeatures, _, _ := scanAndEnableFeatures(db, &ReplayCtx{}, parentSlot, false)
+			parentFeatures, _, _ := scanAndEnableFeatures(replayEpochBoundary(db), &ReplayCtx{}, parentSlot, false)
 			require.Equal(t, tc.rate == 6333, parentFeatures.IsActive(features.SetLamportsPerByteTo6333))
 			type outcome struct {
 				deposited, capitalized uint64
@@ -100,8 +100,8 @@ func TestCollectorRentRestartParity(t *testing.T) {
 			run := func(path string, bank *sealevel.BankSysvars, staleCache bool) outcome {
 				// 5% annual inflation, 100 slots per epoch and 100,000 slots per year.
 				ctx := &ReplayCtx{Capitalization: capitalization, SlotsPerYear: 100_000, Inflation: rewards.Inflation{Initial: 0.05, Terminal: 0.05}}
-				require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, parentSlot, bank, db))
-				f, _, _ := scanAndEnableFeatures(db, ctx, childSlot, true)
+				require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, capitalization, parentSlot, bank, replayEpochBoundary(db)))
+				f, _, _ := scanAndEnableFeatures(replayEpochBoundary(db), ctx, childSlot, true)
 				ctx.CurrentFeatures = f
 				require.Equal(t, tc.relaxAndBPS, f.IsActive(features.RelaxPostExecMinBalanceCheck))
 				require.Equal(t, tc.relaxAndBPS, f.IsActive(features.CommissionRateInBasisPoints))
@@ -128,7 +128,7 @@ func TestCollectorRentRestartParity(t *testing.T) {
 				selected := fees.RentForSlot(parent)
 				// Production appends the feature scan writes after handling rewards.
 				_, writes, _, _ := beginPartitionedEpochRewardsDistributionFromShards(
-					db, parent, &sealevel.SysvarStakeHistory{}, ctx, schedule,
+					replayEpochBoundary(db), parent, &sealevel.SysvarStakeHistory{}, ctx, schedule,
 					child, f, 71, childSlot, nil, nil, rewards.RewardCalculationMode{},
 					child.EpochUpdatedAccts, shards,
 				)
@@ -190,7 +190,7 @@ func TestBoundaryRewardRentPrecedence(t *testing.T) {
 	require.ErrorContains(t, err, "decode boundary Rent")
 
 	// Retrying the same slot from a sibling parent discards tentative activations.
-	require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, 10_000_000, parent.Slot, bank, nil))
+	require.NoError(t, prepareEpochBoundaryFeatureScan(ctx, 10_000_000, parent.Slot, bank, replayEpochBoundary(nil)))
 	check(slot, nil, 6960)
 
 	// Missing bank data must never silently select the global value.

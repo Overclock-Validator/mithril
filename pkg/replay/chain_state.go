@@ -31,12 +31,16 @@ type ChainTipSnapshot struct {
 	LatestEvictedBlockhash        [32]byte
 	EpochRewardPlan               *rewards.PartitionedRewardPlan
 	EpochRewardsActive            bool
+	Runtime                       *ReplayCtx // immutable; an epoch's first block starts from it
 	BankSysvars                   *sealevel.BankSysvars
 	EpochStakes                   map[solana.PublicKey]uint64 // immutable for the published epoch
 	TotalEpochStake               uint64
 	NanosecondClockAccount        *accounts.Account
 	HasNanosecondClockAccount     bool
 	UnrootedRead                  sealevel.AccountReader
+	// GenesisParent is set only while the tip is the verified slot-0 bank.
+	GenesisParent  *GenesisReplayBootstrap
+	VoteTimestamps map[solana.PublicKey]sealevel.BlockTimestamp // set with GenesisParent
 }
 
 // ChainTipBankMetadata contains replay-bank scalars that are not carried by
@@ -44,6 +48,8 @@ type ChainTipSnapshot struct {
 type ChainTipBankMetadata struct {
 	EpochRewardPlan *rewards.PartitionedRewardPlan
 	BlockHeight     uint64
+	// Runtime is the bank's own copy of the epoch-level replay values.
+	Runtime *ReplayCtx
 }
 
 // ChainTipIdentity is the Alpenglow identity committed by the same replay
@@ -77,6 +83,7 @@ var (
 	chainTipLatestEvictedBlockhash        [32]byte
 	chainTipEpochRewardPlan               *rewards.PartitionedRewardPlan
 	chainTipEpochRewardsActive            bool
+	chainTipRuntime                       *ReplayCtx
 	chainTipBankSysvars                   *sealevel.BankSysvars
 	chainTipEpochStakes                   map[solana.PublicKey]uint64
 	chainTipTotalEpochStake               uint64
@@ -128,6 +135,7 @@ func clearChainTipParentLocked() {
 	chainTipLatestEvictedBlockhash = [32]byte{}
 	chainTipEpochRewardsActive = false
 	chainTipEpochRewardPlan = nil
+	chainTipRuntime = nil
 	chainTipBankSysvars = nil
 	chainTipEpochStakes = nil
 	chainTipTotalEpochStake = 0
@@ -202,6 +210,7 @@ func UpdateChainTipFromSlotCtxWithBankMetadata(slotCtx *sealevel.SlotCtx, f *fea
 	chainTipLastBlockhash = solana.Hash{}
 	chainTipBlockHeight = metadata.BlockHeight
 	chainTipEpochRewardPlan = metadata.EpochRewardPlan
+	chainTipRuntime = metadata.Runtime
 	chainTipLatestEvictedBlockhash = slotCtx.LatestEvictedBlockhash
 	chainTipBankSysvars = slotCtx.BankSysvars()
 	// VoteAccts is bank-owned epoch stake state. Replay replaces the map when
@@ -233,7 +242,7 @@ func UpdateChainTipFromSlotCtxWithBankMetadata(slotCtx *sealevel.SlotCtx, f *fea
 		chainTipLastBlockhash = solana.Hash(slotCtx.Blockhash)
 	}
 	if slotCtx.Accounts != nil {
-		if nanoClock, err := slotCtx.GetAccount(NanosecondClockAccountAddr()); err == nil && nanoClock != nil && nanoClock.Lamports > 0 {
+		if nanoClock, err := slotCtx.GetAccount(NanosecondClockAccountAddr(slotCtx.Features)); err == nil && nanoClock != nil && nanoClock.Lamports > 0 {
 			chainTipNanosecondClockAccount = nanoClock.Clone()
 			chainTipHasNanosecondClockAccount = true
 		}
@@ -276,12 +285,17 @@ func ChainTipParentContext() ChainTipSnapshot {
 		LatestEvictedBlockhash:        chainTipLatestEvictedBlockhash,
 		EpochRewardsActive:            chainTipEpochRewardsActive,
 		EpochRewardPlan:               chainTipEpochRewardPlan,
+		Runtime:                       chainTipRuntime,
 		BankSysvars:                   chainTipBankSysvars,
 		EpochStakes:                   chainTipEpochStakes,
 		TotalEpochStake:               chainTipTotalEpochStake,
 		HasNanosecondClockAccount:     chainTipHasNanosecondClockAccount,
 		UnrootedRead:                  chainTipUnrootedRead,
 		TransactionStatuses:           chainTipTransactionStatuses,
+	}
+	if genesis := liveGenesisParentFor(chainTipBankSysvars); genesis != nil {
+		ctx.GenesisParent = genesis
+		ctx.VoteTimestamps = genesis.voteTimestamps()
 	}
 	if chainTipAcctsLtHash != nil {
 		ctx.AcctsLtHash = chainTipAcctsLtHash.Clone()

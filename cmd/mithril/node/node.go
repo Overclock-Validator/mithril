@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/sigverify"
 	"github.com/Overclock-Validator/mithril/pkg/snapshot"
+	"github.com/Overclock-Validator/mithril/pkg/snapshotbuild"
 	"github.com/Overclock-Validator/mithril/pkg/snapshotdl"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/statsd"
@@ -170,11 +172,16 @@ var (
 	lightbringerQuiet            bool
 
 	// Native turbine receiver config
-	turbineBindAddr         string
-	turbineGossipEntrypoint string
-	turbineGossipBindAddr   string
-	turbineAdvertisedIP     string
-	turbineShredVersion     int
+	turbineBindAddr            string
+	turbineServeRepairBindAddr string
+	// turbineServeRepairHistoryGB and turbineServeRepairMaxBytes bound the disk
+	// and upload that serving other nodes may use.
+	turbineServeRepairHistoryGB int
+	turbineServeRepairMaxBytes  int
+	turbineGossipEntrypoint     string
+	turbineGossipBindAddr       string
+	turbineAdvertisedIP         string
+	turbineShredVersion         int
 	// turbineShredReceivers get copies of the shreds this validator
 	// broadcasts, and turbineShredRetransmitReceivers of the shreds it relays.
 	turbineShredReceivers           []*net.UDPAddr
@@ -266,6 +273,29 @@ func alpenglowAddrForGossip(bindAddr string) string {
 	return bindAddr
 }
 
+// defaultServeRepairHistoryGB is the disk kept for serving older slots and this
+// node's own blocks. It equals the cap of the spool beside it.
+const defaultServeRepairHistoryGB = 8
+
+// openServeRepair returns the repair service's configuration. The history lasts
+// for the whole run, across the prewarm receiver and every stream restart.
+func openServeRepair() turbine.ServeRepairConfig {
+	cfg := turbine.ServeRepairConfig{
+		Addr:              turbineServeRepairBindAddr,
+		MaxBytesPerSecond: turbineServeRepairMaxBytes,
+	}
+	if cfg.Addr == "" || turbineServeRepairHistoryGB == 0 {
+		return cfg
+	}
+	history, err := turbine.OpenRepairHistory(turbine.RepairHistoryDir(catchupShredSpoolDir()), int64(turbineServeRepairHistoryGB)<<30)
+	if err != nil {
+		mlog.Log.Warnf("repair serving is limited to recent slots: %v", err)
+		return cfg
+	}
+	cfg.History = history
+	return cfg
+}
+
 // catchupShredSpoolDir places the disposable verified-shred spool on the
 // shredstore disk, away from AccountsDB I/O.
 func catchupShredSpoolDir() string {
@@ -317,10 +347,19 @@ func saveReadyStateForBootstrap(accountsPath string, manifest *snapshot.Snapshot
 		return nil, err
 	}
 	snapshot.PopulateManifestSeed(mithrilState, manifest)
+	saveEpochVotes(accountsPath, manifest)
 	if err := mithrilState.Save(accountsPath); err != nil {
 		return nil, fmt.Errorf("save ready state: %w", err)
 	}
 	return mithrilState, nil
+}
+
+// saveEpochVotes only logs a failure: the node runs without these files, and
+// the snapshots it makes say what is missing.
+func saveEpochVotes(accountsPath string, manifest *snapshot.SnapshotManifest) {
+	if err := snapshot.SaveEpochVotes(accountsPath, manifest); err != nil {
+		mlog.Log.Warnf("snapshot: %v", err)
+	}
 }
 
 func validateAccountsGenesisForBootstrap(hasValidState bool, storedGenesis, assertedLegacyGenesis, currentGenesis, buildMode string) (priorGenesis string, mismatch bool, err error) {
@@ -517,6 +556,9 @@ func refreshManifestSeedFromManifest(accountsPath string, s *state.MithrilState,
 
 	s.SnapshotEpoch = snapshotEpoch
 	snapshot.PopulateManifestSeed(s, manifest)
+	if !epochstakes.HasVoteContents(accountsPath) {
+		saveEpochVotes(accountsPath, manifest) // a store made before these were kept
+	}
 	if s.LastSlot > 0 {
 		s.LastEpoch = epochForStateSlot(s, s.LastSlot)
 	}
@@ -631,6 +673,7 @@ func init() {
 	Run.Flags().StringVar(&blockSource, "block-source", "", "Block source: 'turbine', 'rpc', or 'lightbringer' (default: turbine for Alpenglow, rpc otherwise)")
 	Run.Flags().StringVar(&lightbringerEndpoint, "lightbringer-endpoint", "", "Address for Lightbringer endpoint (only used when block-source=lightbringer)")
 	Run.Flags().StringVar(&turbineBindAddr, "turbine-bind-addr", "", "UDP address for native turbine shred receiver (only used when block-source=turbine)")
+	Run.Flags().StringVar(&turbineServeRepairBindAddr, "turbine-serve-repair-bind-addr", "", "UDP address for inbound Solana repair requests (defaults to 0.0.0.0:8003 with gossip; explicit empty disables)")
 	Run.Flags().StringVar(&turbineGossipEntrypoint, "turbine-gossip-entrypoint", "", "Solana gossip entrypoint for native turbine tree joining")
 	Run.Flags().StringVar(&turbineGossipBindAddr, "turbine-gossip-bind-addr", "", "UDP address for native turbine gossip traffic (only used when block-source=turbine)")
 	Run.Flags().IntVar(&repairCatchupMaxGapSlots, "repair-catchup-max-gap-slots", 8192, "Fill resume gaps up to this many slots via turbine repair instead of RPC getBlock (0 = always RPC catchup)")
@@ -841,6 +884,11 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if len(accountsPaths) == 0 {
 		return fmt.Errorf("no accounts path configured (set storage.accounts)")
 	}
+	genesisStore, err := loadGenesisStart(cmd.Context(), accountsPaths[0])
+	if err != nil {
+		return err
+	}
+	genesisStart = genesisStore
 	if err := accountsdb.ValidateAccountsPaths(accountsPaths); err != nil {
 		return err
 	}
@@ -874,7 +922,9 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	// cluster runs Alpenglow certificate fork choice and rooted-durable replay.
 	cluster = getString("cluster", "network.cluster")
 	clusterGenesisHash = getString("genesis-hash", "network.genesis_hash")
-	var err error
+	if genesisStart != nil && clusterGenesisHash == "" {
+		clusterGenesisHash = genesisStart.hash // the store names its own chain
+	}
 	clusterInfo, err = config.ResolveCluster(cluster, clusterGenesisHash)
 	if err != nil {
 		return err
@@ -887,7 +937,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 			mlog.Log.Infof("offline replay: ignoring network.rpc")
 		}
 		rpcEndpoints = nil
-	} else if len(rpcEndpoints) == 0 {
+	} else if len(rpcEndpoints) == 0 && genesisStart == nil {
 		if clusterInfo.Custom {
 			return fmt.Errorf("custom network.cluster %q requires network.rpc", cluster)
 		}
@@ -990,6 +1040,13 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if turbineBindAddr == "" {
 		turbineBindAddr = config.GetString("turbine.bind_addr")
 	}
+	turbineServeRepairExplicit := flagChanged("turbine-serve-repair-bind-addr") || config.IsSet("turbine.serve_repair_bind_addr")
+	turbineServeRepairBindAddr = getString("turbine-serve-repair-bind-addr", "turbine.serve_repair_bind_addr")
+	turbineServeRepairHistoryGB = defaultServeRepairHistoryGB
+	if config.IsSet("turbine.serve_repair_history_gb") {
+		turbineServeRepairHistoryGB = config.GetInt("turbine.serve_repair_history_gb")
+	}
+	turbineServeRepairMaxBytes = config.GetInt("turbine.serve_repair_max_bytes_per_second")
 	turbineGossipEntrypoint = getString("turbine-gossip-entrypoint", "turbine.gossip_entrypoint")
 	turbineGossipBindAddr = getString("turbine-gossip-bind-addr", "turbine.gossip_bind_addr")
 	turbineAdvertisedIP = getString("turbine-advertised-ip", "turbine.advertised_ip")
@@ -1088,7 +1145,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	case "turbine":
 		// Defaulted here, after Lightbringer may have taken over the source, so
 		// a node fed by Lightbringer never needs a native Turbine entrypoint.
-		if turbineGossipEntrypoint == "" && !offlineReplay {
+		if turbineGossipEntrypoint == "" && !offlineReplay && genesisStart == nil {
 			if clusterInfo.Custom {
 				return fmt.Errorf("custom network.cluster %q requires turbine.gossip_entrypoint", cluster)
 			}
@@ -1098,10 +1155,23 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 			turbineBindAddr = "0.0.0.0:8001" // documented default shred port
 			mlog.Log.Infof("turbine bind address not set; defaulting to %s", turbineBindAddr)
 		}
+		if turbineServeRepairHistoryGB < 0 || turbineServeRepairMaxBytes < 0 {
+			return fmt.Errorf("turbine.serve_repair_history_gb and turbine.serve_repair_max_bytes_per_second must not be negative")
+		}
+		if turbineServeRepairBindAddr != "" && catchupShredSpoolDir() == "" {
+			return fmt.Errorf("turbine.serve_repair_bind_addr requires storage.shredstore")
+		}
+		if (turbineGossipEntrypoint != "" || genesisStart != nil && !offlineReplay) && catchupShredSpoolDir() != "" && turbineServeRepairBindAddr == "" && !turbineServeRepairExplicit {
+			turbineServeRepairBindAddr = "0.0.0.0:8003"
+			mlog.Log.Infof("serve repair bind address not set; defaulting to %s", turbineServeRepairBindAddr)
+		}
+		if turbineServeRepairBindAddr != "" && turbineGossipEntrypoint == "" && genesisStart == nil {
+			return fmt.Errorf("turbine.serve_repair_bind_addr requires turbine.gossip_entrypoint so the repair socket has an advertised validator identity")
+		}
 		if turbineShredVersion < 0 || turbineShredVersion > 0xffff {
 			return fmt.Errorf("turbine.shred_version must be between 0 and 65535")
 		}
-		if len(rpcEndpoints) == 0 && !offlineReplay {
+		if len(rpcEndpoints) == 0 && !offlineReplay && genesisStart == nil {
 			return fmt.Errorf("block.source=turbine requires RPC endpoints for catchup and tip polling (set network.rpc)")
 		}
 	default:
@@ -1120,7 +1190,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 		if blockSource != "turbine" {
 			missing = append(missing, fmt.Sprintf("block.source=turbine (a validator cannot run off %q)", blockSource))
 		}
-		if turbineGossipEntrypoint == "" {
+		if turbineGossipEntrypoint == "" && genesisStart == nil {
 			missing = append(missing, "turbine.gossip_entrypoint (join the cluster's turbine tree)")
 		}
 		if alpenglowObserverBindAddr == "" {
@@ -1194,6 +1264,7 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if snapshotDlPath == "" {
 		snapshotDlPath = config.GetString("storage.snapshots")
 	}
+	builtSnapshotsParent := snapshotDlPath
 	if snapshotDlPath == "" {
 		snapshotDlPath = snapshotArchivePath // Fallback to explicit path if set
 	}
@@ -1315,7 +1386,11 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if err := buildSnapshotConfig(rpcEndpoints).ValidateKnownValidators(); err != nil {
 		return err
 	}
-	return configureDiskBudget()
+	if err := configureDiskBudget(); err != nil {
+		return err
+	}
+	snapshotCfg, err = snapshotSettingsFromConfig(builtSnapshotsParent)
+	return err
 }
 
 // buildSnapshotConfig creates a snapshotdl.SnapshotConfig from the mithril config.
@@ -1323,6 +1398,9 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 func buildSnapshotConfig(rpcEndpoints []string) snapshotdl.SnapshotConfig {
 	cfg := snapshotdl.DefaultSnapshotConfig()
 	cfg.RPCAddresses = rpcEndpoints
+	if clusterInfo.Custom {
+		cfg.DirectPeers = rpcEndpoints
+	}
 
 	// Override with TOML values if set
 	if config.IsSet("snapshot.verbose") {
@@ -1489,7 +1567,9 @@ func runLive(c *cobra.Command, args []string) error {
 	// Kill any existing mithril processes to prevent zombie accumulation.
 	// A backtest or an offline replay may share the host with other nodes and
 	// must not stop them.
-	if shouldKillExistingMithril(backtestMode, offlineReplay) {
+	// So may a node of a private network, whose store lock already stops a
+	// second process from opening the same database.
+	if genesisStart == nil && shouldKillExistingMithril(backtestMode, offlineReplay) {
 		if killed := killExistingMithrilProcesses(); killed > 0 {
 			fmt.Printf("  ⚠ Killed %d existing mithril process(es)\n\n", killed)
 		}
@@ -1499,6 +1579,13 @@ func runLive(c *cobra.Command, args []string) error {
 	// component. Gossip clients can discover a missing version internally, but
 	// leaving the shared CLI value at zero makes Alpenglow BLS verification hash
 	// a different vote payload than the cluster and makes every certificate fail.
+	if genesisStart != nil {
+		version, err := genesisStart.shredVersion(turbineShredVersion)
+		if err != nil {
+			klog.Fatalf("%v", err)
+		}
+		turbineShredVersion = version
+	}
 	if blockSource == "turbine" && turbineShredVersion == 0 {
 		discovered, err := resolveTurbineShredVersion(0, turbineGossipEntrypoint, gossip.QueryEntrypoint)
 		if err != nil {
@@ -1528,6 +1615,10 @@ func runLive(c *cobra.Command, args []string) error {
 		// No network to ask: the configured cluster names the chain, and the
 		// checks below still refuse an AccountsDB or ledger from another one.
 		networkGenesisHash = clusterInfo.GenesisHash
+	} else if genesisStart != nil {
+		// The store holds the genesis itself, and the network may not have an
+		// RPC node yet.
+		networkGenesisHash = genesisStart.hash
 	} else {
 		networkGenesisHash = fetchGenesisHash(ctx)
 	}
@@ -1536,6 +1627,11 @@ func runLive(c *cobra.Command, args []string) error {
 	}
 	if err := clusterInfo.CheckGenesis(networkGenesisHash); err != nil {
 		klog.Fatalf("FATAL: %v", err)
+	}
+	if genesisStart != nil {
+		if err := genesisStart.takeOver(ctx, accountsPath, cluster); err != nil {
+			klog.Fatalf("FATAL: start from genesis: %v", err)
+		}
 	}
 
 	mithrilState, err := loadBootstrapState(accountsPath, bootstrapMode)
@@ -1617,6 +1713,11 @@ func runLive(c *cobra.Command, args []string) error {
 	// the running receiver picks up per shred (self-healing, no restart).
 	// Fail-open: any error just means no (or later) prewarm.
 	var turbinePrewarm *blockstream.TurbinePrewarm
+	serveRepair := turbine.ServeRepairConfig{}
+	if blockSource == "turbine" {
+		serveRepair = openServeRepair()
+		defer serveRepair.History.Close()
+	}
 	if useTurbine && turbineBindAddr != "" && turbineGossipEntrypoint != "" {
 		var prewarmMu sync.Mutex
 		seedManifestStakes := func(m *snapshot.SnapshotManifest) bool {
@@ -1664,6 +1765,7 @@ func runLive(c *cobra.Command, args []string) error {
 			}
 			pw, err := blockstream.StartTurbinePrewarm(blockstream.TurbinePrewarmConfig{
 				BindAddr:                   turbineBindAddr,
+				ServeRepair:                serveRepair,
 				GossipEntrypoint:           turbineGossipEntrypoint,
 				GossipBindAddr:             turbineGossipBindAddr,
 				AdvertisedIP:               turbineAdvertisedIP,
@@ -1950,11 +2052,15 @@ func runLive(c *cobra.Command, args []string) error {
 		if err != nil {
 			klog.Fatalf("failed to open AccountsDB at %s: %v", accountsPath, err)
 		}
-		manifest, err = snapshot.LoadManifestFromFile(filepath.Join(accountsPath, "manifest"))
-		if err != nil {
-			klog.Fatalf("failed to load manifest: %v", err)
+		if genesisStart != nil {
+			manifest = genesisStart.manifest()
+		} else {
+			manifest, err = snapshot.LoadManifestFromFile(filepath.Join(accountsPath, "manifest"))
+			if err != nil {
+				klog.Fatalf("failed to load manifest: %v", err)
+			}
+			refreshManifestSeedFromManifest(accountsPath, mithrilState, manifest)
 		}
-		refreshManifestSeedFromManifest(accountsPath, mithrilState, manifest)
 		// Restore the durable fold frontier (index tail + NoSync bankhash rows)
 		// from the manifests before the integrity check reads those rows.
 		foldRecovery = mustRecoverFoldState(accountsDb, mithrilState)
@@ -2641,6 +2747,11 @@ postBootstrap:
 			klog.Fatalf("unable to load RPC epoch rewards: %v", err)
 		}
 		rpcServer.SetRequestLimits(config.GetInt("rpc.max_request_mb"), config.GetInt("rpc.max_batch_calls"))
+		if snapshotCfg.serve {
+			dir := snapshotCfg.dir(networkGenesisHash)
+			rpcServer.SetSnapshotServer(snapshotbuild.NewServer(dir, snapshotCfg.downloads, snapshotCfg.serveRate))
+			mlog.Log.Infof("snapshot: serving %s on the RPC port", dir)
+		}
 		rpcServer.Start()
 		mlog.Log.Infof("Started RPC server on %s", net.JoinHostPort(rpcBindAddress, strconv.Itoa(rpcPort)))
 	}
@@ -2650,6 +2761,13 @@ postBootstrap:
 	alpenglowEpochSchedule := epochScheduleFromState(mithrilState)
 	if alpenglowEpochSchedule == nil {
 		klog.Fatalf("Alpenglow consensus requires an epoch schedule in the snapshot/state seed")
+	}
+	if clusterInfo.Custom && len(rpcEndpoints) > 0 {
+		if slot, err := queryWallClockSeedSlot(ctx, rpcEndpoints); err == nil {
+			if msg := beyondKnownLeaders(alpenglowEpochSchedule, uint64(startSlot-1), slot); msg != "" {
+				mlog.Log.Errorf("%s", msg)
+			}
+		}
 	}
 	consensusEngine, err = consensusengine.NewEngine(consensusengine.Config{
 		AlpenglowObserverBindAddr: alpenglowObserverBindAddr,
@@ -2675,7 +2793,7 @@ postBootstrap:
 	// receiver or broadcaster can make an admission decision. This is crucial
 	// on AccountsDB resume, where global epoch stakes are otherwise populated
 	// only inside ReplayBlocks after the network services have started.
-	replayStartEpoch := alpenglowEpochSchedule.GetEpoch(uint64(startSlot))
+	replayStartEpoch := replay.StartupStakesEpoch(alpenglowEpochSchedule, uint64(startSlot), resumeState)
 	snapshotEpoch := alpenglowEpochSchedule.GetEpoch(mithrilState.ManifestParentSlot)
 	if err := replay.LoadInitialEpochStakesCache(mithrilState, resumeState, replayStartEpoch, snapshotEpoch); err != nil {
 		klog.Fatalf("load Alpenglow epoch stakes before Votor startup: %v", err)
@@ -2731,14 +2849,15 @@ postBootstrap:
 			advertisedIP = turbineAdvertisedIP
 		}
 		sharedGossip, err = gossip.NewClient(gossip.Config{
-			Entrypoint:    turbineGossipEntrypoint,
-			BindAddr:      turbineGossipBindAddr,
-			TVUAddr:       turbineBindAddr,
-			AlpenglowAddr: alpenglowAddrForGossip(alpenglowObserverBindAddr),
-			AdvertisedIP:  advertisedIP,
-			ShredVersion:  uint16(turbineShredVersion),
-			Identity:      validatorIdentity,
-			Name:          gossip.ClientName,
+			Entrypoint:      turbineGossipEntrypoint,
+			BindAddr:        turbineGossipBindAddr,
+			TVUAddr:         turbineBindAddr,
+			ServeRepairAddr: turbineServeRepairBindAddr,
+			AlpenglowAddr:   alpenglowAddrForGossip(alpenglowObserverBindAddr),
+			AdvertisedIP:    advertisedIP,
+			ShredVersion:    uint16(turbineShredVersion),
+			Identity:        validatorIdentity,
+			Name:            gossip.ClientName,
 		})
 		if err != nil {
 			klog.Fatalf("validator gossip client: %v", err)
@@ -2755,13 +2874,35 @@ postBootstrap:
 
 		epochSchedule := alpenglowEpochSchedule
 		global.SetWallClockSlotDuration(blockprod.AlpenglowSlotDuration)
-		wallClockSeed, err := queryWallClockSeedSlot(ctx, rpcEndpoints)
+		// Without an RPC node, a genesis network's only clock at startup is how
+		// far this validator got. Later shreds and votes move it on.
+		var standalone *votingResume
+		var wallClockSeed uint64
+		if genesisStart != nil && len(rpcEndpoints) == 0 {
+			standalone, err = genesisStart.votingResume(blockstorePath, validatorIdentity.PublicKey(), uint64(startSlot-1))
+			if err != nil {
+				klog.Fatalf("validator voting: %v", err)
+			}
+			wallClockSeed = standalone.lastSlot
+		} else {
+			wallClockSeed, err = queryWallClockSeedSlot(ctx, rpcEndpoints)
+		}
 		if err != nil {
 			klog.Fatalf("validator voting requires a confirmed network wall-clock slot; refusing unsafe snapshot-slot fallback: %v", err)
 		}
 		global.SeedWallClockSlot(wallClockSeed)
 		startupWallSlot := global.WallClockSlot()
 		waitToVoteSlot := effectiveWaitToVoteSlot(startupWallSlot, validatorWaitToVoteSlot)
+		canSignLeaderSlot := consensusEngine.AlpenglowCanSignLeaderSlot
+		if standalone != nil {
+			if standalone.exactHistory {
+				waitToVoteSlot = validatorWaitToVoteSlot
+			}
+			canSignLeaderSlot = func(slot uint64) bool {
+				return slot >= standalone.leaderFrom && consensusEngine.AlpenglowCanSignLeaderSlot(slot)
+			}
+			go genesisStart.replayStoredBlocks(ctx, catchupShredSpoolDir(), turbineBindAddr, uint64(startSlot-1))
+		}
 		mlog.Log.Infof("ALPENGLOW voting startup watermark: wall_clock=%d configured_wait_to_vote=%d wait_to_vote=%d", startupWallSlot, validatorWaitToVoteSlot, waitToVoteSlot)
 
 		broadcaster, err := turbine.NewTurbineBroadcaster(turbine.TurbineBroadcasterConfig{
@@ -2823,6 +2964,21 @@ postBootstrap:
 		if err := sharedGossip.SetTPUQUIC(tpuAdvertise); err != nil {
 			mlog.Log.Warnf("validator gossip TPU advertisement: %v", err)
 		}
+		// Without cluster RPC endpoints, sendTransaction finds the leaders'
+		// TPU sockets in gossip, this validator's own included.
+		if rpcServer != nil && len(rpcEndpoints) == 0 {
+			unmap := func(a netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(a.Addr().Unmap(), a.Port()) }
+			self, selfAddr := validatorIdentity.PublicKey(), unmap(tpuAdvertise.AddrPort())
+			rpcServer.SetGossipTPUSource(func() map[solana.PublicKey]netip.AddrPort {
+				peers := sharedGossip.TPUQUICPeers()
+				out := make(map[solana.PublicKey]netip.AddrPort, len(peers)+1)
+				for identity, addr := range peers {
+					out[identity] = unmap(addr.AddrPort())
+				}
+				out[self] = selfAddr
+				return out
+			})
+		}
 		// Harmonic is optional. Without it the leader loop has no hooks and
 		// its banks admit TPU transactions from the start.
 		var leaderHooks blockprod.LeaderHooks
@@ -2850,6 +3006,7 @@ postBootstrap:
 			EpochForSlot:              epochSchedule.GetEpoch,
 			SlotDuration:              blockprod.AlpenglowSlotDuration,
 			WaitToVoteSlot:            waitToVoteSlot,
+			ReplayVotesFromRoot:       standalone != nil && standalone.exactHistory,
 			ReadyToVote: func(slot uint64) bool {
 				wallSlot := global.WallClockSlot()
 				if liveSlot, ok := consensusEngine.AlpenglowLiveSlot(); ok {
@@ -2900,6 +3057,7 @@ postBootstrap:
 			Identity:              validatorIdentity,
 			AccountsDb:            accountsDb,
 			Broadcaster:           broadcaster,
+			RepairHistory:         serveRepair.History,
 			ShredVersion:          uint16(turbineShredVersion),
 			EpochSchedule:         epochSchedule,
 			AlpenglowClock:        true,
@@ -2929,6 +3087,7 @@ postBootstrap:
 					LatestEvictedBlockhash:     tip.LatestEvictedBlockhash,
 					EpochRewardsActive:         tip.EpochRewardsActive,
 					EpochRewardPlan:            tip.EpochRewardPlan,
+					Runtime:                    tip.Runtime,
 					PrevNumSigs:                tip.PrevNumSigs,
 					PrevFeeGovernor:            tip.PrevFeeGovernor,
 					AcctsLtHash:                tip.AcctsLtHash,
@@ -2940,18 +3099,27 @@ postBootstrap:
 					HasNanosecondClockAccount:  tip.HasNanosecondClockAccount,
 					UnrootedRead:               tip.UnrootedRead,
 					TransactionStatuses:        tip.TransactionStatuses,
+					GenesisParent:              tip.GenesisParent,
+					VoteTimestamps:             tip.VoteTimestamps,
 				}
 			},
 			ProductionParent: consensusEngine.AlpenglowBlockProductionParent,
-			CanSignSlot:      consensusEngine.AlpenglowCanSignLeaderSlot,
+			CanSignSlot:      canSignLeaderSlot,
 			CurrentSlot: func() uint64 {
-				if slot, ok := consensusEngine.AlpenglowLiveSlot(); ok {
-					return slot
+				slot, ok := consensusEngine.AlpenglowLiveSlot()
+				if !ok {
+					slot = global.WallClockSlot()
 				}
-				return global.WallClockSlot()
+				if standalone != nil {
+					// The live slot follows other nodes' traffic, and there may
+					// be none. Our own blocks and votes move the network too.
+					slot = standalone.advance(max(slot, global.ReplayFrontier()+1), consensusEngine.AlpenglowBlockProductionParent)
+				}
+				return slot
 			},
 			LeaderForSlot: global.LeaderForSlot,
 			RewardCerts:   rewardPipeline,
+			FinalCert:     consensusEngine.AlpenglowFooterFinalCert,
 			Hooks:         leaderHooks,
 			GateTPU:       leaderHooks != nil,
 			OnBlock: func(produced *block.Block) {
@@ -2985,6 +3153,7 @@ postBootstrap:
 		NearTipLookahead:           blockNearTipLookahead,
 		RepairCatchupMaxGapSlots:   uint64(repairCatchupMaxGapSlots),
 		RepairMaxRequestsPerSecond: repairMaxRequestsPerSecond,
+		TurbineServeRepair:         serveRepair,
 		DisableRPCBlockFetch:       !blockRPCFallback,
 		TurbinePrewarm:             turbinePrewarm,
 		PrewarmBlocks:              validatorPrewarmBlocks,
@@ -3034,6 +3203,13 @@ postBootstrap:
 	// (move + scan budgets) and serialized against folds via the store's
 	// internal lock; the rewind horizon pins are what it must never touch.
 	stopCompactor := func() {}
+	// Before compaction starts: files the next incremental snapshot needs must
+	// be held first. Closed after compaction stops and before AccountsDB closes.
+	replay.SnapshotBuilder, err = snapshotCfg.open(accountsDb, mithrilState, networkGenesisHash)
+	if err != nil {
+		klog.Fatalf("unable to build snapshots: %v", err)
+	}
+	defer replay.SnapshotBuilder.Close()
 	if compactEnabled {
 		stopCompactor = startAccountsCompactor(ctx, accountsDb, compactCfg, compactInterval)
 		defer stopCompactor()
@@ -3066,6 +3242,7 @@ postBootstrap:
 	result := runReplayWithRecovery(ctx, accountsDb, accountsPath, manifest, resumeState, uint64(startSlot), liveEndSlot, rpcEndpoints, lightbringerEndpoint, turbineBindAddr, turbineGossipEntrypoint, turbineGossipBindAddr, turbineAdvertisedIP, uint16(turbineShredVersion), turbineAlpenglowAddr, validatorIdentity, blockstorePath, int(txParallelism), true, useLightbringer, useTurbine, dbgOpts, metricsWriter, slotCtxSetter, mithrilState, blockFetchOpts, consensusOpts, compactCfg.RewindHorizonBatches, replayStartTime)
 	lastReplayResult = result
 	stopCompactor() // join before shutdown closes AccountsDB
+	replay.SnapshotBuilder.Close()
 
 	if result.Error != nil {
 		if result.LastPersistedSlot == 0 {
@@ -3505,6 +3682,9 @@ func printStartupInfo(commandName string) {
 	if blockSource == "turbine" && turbineBindAddr != "" {
 		fmt.Printf("  Turbine UDP:  %s%s%s\n", gold, turbineBindAddr, reset)
 	}
+	if blockSource == "turbine" && turbineServeRepairBindAddr != "" {
+		fmt.Printf("  Repair UDP:   %s%s%s\n", gold, turbineServeRepairBindAddr, reset)
+	}
 	if blockSource == "turbine" && turbineGossipEntrypoint != "" {
 		fmt.Printf("  Gossip:       %s%s%s\n", gold, turbineGossipEntrypoint, reset)
 	}
@@ -3782,8 +3962,7 @@ func queryCurrentSlot(ctx context.Context, rpcEndpoints []string) (uint64, error
 	}
 
 	// Use the first RPC endpoint
-	client := solrpc.New(rpcEndpoints[0])
-	slot, err := client.GetSlot(ctx, solrpc.CommitmentFinalized)
+	slot, err := networkSlot(ctx, rpcEndpoints[0], solrpc.CommitmentFinalized)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get slot from RPC: %w", err)
 	}
@@ -3800,9 +3979,8 @@ func queryWallClockSeedSlot(ctx context.Context, rpcEndpoints []string) (uint64,
 	found := false
 	failures := make([]string, 0, len(rpcEndpoints))
 	for _, endpoint := range rpcEndpoints {
-		client := solrpc.New(endpoint)
 		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		slot, err := client.GetSlot(requestCtx, solrpc.CommitmentConfirmed)
+		slot, err := networkSlot(requestCtx, endpoint, solrpc.CommitmentConfirmed)
 		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", endpoint, err))
@@ -4498,13 +4676,20 @@ func rewindStoreBelowDivergence(accountsDbPath string, accountsDb *accountsdb.Ac
 		return false
 	}
 	oldRooted := s.LastRootedSlot
-	res, err := accountsDb.RewindToBatchBoundaryAndPersist(target, func(res accountsdb.RewindResult) error {
+	var res accountsdb.RewindResult
+	persist := func(res accountsdb.RewindResult) error {
 		if rewards, ok := rpcServer.(interface{ SetRootedEpochRewardsSlot(uint64) error }); ok {
 			if err := rewards.SetRootedEpochRewardsSlot(res.NewThrough); err != nil {
 				return fmt.Errorf("rewind RPC epoch rewards: %w", err)
 			}
 		}
 		return persistRewindResult(accountsDbPath, s, res)
+	}
+	// A snapshot in progress reads files the rewind retires.
+	err = replay.SnapshotBuilder.Rewind(func() (uint64, error) {
+		var err error
+		res, err = accountsDb.RewindToBatchBoundaryAndPersist(target, persist)
+		return res.NewThrough, err
 	})
 	if err != nil {
 		mlog.Log.Errorf("fork switch: rewind to boundary %d failed: %v; halting", target, err)
@@ -4750,7 +4935,8 @@ func runReplayWithRecovery(
 				break
 			}
 		}
-		if mithrilState.LastRootedContext == nil {
+		fromGenesis := mithrilState.IsGenesisLive() && mithrilState.LastRootedSlot == 0
+		if mithrilState.LastRootedContext == nil && !fromGenesis {
 			mlog.Log.Errorf("fork switch: no rooted checkpoint context to re-replay from; halting")
 			break
 		}
@@ -4782,10 +4968,14 @@ func runReplayWithRecovery(
 				stakes[e] = string(b)
 			}
 		}
-		rs, err := replay.ResumeStateFromRootedContext(mithrilState.LastRootedContext, stakes)
-		if err != nil {
-			mlog.Log.Errorf("fork switch: cannot rebuild resume context: %v; halting", err)
-			break
+		var rs *replay.ResumeState // nil replays again from the genesis bank
+		if !fromGenesis {
+			var err error
+			rs, err = replay.ResumeStateFromRootedContext(mithrilState.LastRootedContext, stakes)
+			if err != nil {
+				mlog.Log.Errorf("fork switch: cannot rebuild resume context: %v; halting", err)
+				break
+			}
 		}
 		mlog.Log.Warnf("fork switch: %s; re-replaying the selected chain from rooted slot %d (attempt %d/%d)",
 			recoveryReason, retryStart-1, attempt, maxForkSwitchRetries)
