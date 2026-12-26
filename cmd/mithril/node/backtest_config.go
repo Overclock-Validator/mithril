@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/pflag"
 )
@@ -126,6 +129,40 @@ func validateBacktestOptions() error {
 	}
 	if bt.txpar < 1 {
 		return fmt.Errorf("exec_workers / --txpar must be at least 1, got %d", bt.txpar)
+	}
+	if bt.foldBatchSlots != 0 && (bt.foldBatchSlots < 32 || bt.foldBatchSlots > 512) {
+		return fmt.Errorf("--fold-batch-slots must be 0 or in 32..512, got %d", bt.foldBatchSlots)
+	}
+	mode := strings.ToLower(strings.TrimSpace(bt.snapshotEmitMode))
+	switch mode {
+	case "", "incr", "full", "both":
+	default:
+		return fmt.Errorf("invalid --snapshot-emit-mode %q (expected incr, full, or both)", bt.snapshotEmitMode)
+	}
+	switch strings.ToLower(strings.TrimSpace(bt.snapshotTiming)) {
+	case "", replay.SnapshotTimingTandem, replay.SnapshotTimingStaggered, replay.SnapshotTimingUnthrottled:
+	default:
+		return fmt.Errorf("invalid --snapshot-timing %q (expected tandem, staggered, or unthrottled)", bt.snapshotTiming)
+	}
+	if bt.snapshotFullEveryFolds < 0 || bt.snapshotIncrEveryFolds < 0 || bt.snapshotThrottleMBps < 0 || bt.snapshotZstdConc < 0 || bt.snapshotReadWorkers < 0 {
+		return fmt.Errorf("snapshot export numeric flags must be non-negative")
+	}
+	if bt.snapshotZstdConc > 16 || bt.snapshotReadWorkers > 16 {
+		return fmt.Errorf("snapshot worker counts must be <= 16 (got zstd=%d read=%d)", bt.snapshotZstdConc, bt.snapshotReadWorkers)
+	}
+	if bt.snapshotThrottleMBps > math.MaxInt64>>20 {
+		return fmt.Errorf("snapshot throttle MiB/s too large: %d", bt.snapshotThrottleMBps)
+	}
+	hasExplicitFull := bt.snapshotFullEveryFolds > 0 || bt.snapshotFullIntervalSlots > 0
+	hasExplicitIncr := bt.snapshotIncrEveryFolds > 0 || bt.snapshotIncrIntervalSlots > 0
+	if mode == "full" && hasExplicitIncr {
+		return fmt.Errorf("--snapshot-emit-mode full conflicts with incremental interval settings")
+	}
+	if mode == "incr" && hasExplicitFull {
+		return fmt.Errorf("--snapshot-emit-mode incr conflicts with full interval settings")
+	}
+	if (mode == "incr" || (mode == "" && hasExplicitIncr && !hasExplicitFull)) && !hasExplicitFull && (bt.incremental != "" || bt.accounts != "") {
+		return fmt.Errorf("incremental-only snapshot export cannot start from an incremental snapshot or existing --accounts store without a full snapshot schedule")
 	}
 	return nil
 }

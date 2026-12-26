@@ -3,8 +3,13 @@
 package txstatus
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+	"sort"
 
 	"github.com/Overclock-Validator/mithril/pkg/wincode"
 )
@@ -203,4 +208,92 @@ func skipInstructionError(r *wincode.Reader) error {
 		}
 		return fmt.Errorf("unknown instruction error tag %d", tag)
 	}
+}
+
+// AgaveSnapshotSize returns the exact tar member size for the status cache.
+// Each cached key is followed by a four-byte Result::Ok(()) tag.
+func AgaveSnapshotSize(deltas []SnapshotSlotDelta) int64 {
+	size := int64(8)
+	for _, d := range deltas {
+		size += 8 + 1 + 8
+		for _, s := range d.Statuses {
+			size += 32 + 8 + 8 + int64(len(s.Keys))*(CachedKeySize+4)
+		}
+	}
+	return size
+}
+
+// WriteAgaveSnapshot streams rooted deltas without materializing another full
+// copy of the status cache while the archive is being compressed.
+func WriteAgaveSnapshot(dst io.Writer, deltas []SnapshotSlotDelta) error {
+	sorted := append([]SnapshotSlotDelta(nil), deltas...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Slot < sorted[j].Slot
+	})
+
+	buf := bufio.NewWriterSize(dst, 64<<10)
+	var b8 [8]byte
+	binary.LittleEndian.PutUint64(b8[:], uint64(len(sorted)))
+	buf.Write(b8[:])
+	for _, d := range sorted {
+		binary.LittleEndian.PutUint64(b8[:], d.Slot)
+		buf.Write(b8[:])
+		if d.IsRoot {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+		binary.LittleEndian.PutUint64(b8[:], uint64(len(d.Statuses)))
+		buf.Write(b8[:])
+		for i := range d.Statuses {
+			s := &d.Statuses[i]
+			if s.KeyIndex > MaxCachedKeyIndex {
+				return fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, s.KeyIndex, MaxCachedKeyIndex)
+			}
+			buf.Write(s.RecentBlockhash[:])
+			binary.LittleEndian.PutUint64(b8[:], s.KeyIndex)
+			buf.Write(b8[:])
+			binary.LittleEndian.PutUint64(b8[:], uint64(len(s.Keys)))
+			buf.Write(b8[:])
+			for keys := s.Keys; len(keys) > 0; {
+				if buf.Available() < CachedKeySize+4 {
+					if err := buf.Flush(); err != nil {
+						return err
+					}
+				}
+				chunk := buf.AvailableBuffer()
+				n := min(len(keys), cap(chunk)/(CachedKeySize+4))
+				for i := range n {
+					chunk = append(chunk, keys[i][:]...)
+					chunk = binary.LittleEndian.AppendUint32(chunk, 0)
+				}
+				if _, err := buf.Write(chunk); err != nil {
+					return err
+				}
+				keys = keys[n:]
+			}
+		}
+	}
+	return buf.Flush()
+}
+
+// EncodeAgaveSnapshot returns the status cache for callers needing a byte slice.
+func EncodeAgaveSnapshot(deltas []SnapshotSlotDelta) ([]byte, error) {
+	for _, d := range deltas {
+		for i := range d.Statuses {
+			if d.Statuses[i].KeyIndex > MaxCachedKeyIndex {
+				return nil, fmt.Errorf("status cache slot %d: key index %d exceeds %d", d.Slot, d.Statuses[i].KeyIndex, MaxCachedKeyIndex)
+			}
+		}
+	}
+	size := AgaveSnapshotSize(deltas)
+	if size < 0 || size > int64(math.MaxInt) {
+		return nil, fmt.Errorf("status cache size %d overflows int", size)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(size))
+	if err := WriteAgaveSnapshot(&buf, deltas); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }

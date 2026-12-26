@@ -3041,8 +3041,8 @@ func (bs *BlockSource) emitOrderedBlocks() {
 		}
 
 	emitConsecutive:
-		// Emit consecutive blocks
-		for {
+		// Prefetched blocks and skips can outpace the scheduler's end check.
+		for bs.endSlot == 0 || bs.nextSlotToSend < bs.endSlot {
 			if bs.replayPaused.Load() {
 				break
 			}

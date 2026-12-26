@@ -20,7 +20,7 @@ type sparseRelocation struct {
 // Only a sparse manifest can describe these files: discarded headers make the
 // sequential appendvec parser unsafe. The caller discards its index cache
 // after a successful move, before sparsifying the source.
-func (cycle *compactionCycle) compactSparseLive(c compactCandidate, undo map[uint64][32]byte, cache *sparseIndexCache, minDeadFraction float64, moveBudget int64) (result sparseRelocation, err error) {
+func (cycle *compactionCycle) compactSparseLive(c compactCandidate, startPinGen uint64, undo map[uint64][32]byte, cache *sparseIndexCache, minDeadFraction float64, moveBudget int64) (result sparseRelocation, err error) {
 	db := cycle.db
 	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (packedCompaction, error) {
 		plan, scanned, err := scanSparseRelocation(index, c, undo, cache, minDeadFraction, moveBudget)
@@ -48,6 +48,10 @@ func (cycle *compactionCycle) compactSparseLive(c compactCandidate, undo map[uin
 			}
 		}
 	}
+	if !db.tryBeginCompactMutation(c, startPinGen) {
+		return result, errCompactionPlanStale
+	}
+	defer db.endCompactMutation()
 	result.allocated, err = db.publishCompactOutput(c, plan.data, plan.records, true)
 	if err != nil {
 		return result, err

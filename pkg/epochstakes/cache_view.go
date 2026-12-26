@@ -17,6 +17,16 @@ func (cache *EpochStakesCache) CaptureView() CacheView {
 	return view
 }
 
+// Epochs returns a copy of the immutable epoch snapshot descriptors retained by view.
+func (view CacheView) Epochs() []Snapshot {
+	if len(view.epochs) == 0 {
+		return nil
+	}
+	out := make([]Snapshot, len(view.epochs))
+	copy(out, view.epochs)
+	return out
+}
+
 // RestoreView installs one retained bank's epoch material. Give restored and
 // removed epochs fresh generations so verifier caches cannot reuse material
 // derived from the abandoned sibling, including a same-epoch fork.

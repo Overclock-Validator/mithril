@@ -37,13 +37,17 @@ type sparseCompactionPlan struct {
 // offsets and can retry without reading discarded headers.
 // The cycle validates its view before changing any files. The caller has
 // excluded every in-horizon or parked whole-file pin.
-func (cycle *compactionCycle) sparsifyFile(c compactCandidate, undo map[uint64][32]byte, indexCache *sparseIndexCache) (reclaimed, scanned int64, deleted bool, err error) {
+func (cycle *compactionCycle) sparsifyFile(c compactCandidate, startPinGen uint64, undo map[uint64][32]byte, indexCache *sparseIndexCache) (reclaimed, scanned int64, deleted bool, err error) {
 	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (sparseCompactionPlan, error) {
 		return planSparseCompaction(index, c, undo, indexCache)
 	})
 	if err != nil {
 		return 0, plan.scanned, false, err
 	}
+	if !cycle.db.tryBeginCompactMutation(c, startPinGen) {
+		return 0, plan.scanned, false, errCompactionPlanStale
+	}
+	defer cycle.db.endCompactMutation()
 	return cycle.db.applySparseCompaction(c, plan)
 }
 
@@ -171,6 +175,7 @@ func (db *AccountsDb) applySparseCompaction(c compactCandidate, plan sparseCompa
 		if err := WriteSegmentManifest(db.AcctsDir, m); err != nil {
 			return 0, scanned, false, err
 		}
+		db.manifestMutationGen++
 	}
 	// Publication is durable before either this notice or any hole punching.
 	// A failed marker write must not announce a successful format conversion.

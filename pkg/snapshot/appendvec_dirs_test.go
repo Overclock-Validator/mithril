@@ -38,7 +38,8 @@ func TestSnapshotWorkersSpreadAppendVecsAcrossDirectories(t *testing.T) {
 	data := encoded.Bytes()
 	manifest := &SnapshotManifest{AccountsDb: &AccountsDbFields{Storages: map[uint64]SlotAcctVecs{}}}
 
-	shardLogger := NewShardLogger(1, t.TempDir())
+	shardLogger, err := NewShardLogger(1, t.TempDir())
+	require.NoError(t, err)
 	closeShardLogger := sync.OnceFunc(func() { require.NoError(t, shardLogger.Close(context.Background())) })
 	t.Cleanup(closeShardLogger)
 	wg := &sync.WaitGroup{}

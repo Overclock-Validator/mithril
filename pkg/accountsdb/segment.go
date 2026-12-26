@@ -353,6 +353,15 @@ func visitSegmentManifestRecords(path string, visit func(ManifestRecord) error) 
 	return scratch.visit(path, visit)
 }
 
+// VisitSegmentManifestWithHeader streams and validates a segment manifest (including
+// full body IEEE CRC32), invoking onHeader once after the fixed header is decoded
+// and visit for each record without materializing bankhashes, resume context, or
+// the full []ManifestRecord slice in memory.
+func VisitSegmentManifestWithHeader(path string, onHeader func(ManifestHeader) error, visit func(ManifestRecord) error) error {
+	var scratch pinManifestScratch
+	return scratch.visitWithHeader(path, onHeader, visit)
+}
+
 // A compaction scan consumes one manifest at a time. Resetting the reader
 // preserves the streaming validation and reuses its 64 KiB input buffer.
 type pinManifestScratch struct {
@@ -361,6 +370,10 @@ type pinManifestScratch struct {
 }
 
 func (s *pinManifestScratch) visit(path string, visit func(ManifestRecord) error) error {
+	return s.visitWithHeader(path, nil, visit)
+}
+
+func (s *pinManifestScratch) visitWithHeader(path string, onHeader func(ManifestHeader) error, visit func(ManifestRecord) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -389,6 +402,21 @@ func (s *pinManifestScratch) visit(path string, visit func(ManifestRecord) error
 	var m SegmentManifest
 	if err := decodeManifestPrefix(&manifestDecoder{data: prefix[:]}, &m); err != nil {
 		return err
+	}
+	if onHeader != nil {
+		hdr := ManifestHeader{
+			Kind:        m.Kind,
+			BatchSeq:    m.BatchSeq,
+			FromSlot:    m.FromSlot,
+			ThroughSlot: m.ThroughSlot,
+			FileId:      m.FileId,
+			DataLen:     m.DataLen,
+			DataCRC:     m.DataCRC,
+			Path:        path,
+		}
+		if err := onHeader(hdr); err != nil {
+			return err
+		}
 	}
 	var count [8]byte
 	if _, err := io.ReadFull(r, count[:4]); err != nil {

@@ -74,6 +74,19 @@ func TestStopReleasesTurbineSocketForForkReplay(t *testing.T) {
 	}
 }
 
+func TestOrderedEmitterStopsAtExclusiveEnd(t *testing.T) {
+	for _, extra := range []fetchResult{{slot: 11, block: &b.Block{Slot: 11}}, {slot: 11, skipped: true}} {
+		bs := NewBlockSource(&BlockSourceOpts{SourceType: BlockSourceRpc, StartSlot: 10, EndSlot: 11})
+		bs.resultQueue <- extra
+		bs.resultQueue <- fetchResult{slot: 10, block: &b.Block{Slot: 10}}
+		close(bs.resultQueue)
+		bs.emitOrderedBlocks()
+		if len(bs.streamChan) != 1 || (<-bs.streamChan).Slot != 10 || bs.nextSlotToSend != 11 {
+			t.Fatalf("emitted past slot 10 with buffered skip=%t; next=%d", extra.skipped, bs.nextSlotToSend)
+		}
+	}
+}
+
 func TestStopUnblocksEmitterWhenForkReplayStopsConsuming(t *testing.T) {
 	bs := NewBlockSource(&BlockSourceOpts{
 		SourceType: BlockSourceRpc,

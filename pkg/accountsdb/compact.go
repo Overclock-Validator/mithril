@@ -100,6 +100,7 @@ type compactCandidate struct {
 	manifestPath  string // the source's own manifest; "" for bootstrap appendvecs
 	alreadySparse bool
 	sparseRecords bool // sparse-kind manifests enumerate retained records without scanning gaps
+	isFold        bool // ManifestKindFold segment (subject to incremental base pin protection)
 	scanOrder     uint64
 }
 
@@ -261,10 +262,41 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 	}
 
 	bootstrapHigh := db.bootstrapHighFileId()
+	startPinGen, activeIncrBases := db.snapshotCompactionPins()
+	// Protect both folds >= baseSlot AND the single highest-ThroughSlot anchor
+	// fold <= baseSlot for each active incremental base so PinFoldSegmentsSince
+	// can prove BatchSeq continuity across empty-slot gaps.
+	var incrProtectedFolds map[uint64]struct{}
+	if len(activeIncrBases) > 0 {
+		incrProtectedFolds = make(map[uint64]struct{})
+		for _, baseSlot := range activeIncrBases {
+			var bestAnchorFileID uint64
+			var bestAnchorSlot uint64
+			hasAnchor := false
+			for fid, h := range manifestByFileId {
+				if h.Kind != ManifestKindFold {
+					continue
+				}
+				if h.ThroughSlot >= baseSlot {
+					incrProtectedFolds[fid] = struct{}{}
+				} else if !hasAnchor || h.ThroughSlot > bestAnchorSlot {
+					bestAnchorFileID = fid
+					bestAnchorSlot = h.ThroughSlot
+					hasAnchor = true
+				}
+			}
+			if hasAnchor {
+				incrProtectedFolds[bestAnchorFileID] = struct{}{}
+			}
+		}
+	}
 	candidates := make([]compactCandidate, 0, len(inv.data))
 	for name, file := range inv.data {
 		slot, fileId := file.slot, file.fileId
 		if _, isPinned := pinned.whole[fileId]; isPinned {
+			continue
+		}
+		if db.isFileOrSlotSnapshotPinned(fileId, slot) {
 			continue
 		}
 		if _, scanned := db.compactScanned[fileId]; scanned {
@@ -273,6 +305,11 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 		manifest, hasManifest := manifestByFileId[fileId]
 		if !hasManifest && fileId > bootstrapHigh {
 			continue // undecided orphan — recovery's to delete, not ours
+		}
+		if hasManifest && manifest.Kind == ManifestKindFold {
+			if _, protected := incrProtectedFolds[fileId]; protected {
+				continue // retained fold or anchor fold needed for active incremental export chain
+			}
 		}
 		allocated := file.allocated
 		if allocated < sparseCompactionMinSize && manifest.Kind != ManifestKindSparse {
@@ -288,6 +325,7 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 			name: name, slot: slot, fileId: fileId, size: file.size, allocated: allocated, manifestPath: manifest.Path,
 			alreadySparse: manifest.Kind == ManifestKindSparse || (manifest.Kind == ManifestKindCompact && manifest.DataCRC == 0) || db.compactLastScan[fileId] != 0,
 			sparseRecords: manifest.Kind == ManifestKindSparse,
+			isFold:        hasManifest && manifest.Kind == ManifestKindFold,
 			scanOrder:     db.compactLastScan[fileId],
 		})
 	}
@@ -331,7 +369,7 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 		if sparseRecords || (c.manifestPath != "" && c.size >= sparseCompactionMinSize && sparseCompactionSupported) {
 			var relocated sparseRelocation
 			if sparseRecords {
-				relocated, err = cycle.compactSparseLive(c, pinned.records[c.fileId], &indexCache, cfg.MinDeadFraction, cfg.MaxMoveBytesPerCycle-stats.LiveBytesMoved)
+				relocated, err = cycle.compactSparseLive(c, startPinGen, pinned.records[c.fileId], &indexCache, cfg.MinDeadFraction, cfg.MaxMoveBytesPerCycle-stats.LiveBytesMoved)
 				scannedBytes += relocated.scanned
 				if err == errCompactionPlanStale {
 					stats.StalePlans++
@@ -346,7 +384,7 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 					indexCache = sparseIndexCache{}
 				}
 			}
-			reclaimed, scanned, deleted, err := cycle.sparsifyFile(c, pinned.records[c.fileId], &indexCache)
+			reclaimed, scanned, deleted, err := cycle.sparsifyFile(c, startPinGen, pinned.records[c.fileId], &indexCache)
 			scannedBytes += scanned
 			if err == errCompactionPlanStale {
 				stats.StalePlans++
@@ -373,7 +411,7 @@ func (db *AccountsDb) CompactOnce(cfg CompactionConfig) (stats CompactStats, err
 
 		// compactFile may publish new index locations. Never reuse values across it.
 		indexCache = sparseIndexCache{}
-		acted, moved, err := cycle.compactFile(c, cfg.MinDeadFraction)
+		acted, moved, err := cycle.compactFile(c, startPinGen, cfg.MinDeadFraction)
 		if err == errCompactionPlanStale {
 			stats.StalePlans++
 			break
@@ -589,7 +627,7 @@ type compactionPinCache struct {
 // to a fresh output file and unlinks the source. Returns (acted, liveBytesMoved).
 // acted=false means the file was left alone (too live). liveBytesMoved==0 with
 // acted=true means the fully-dead fast path (source deleted, nothing written).
-func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction float64) (bool, int64, error) {
+func (cycle *compactionCycle) compactFile(c compactCandidate, startPinGen uint64, minDeadFraction float64) (bool, int64, error) {
 	db := cycle.db
 	plan, err := readCompactionPlan(cycle, c.fileId, func(index pebble.Reader) (packedCompaction, error) {
 		return scanCompactFile(index, c, minDeadFraction)
@@ -601,6 +639,13 @@ func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction fl
 		}
 		return false, 0, err
 	}
+	if !plan.removeSource && len(plan.records) == 0 {
+		return false, 0, nil
+	}
+	if !db.tryBeginCompactMutation(c, startPinGen) {
+		return false, 0, errCompactionPlanStale
+	}
+	defer db.endCompactMutation()
 	if plan.removeSource {
 		// Fully dead (or an empty segment past the horizon).
 		db.appendVecReadMu.LockAs("compaction")
@@ -610,10 +655,8 @@ func (cycle *compactionCycle) compactFile(c compactCandidate, minDeadFraction fl
 			return false, 0, err
 		}
 		db.trackRemovedLocked(c.path, c.manifestPath)
+		delete(db.compactLastScan, c.fileId)
 		return true, 0, nil
-	}
-	if len(plan.records) == 0 {
-		return false, 0, nil
 	}
 	_, err = db.publishCompactOutput(c, plan.data, plan.records, false)
 	return err == nil, int64(len(plan.data)), err
@@ -786,7 +829,14 @@ func recordLenAt(data []byte, off uint64) int64 {
 	for i := 0; i < 8; i++ {
 		dataLen |= uint64(data[off+dataLenOffset+uint64(i)]) << (8 * i)
 	}
-	recLen := int64(hdrLen) + int64(util.AlignUp(dataLen, 8))
+	if dataLen > 128<<20 {
+		return int64(len(data)) - int64(off)
+	}
+	alignedLen := util.AlignUp(dataLen, 8)
+	if alignedLen < dataLen {
+		return int64(len(data)) - int64(off)
+	}
+	recLen := int64(hdrLen) + int64(alignedLen)
 	if int64(off)+recLen > int64(len(data)) {
 		return int64(len(data)) - int64(off)
 	}

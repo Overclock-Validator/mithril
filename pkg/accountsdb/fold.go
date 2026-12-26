@@ -126,6 +126,7 @@ func (db *AccountsDb) CommitBatch(
 	defer db.foldMu.Unlock()
 	// Other candidates need a new view of the inventory and rewind pins.
 	db.compactGeneration++
+	db.manifestMutationGen++
 	clock.step(&timings.LockWait)
 	timings.LockAcquiredNS = clock.last.UnixNano()
 	db.foldPhase.set(foldPhasePrepare)
