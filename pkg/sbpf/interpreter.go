@@ -1718,8 +1718,8 @@ func (ip *Interpreter) executeCold(ins Slot, pc int64, r *[16]uint64) (int64, er
 			err = ExcInvalidInstr
 			break
 		}
-		if src := r[ins.Src()]; src != 0 {
-			r[ins.Dst()] = uint64(r[ins.Dst()] % src)
+		if src := uint32(r[ins.Src()]); src != 0 {
+			r[ins.Dst()] = uint64(uint32(r[ins.Dst()]) % src)
 		} else {
 			err = ExcDivideByZero
 		}
