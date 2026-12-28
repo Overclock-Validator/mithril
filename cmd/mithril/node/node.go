@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,6 +180,9 @@ var (
 	// broadcasts, and turbineShredRetransmitReceivers of the shreds it relays.
 	turbineShredReceivers           []*net.UDPAddr
 	turbineShredRetransmitReceivers []*net.UDPAddr
+	// turbineTrustedShredSources are forwarders, such as this operator's own
+	// validator or a shred proxy, whose shreds skip the relay-signature check.
+	turbineTrustedShredSources []netip.AddrPort
 )
 
 func snapshotEpochForState(manifest *snapshot.SnapshotManifest) uint64 {
@@ -642,6 +646,7 @@ func init() {
 	Run.Flags().BoolVar(&offlineReplay, "offline", false, "Replay only from the local shred spool: no gossip, Turbine tree, repair or Votor listener (corpus replays; needs --end-slot and --bootstrap accountsdb)")
 	Run.Flags().StringSlice("shred-receiver-address", nil, "Also send every shred this validator broadcasts to this host:port (repeatable), e.g. a block builder")
 	Run.Flags().StringSlice("shred-retransmit-receiver-address", nil, "Also send every shred this node relays to this host:port (repeatable), e.g. a block builder")
+	Run.Flags().StringSlice("trusted-shred-source", nil, "Take shreds forwarded from this IP or IP:port without the Turbine relay-signature check (repeatable), e.g. your own validator's shred receiver copy")
 	Run.Flags().IntVar(&blockMaxRPS, "block-max-rps", 0, "Max RPC requests per second for block fetching (0 = use default)")
 	Run.Flags().IntVar(&blockMaxInflight, "block-max-inflight", 0, "Max concurrent block fetch workers (0 = use default)")
 	Run.Flags().IntVar(&blockTipPollIntervalMs, "block-tip-poll-ms", 0, "Tip poll interval in milliseconds (0 = use default)")
@@ -1002,6 +1007,10 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	turbineShredReceivers = shredReceivers
 	if turbineShredRetransmitReceivers, err = parseShredReceivers("turbine.shred_retransmit_receiver_addresses",
 		getStringSlice("shred-retransmit-receiver-address", "turbine.shred_retransmit_receiver_addresses")); err != nil {
+		return err
+	}
+	if turbineTrustedShredSources, err = parseTrustedShredSources("turbine.trusted_shred_sources",
+		getStringSlice("trusted-shred-source", "turbine.trusted_shred_sources")); err != nil {
 		return err
 	}
 	repairCatchupMaxGapSlots = getInt("repair-catchup-max-gap-slots", "block.repair_catchup_max_gap_slots")
@@ -1677,6 +1686,7 @@ func runLive(c *cobra.Command, args []string) error {
 				UseChaCha8:                 true,
 				DedupAddrs:                 false,
 				ShredReceivers:             turbineShredRetransmitReceivers,
+				TrustedShredSources:        turbineTrustedShredSources,
 				FloorSlot:                  m.Bank.Slot + 1,
 				ShredSpoolDir:              catchupShredSpoolDir(),
 				RepairMaxRequestsPerSecond: repairMaxRequestsPerSecond,
@@ -2997,10 +3007,11 @@ postBootstrap:
 			}
 			return alpenglowEpochSchedule.GetEpoch(slot)
 		},
-		TurbineRootSlot:       global.ReplayFrontier,
-		TurbineUseChaCha8:     true,
-		TurbineDedupAddrs:     false,
-		TurbineShredReceivers: turbineShredRetransmitReceivers,
+		TurbineRootSlot:            global.ReplayFrontier,
+		TurbineUseChaCha8:          true,
+		TurbineDedupAddrs:          false,
+		TurbineShredReceivers:      turbineShredRetransmitReceivers,
+		TurbineTrustedShredSources: turbineTrustedShredSources,
 	}
 	if consensusMode == "validator" {
 		blockFetchOpts.LocalBlocks = localBlocks

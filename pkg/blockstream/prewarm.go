@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -72,8 +73,11 @@ type TurbinePrewarmConfig struct {
 	DedupAddrs       bool
 	// ShredReceivers get a copy of every shred the prewarm relays.
 	ShredReceivers []*net.UDPAddr
-	FloorSlot      uint64 // resume frontier: spool floor and assembler retention floor
-	MaxSpoolBlocks int
+	// TrustedShredSources are forwarders whose shreds skip the relay-signature
+	// check.
+	TrustedShredSources []netip.AddrPort
+	FloorSlot           uint64 // resume frontier: spool floor and assembler retention floor
+	MaxSpoolBlocks      int
 	// ShredSpoolDir: shared on-disk shred spool. Everything the prewarm
 	// hears goes to disk too, so even blocks beyond the in-RAM spool cap
 	// hydrate later instead of re-repairing.
@@ -116,6 +120,7 @@ func StartTurbinePrewarm(cfg TurbinePrewarmConfig) (*TurbinePrewarm, error) {
 	}
 
 	receiver := turbine.NewUDPReceiver(cfg.BindAddr)
+	receiver.SetTrustedShredSources(cfg.TrustedShredSources)
 	receiver.SetShredVersion(cfg.ShredVersion)
 	if cfg.LeaderForSlot != nil {
 		receiver.SetLeaderForSlot(cfg.LeaderForSlot)

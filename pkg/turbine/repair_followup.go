@@ -3,6 +3,8 @@ package turbine
 import (
 	"net"
 	"time"
+
+	"github.com/Overclock-Validator/mithril/pkg/global"
 )
 
 // highestRepairFollowup snapshots current deficits AFTER response admission and
@@ -21,6 +23,13 @@ func (a *SlotAssembler) highestRepairFollowup(slot uint64) (SlotRepairRequest, b
 	s := a.slots[slot]
 	if s == nil || s.completing {
 		return SlotRepairRequest{}, false
+	}
+	// Under a mesh repair hold, the follow-up obeys the same live-tip gate as
+	// the periodic scan; it otherwise re-requests every set the feeds are
+	// still filling, which is most live-tip repair with a trusted forwarder.
+	if a.meshHold != (meshRepairHold{}) && liveTipRepair && slot+1 >= a.maxObservedSlot &&
+		atLiveTip(global.ReplayFrontier(), a.maxObservedSlot) {
+		return s.repairRequestAt(repairMaxFollowupRequests, false, time.Now(), a.meshHold)
 	}
 	return s.repairRequest(repairMaxFollowupRequests)
 }
