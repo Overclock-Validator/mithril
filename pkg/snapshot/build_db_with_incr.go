@@ -204,7 +204,8 @@ func BuildAccountsDbAuto(
 		}
 
 		mlog.Log.FileOnlyf("Parsing incremental snapshot manifest...")
-		incrementalManifestCopy, err := UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
+		var incrementalManifestCopy *SnapshotManifest
+		incrementalManifestCopy, err = UnmarshalManifestFromSnapshot(ctx, incrementalSnapshotPath, accountsDbDir)
 		if err != nil {
 			mlog.Log.Errorf("reading incremental snapshot manifest: %v", err)
 			continue
@@ -262,9 +263,12 @@ func BuildAccountsDbAuto(
 	// Show indexing progress for shard flush
 	indexProgress := progress.NewIndexingProgress("Flush (shard logs)")
 	indexProgress.Start(numShards)
-	sl.CloseWithProgress(ctx, func(completed, total int) {
+	err = sl.CloseWithProgress(ctx, func(completed, total int) {
 		indexProgress.Update(completed, total)
 	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("closing shard logger: %w", err)
+	}
 	indexDir := filepath.Join(accountsDbDir, "mithril_db")
 	index, err := ingestSSTFiles(indexDir, logsDir)
 	if err != nil {
