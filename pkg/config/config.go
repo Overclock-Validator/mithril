@@ -36,6 +36,9 @@ func ApplyDefaults(v *viper.Viper) {
 	v.SetDefault("harmonic.strategy", "fba")
 	v.SetDefault("harmonic.commission_bps", 0)
 	v.SetDefault("harmonic.num_workers", 8)
+	v.SetDefault("jito.enabled", false)
+	v.SetDefault("jito.tls_cert_verify", true)
+	v.SetDefault("jito.commission_bps", 0)
 }
 
 // LedgerConfig holds ledger-related configuration (matches Firedancer [ledger] section)

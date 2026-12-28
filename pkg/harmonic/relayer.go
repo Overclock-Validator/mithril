@@ -175,14 +175,14 @@ func (r *RelayerSession) Run(ctx context.Context) {
 		mlog.Log.Infof("Harmonic relayer %s session reset: %v", r.cfg.Endpoint.Target, err)
 		select {
 		case <-ctx.Done():
-		case <-time.After(jitteredBackoff(r.cfg.MaxBackoff)):
+		case <-time.After(JitteredBackoff(r.cfg.MaxBackoff)):
 		}
 	}
 }
 
-// jitteredBackoff waits between half of max and max, so reconnects spread
+// JitteredBackoff waits between half of max and max, so reconnects spread
 // out but never exceed max.
-func jitteredBackoff(max time.Duration) time.Duration {
+func JitteredBackoff(max time.Duration) time.Duration {
 	return max/2 + rand.N(max/2+1)
 }
 
@@ -281,7 +281,7 @@ func (r *RelayerSession) fetchTPUConfig(ctx context.Context, client relayerpb.Re
 func subscribePackets(ctx context.Context, client relayerpb.RelayerClient) (relayerpb.Relayer_SubscribePacketsClient, error) {
 	stream, err := client.SubscribePackets(ctx, &relayerpb.SubscribePacketsRequest{})
 	if err == nil {
-		err = awaitHeaders(stream)
+		err = AwaitHeaders(stream)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("subscribe packets: %w", err)
@@ -289,10 +289,10 @@ func subscribePackets(ctx context.Context, client relayerpb.RelayerClient) (rela
 	return stream, nil
 }
 
-// awaitHeaders waits, for at most 10s, for a stream's response headers, which
+// AwaitHeaders waits, for at most 10s, for a stream's response headers, which
 // is when a subscription counts as live. The stream itself has no deadline;
 // on a timeout the caller cancels its context.
-func awaitHeaders(stream grpc.ClientStream) error {
+func AwaitHeaders(stream grpc.ClientStream) error {
 	headers := make(chan error, 1)
 	go func() {
 		_, err := stream.Header()

@@ -139,7 +139,7 @@ func (b *Bearer) GetRequestMetadata(ctx context.Context, _ ...string) (map[strin
 	}
 	header := b.value.Load()
 	if header == nil {
-		return nil, status.Error(codes.Unauthenticated, "no Harmonic access token")
+		return nil, status.Error(codes.Unauthenticated, "no access token")
 	}
 	return map[string]string{"authorization": *header}, nil
 }

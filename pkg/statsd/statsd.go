@@ -185,6 +185,21 @@ var (
 	// arrived, after the bank opened, against the threshold at mid-slot.
 	HarmonicFirstBundleDelay = Metric{"harmonic_first_bundle_delay_seconds"}
 
+	// Jito Block Engine integration.
+	JitoBlockEngineConnected      = Metric{"jito_block_engine_connected"}
+	JitoBlockEngineSessions       = Metric{"jito_block_engine_sessions_total"}
+	JitoBlockEngineResets         = Metric{"jito_block_engine_resets_total"}
+	JitoBlockEngineFeeInfo        = Metric{"jito_block_engine_fee_info_total"}
+	JitoBlockEngineBundles        = Metric{"jito_block_engine_bundles_received_total"}
+	JitoBlockEnginePackets        = Metric{"jito_block_engine_packets_received_total"}
+	JitoBlockEnginePacketsDropped = Metric{"jito_block_engine_packets_dropped_total"}
+	JitoBundleStageBundles        = Metric{"jito_bundle_stage_bundles_total"}
+	JitoBundleStageQueued         = Metric{"jito_bundle_stage_queued"}
+	// JitoBundleExecution times bundles and the tip crank, with the wait for
+	// the bank lock.
+	JitoBundleExecution = Metric{"jito_bundle_execution_duration_seconds"}
+	JitoTipCranks       = Metric{"jito_tip_cranks_total"}
+
 	SnapshotWorkerPoolUtilization = Metric{"snapshot_worker_pool_utilization"}
 	TasksSetIfSlotHigherQueueSize = Metric{"tasks_set_if_slot_higher_queue_size"}
 	Epoch                         = Metric{"epoch"}
@@ -345,6 +360,18 @@ var MetricToType = map[Metric]metricType{
 	HarmonicSlotMaxParallel:          TimingT,
 	HarmonicFirstBundleDelay:         TimingT,
 
+	JitoBlockEngineConnected:      GaugeT,
+	JitoBlockEngineSessions:       CountT,
+	JitoBlockEngineResets:         CountT,
+	JitoBlockEngineFeeInfo:        CountT,
+	JitoBlockEngineBundles:        CountT,
+	JitoBlockEnginePackets:        CountT,
+	JitoBlockEnginePacketsDropped: CountT,
+	JitoBundleStageBundles:        CountT,
+	JitoBundleStageQueued:         GaugeT,
+	JitoBundleExecution:           TimingT,
+	JitoTipCranks:                 CountT,
+
 	TestCount: CountT,
 
 	SnapshotWorkerPoolUtilization: GaugeT,
@@ -497,6 +524,18 @@ var MetricToLabels = map[Metric][]string{
 	HarmonicSlotMaxParallel:          {},
 	HarmonicFirstBundleDelay:         {},
 
+	JitoBlockEngineConnected:      {},
+	JitoBlockEngineSessions:       {},
+	JitoBlockEngineResets:         {},
+	JitoBlockEngineFeeInfo:        {"result"},
+	JitoBlockEngineBundles:        {},
+	JitoBlockEnginePackets:        {},
+	JitoBlockEnginePacketsDropped: {"reason"},
+	JitoBundleStageBundles:        {"result"},
+	JitoBundleStageQueued:         {},
+	JitoBundleExecution:           {"kind", "result"},
+	JitoTipCranks:                 {"result"},
+
 	SnapshotWorkerPoolUtilization: {"task"},
 	TasksSetIfSlotHigherQueueSize: {},
 	Epoch:                         {},
@@ -546,6 +585,7 @@ var MetricToBuckets = map[Metric][]float64{
 	BlockProductionCompletion:                   blockProductionCompletionBuckets,
 	BlockProductionDeadlineMargin:               blockProductionMarginBuckets,
 	BlockProductionExecutionQuiescence:          blockProductionCompletionBuckets,
+	JitoBundleExecution:                         blockProductionCompletionBuckets,
 	TurbineShredCollection:                      turbinePipelineDurationBuckets,
 	TurbineBlockCompletionQueueDelay:            turbinePipelineDurationBuckets,
 	TurbineBlockDecode:                          turbinePipelineDurationBuckets,

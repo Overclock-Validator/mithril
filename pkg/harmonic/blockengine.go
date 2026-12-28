@@ -267,7 +267,7 @@ func (b *BlockEngineSession) Run(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(jitteredBackoff(b.cfg.MaxBackoff)):
+		case <-time.After(JitteredBackoff(b.cfg.MaxBackoff)):
 		}
 	}
 }
@@ -343,7 +343,7 @@ func (b *BlockEngineSession) runSession(ctx context.Context) error {
 	// Keep it flowing; ordered execution comes exclusively from SubscribeBlocks2.
 	bundles, err := client.SubscribeBundles2(ctx, &blockenginepb.SubscribeBundlesRequest{})
 	if err == nil {
-		err = awaitHeaders(bundles)
+		err = AwaitHeaders(bundles)
 	}
 	if err != nil {
 		return fmt.Errorf("subscribe bundles: %w", err)
@@ -355,7 +355,7 @@ func (b *BlockEngineSession) runSession(ctx context.Context) error {
 
 	packets, err := client.SubscribePackets(ctx, &blockenginepb.SubscribePacketsRequest{})
 	if err == nil {
-		err = awaitHeaders(packets)
+		err = AwaitHeaders(packets)
 	}
 	if err != nil {
 		return fmt.Errorf("subscribe packets: %w", err)
@@ -375,7 +375,7 @@ func (b *BlockEngineSession) runSession(ctx context.Context) error {
 		CommitHash: truncate(version.Commit(), maxCommitBytes),
 	})
 	if err == nil {
-		err = awaitHeaders(blocks)
+		err = AwaitHeaders(blocks)
 	}
 	if err != nil {
 		return fmt.Errorf("subscribe blocks: %w", err)
