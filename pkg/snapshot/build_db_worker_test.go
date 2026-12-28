@@ -156,11 +156,11 @@ func TestSnapshotWorkersSupportArchiveSizedAppendVecs(t *testing.T) {
 				logged += sh.logSize
 			}
 			require.Equal(t, tt.wantEntries*(32+vlen), logged)
-			require.Equal(t, fileID, dirs.largest.Load())
+			require.Equal(t, uint64(1), dirs.largestFileId())
 			require.Len(t, stakes.entries, tt.wantEntries)
 			for i, entry := range stakes.entries {
 				require.Equal(t, keys[i], entry.Pubkey)
-				require.Equal(t, fileID, entry.FileId)
+				require.Equal(t, uint64(1), entry.FileId)
 				require.Equal(t, uint64(i)*oneAccountSize, entry.Offset)
 			}
 		})
