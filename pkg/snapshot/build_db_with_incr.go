@@ -280,7 +280,7 @@ func BuildAccountsDbAuto(
 	}
 
 	var largestFileIdBytes [8]byte
-	binary.LittleEndian.PutUint64(largestFileIdBytes[:], appendVecDirs.largest.Load())
+	binary.LittleEndian.PutUint64(largestFileIdBytes[:], appendVecDirs.largestFileId())
 	if err := os.WriteFile(filepath.Join(accountsDbDir, "largest_file_id"), largestFileIdBytes[:], 0644); err != nil {
 		return nil, nil, err
 	}

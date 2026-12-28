@@ -17,8 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Unpacked appendvecs spread over both directories, each file under the ID
-// that maps back to its directory, and the index entries use that ID.
+// Unpacked appendvecs spread over both directories, each file under a unique ID
+// that maps back to its directory, even though every archive ID here is 10, and
+// the index entries use that ID.
 func TestSnapshotWorkersSpreadAppendVecsAcrossDirectories(t *testing.T) {
 	oldCopyingWorkers := SnapshotAppendVecCopyingWorkers
 	SnapshotAppendVecCopyingWorkers = 1 // sequential writes: placement alternates by bytes written
@@ -48,24 +49,25 @@ func TestSnapshotWorkersSpreadAppendVecsAcrossDirectories(t *testing.T) {
 	t.Cleanup(pools.Release)
 	for i := uint64(0); i < 6; i++ {
 		require.NoError(t, invokeSnapshotTask(wg, pools.appendVecCopying, appendVecCopyingTask{
-			Filename: filepath.Join("accounts", accountsdb.SegmentDataName(100+i, 10+i)), Buf: append([]byte(nil), data...),
+			Filename: filepath.Join("accounts", accountsdb.SegmentDataName(100+i, 10)), Buf: append([]byte(nil), data...),
 		}))
 	}
 	require.NoError(t, waitForSnapshotWorkers(wg, pools))
 	closeShardLogger()
 
 	perDir := [2]int{}
-	var maxId uint64
+	seen := map[uint64]bool{}
 	require.Len(t, stakes.entries, 6)
 	for _, e := range stakes.entries {
-		maxId = max(maxId, e.FileId)
+		require.False(t, seen[e.FileId], "file ID %d used twice", e.FileId)
+		seen[e.FileId] = true
+		require.LessOrEqual(t, e.FileId, dirs.largestFileId())
 		dir := e.FileId % 2
 		perDir[dir]++
-		orig := e.FileId / 2
-		require.FileExists(t, filepath.Join(paths[dir], "accounts", accountsdb.SegmentDataName(orig+90, e.FileId)))
+		slot := 99 + e.FileId/2 // the k-th file placed is k*2+dir
+		require.FileExists(t, filepath.Join(paths[dir], "accounts", accountsdb.SegmentDataName(slot, e.FileId)))
 	}
 	require.Equal(t, [2]int{3, 3}, perDir, "sequential equal-size writes alternate between directories")
-	require.Equal(t, maxId, dirs.largest.Load(), "largest file ID tracks the remapped IDs")
 }
 
 // One directory gets 3 MiB of room above the reserve and the other plenty:
@@ -98,7 +100,7 @@ func TestAppendVecDirsRespectFreeSpace(t *testing.T) {
 	const size = 256 << 10
 	perDir := map[int]int{}
 	for i := 0; i < 200; i++ {
-		dir, fileId := d.place(uint64(i), size)
+		dir, fileId := d.place(size)
 		require.Equal(t, uint64(dir), fileId%2)
 		mu.Lock()
 		written[d.dirs[dir]] += size
@@ -118,7 +120,7 @@ func TestAppendVecDirsRespectFreeSpace(t *testing.T) {
 	// free): placement falls back instead of failing.
 	d, err = openAppendVecDirs([]string{t.TempDir(), t.TempDir()})
 	require.NoError(t, err)
-	dir, _ := d.place(1, size)
+	dir, _ := d.place(size)
 	require.Contains(t, []int{0, 1}, dir)
 	d.finish(dir, size)
 	d.close()

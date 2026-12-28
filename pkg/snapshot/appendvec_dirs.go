@@ -18,14 +18,15 @@ import (
 // bytes currently being written, so the disk that drains fastest takes the
 // most data; a directory whose filesystem is down to its free-space reserve
 // stops receiving files, so disks of different sizes each fill to capacity.
-// A file in directory d out of n gets fileId origId*n+d, which is how the
-// AccountsDB finds it again (see accountsdb/accounts_dirs.go). With one
-// directory, files keep their archive IDs and the layout is unchanged.
+// The k-th file placed gets fileId k*n+d in directory d out of n, which is how
+// the AccountsDB finds it again (see accountsdb/accounts_dirs.go). Archive IDs
+// are not kept: Firedancer gives nearly every appendvec ID 0, and the
+// AccountsDB needs one ID per file.
 type appendVecDirs struct {
 	dirs     []string
 	inflight []atomic.Int64
 	written  []atomic.Int64
-	largest  atomic.Uint64 // highest file ID placed; the build's largest_file_id
+	placed   atomic.Uint64 // files placed so far
 
 	reserve  int64
 	headroom []atomic.Int64 // free minus in-flight minus reserve at last refresh, less writes since
@@ -130,22 +131,17 @@ func (d *appendVecDirs) choose() int {
 // place picks the directory for an appendvec of size bytes and returns it with
 // the file ID the AccountsDB will use. The caller must call finish when the
 // write ends.
-func (d *appendVecDirs) place(origFileId uint64, size int) (dir int, fileId uint64) {
+func (d *appendVecDirs) place(size int) (dir int, fileId uint64) {
 	dir = d.choose()
-	fileId = origFileId
-	if n := d.n(); n > 1 {
-		fileId = origFileId*n + uint64(dir)
-	}
 	d.inflight[dir].Add(int64(size))
 	d.written[dir].Add(int64(size))
 	d.headroom[dir].Add(-int64(size))
-	for {
-		prev := d.largest.Load()
-		if fileId <= prev || d.largest.CompareAndSwap(prev, fileId) {
-			break
-		}
-	}
-	return dir, fileId
+	return dir, d.placed.Add(1)*d.n() + uint64(dir)
+}
+
+// largestFileId bounds every placed file ID; it is the build's largest_file_id.
+func (d *appendVecDirs) largestFileId() uint64 {
+	return d.placed.Load()*d.n() + d.n() - 1
 }
 
 func (d *appendVecDirs) finish(dir int, size int) {
