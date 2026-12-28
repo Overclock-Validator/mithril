@@ -40,8 +40,9 @@ func UnmarshalManifestFromSnapshot(ctx context.Context, filename string, account
 			return nil, err
 		}
 
-		// identify manifest file, whose path is of the form "snapshots/SLOT/SLOT"
-		if strings.Contains(header.Name, "snapshots/") {
+		// identify manifest file, whose path is of the form "snapshots/SLOT/SLOT";
+		// Firedancer archives also carry the directory entry "snapshots/SLOT/"
+		if header.Typeflag == tar.TypeReg && strings.Contains(header.Name, "snapshots/") {
 			if strings.Count(header.Name, "/") == 2 {
 				_, err := io.Copy(writer, tarReader)
 				if err != nil {
