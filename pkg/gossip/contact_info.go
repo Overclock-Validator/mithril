@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/version"
 	narya "github.com/Overclock-Validator/narya-ed25519/ed25519"
 )
 
@@ -119,9 +121,7 @@ func NewContactInfo(pubkey Pubkey, shredVersion uint16, gossipAddr, tvuAddr *net
 		Wallclock: wallclockMillis(),
 		Outset:    uint64(time.Now().UnixMicro()),
 		ShredVer:  shredVersion,
-		Version: Version{
-			Client: versionClientMithril,
-		},
+		Version:   buildVersion(),
 	}
 	if gossipAddr != nil {
 		if err := info.SetSocket(socketTagGossip, gossipAddr); err != nil {
@@ -136,6 +136,22 @@ func NewContactInfo(pubkey Pubkey, shredVersion uint16, gossipAddr, tvuAddr *net
 		info.TVUAddr = cloneUDPAddr(tvuAddr)
 	}
 	return info, nil
+}
+
+// buildVersion is the version this binary advertises. A build without a release
+// version is 0.0.0, and one without a known commit has commit 0.
+func buildVersion() Version {
+	v := Version{Client: versionClientMithril}
+	// Sscanf ignores what follows the patch, such as a prerelease suffix.
+	if _, err := fmt.Sscanf(version.Semver(), "%d.%d.%d", &v.Major, &v.Minor, &v.Patch); err != nil {
+		v.Major, v.Minor, v.Patch = 0, 0, 0
+	}
+	if commit := version.Commit(); len(commit) >= 8 {
+		if prefix, err := strconv.ParseUint(commit[:8], 16, 32); err == nil {
+			v.Commit = uint32(prefix)
+		}
+	}
+	return v
 }
 
 func (r contactRecord) Verify() bool {
