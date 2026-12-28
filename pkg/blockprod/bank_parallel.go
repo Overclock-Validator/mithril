@@ -274,6 +274,7 @@ func (b *WorkingBank) recordForgedLocked(txs []*solana.Transaction, candidates [
 		b.numSigs += uint64(tx.Message.Header.NumRequiredSignatures)
 		// Equivalent to recording the requested cost and rebating it.
 		b.costs.Record(actual[idx])
+		b.slotCtx.TotalComputeUnitsConsumed += actual[idx].ProgramsExecutionCost
 		size := candidates[idx].serializedSize
 		if flushed, batchBytes, didFlush := b.entries.appendSerialized(*tx, size, size); didFlush {
 			b.entryHash = b.entries.CurrentEntryHash()

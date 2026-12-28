@@ -129,15 +129,24 @@ func TestLeaderFailedTransactionsMatchReplay(t *testing.T) {
 			if tc.payer != 0 {
 				setPayerLamports(t, validator, tc.payer)
 			}
-			feeInfo, _, _ := replay.ProcessTransaction(validator.SlotCtx, &sync.WaitGroup{}, tx, nil, nil, nil, false)
+			feeInfo, computeUnits, _ := replay.ProcessTransaction(validator.SlotCtx, &sync.WaitGroup{}, tx, nil, nil, nil, false)
 			require.Equal(t, tc.included, feeInfo != nil, "replay must accept exactly what the leader includes")
 			if !tc.included {
 				return
 			}
 			assert.Equal(t, feeInfo.TotalFee, leader.Bank.TxFeeAccumulator().TotalFees)
+			assert.Equal(t, computeUnits, leader.SlotCtx.TotalComputeUnitsConsumed)
 			for _, key := range []solana.PublicKey{txfixture.PayerPubkey(), txfixture.DestPubkey(), newAccount} {
 				assert.Equal(t, bankLamports(t, validator.SlotCtx, key), bankLamports(t, leader.SlotCtx, key), "%s", key)
 			}
+
+			standalone := NewTestEnv(TestEnvConfig{})
+			defer standalone.Close()
+			if tc.payer != 0 {
+				setPayerLamports(t, standalone, tc.payer)
+			}
+			require.Equal(t, ForgeAccepted, forgeParallel(t, standalone.Bank, false, tx).Result)
+			assert.Equal(t, computeUnits, standalone.SlotCtx.TotalComputeUnitsConsumed)
 		})
 	}
 }

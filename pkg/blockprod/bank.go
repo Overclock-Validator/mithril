@@ -468,6 +468,7 @@ func (b *WorkingBank) forgeTransaction(tx *solana.Transaction, wireSize int, pre
 
 	b.costs.Record(cost)
 	b.costs.Rebate(cost, execCU, loadedCost)
+	b.slotCtx.TotalComputeUnitsConsumed += execCU
 	if flushed, batchBytes, didFlush := b.entries.appendSerialized(*tx, wireSize, serializedSize); didFlush {
 		b.entryHash = b.entries.CurrentEntryHash()
 		b.sink.OnEntryBatch(flushed, batchBytes)
