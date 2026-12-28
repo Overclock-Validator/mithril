@@ -661,9 +661,11 @@ func (x *Executor) complete(n *bundleNode) {
 		x.dropPending(st)
 	case blockprod.ForgeDroppedCost:
 		if st.running > 0 && !st.stopped {
-			// What is executing may still free room.
+			// Try again only after another bundle lands. Requeueing n now
+			// would run it in a loop.
 			st.sched.retryLater(n)
-			break
+			x.dispatch(st)
+			return
 		}
 		st.report.Rejected++
 		x.finishBundle(n)

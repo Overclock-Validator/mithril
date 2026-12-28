@@ -2,6 +2,7 @@ package harmonic
 
 import (
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,4 +238,33 @@ func balance(t *testing.T, env *blockprod.TestEnv, key solana.PublicKey) uint64 
 	acct, err := env.SlotCtx.GetAccount(key)
 	require.NoError(t, err)
 	return acct.Lamports
+}
+
+// A bundle that does not fit while another executes waits for that one to
+// finish before it runs again.
+func TestExecutorRetriesABundleThatDoesNotFitOnlyAfterAnotherFinishes(t *testing.T) {
+	var runs atomic.Int32
+	release := make(chan struct{})
+	h := startExecutorWith(t, ExecutorConfig{Workers: 2}, true, func(seq uint64) {
+		if seq == 1 {
+			<-release
+			return
+		}
+		runs.Add(1)
+	})
+	env := gatedBank(t, costmodel.Limits{BlockCost: 1})
+	keys := newKeys(t, 2, 1_000_000_000, env)
+	h.startSlot(10, env, time.Hour)
+	h.send(t, bundleEvent(10, 1, false, pay(t, keys[0], solana.NewWallet().PublicKey(), 1_000)))
+	h.send(t, bundleEvent(10, 2, false, pay(t, keys[1], solana.NewWallet().PublicKey(), 1_000)))
+	require.Eventually(t, func() bool { return runs.Load() > 0 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int32(1), runs.Load(), "times bundle 2 ran while bundle 1 was executing")
+
+	close(release)
+	h.sync(t)
+	report := h.end(t, 10)
+	assert.Equal(t, ModeFallback, report.Mode)
+	assert.Equal(t, FlagFailed, report.Flags)
+	assert.Equal(t, uint64(2), report.Rejected)
 }
