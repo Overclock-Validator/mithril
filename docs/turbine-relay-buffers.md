@@ -6,7 +6,7 @@ tree placement, address filtering and fanout are unchanged. The exported
 Workers clear their entire scratch slice after each send so it cannot retain
 addresses from an old cluster snapshot.
 
-`SubmitFrom` copies a packet into exclusively owned storage before returning
+`Submit` copies a packet into exclusively owned storage before returning
 to its caller. Canonical packets use a fixed-size, GC-reclaimable `sync.Pool`;
 oversized inputs retain the independent allocation path. Queue admission
 transfers ownership to the worker. The worker returns storage only after all

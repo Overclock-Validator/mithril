@@ -171,7 +171,7 @@ func (r *UDPReceiver) SetShredFeatures(features func(slot uint64) ShredFeatures)
 
 // SetRetransmit configures the receiver as a Turbine relay. It must be called
 // before Run and requires a leader lookup so the receiver can authenticate the
-// leader before the retransmitter validates the upstream hop.
+// leader before a shred is relayed.
 func (r *UDPReceiver) SetRetransmit(cfg RetransmitConfig) error {
 	if r.leaderForSlot == nil {
 		return errors.New("turbine retransmit requires a leader-for-slot source")
@@ -945,7 +945,7 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 		// whether a packet may be retransmitted. Duplicate or late repair
 		// responses remain repair-path packets even after their nonce entry was
 		// consumed or expired.
-		if err := r.retransmitter.SubmitFrom(packet, shred, leader, onRepairSocket, addr); err != nil {
+		if err := r.retransmitter.Submit(packet, shred, leader, onRepairSocket); err != nil {
 			r.signatureErrors.Add(1)
 			select {
 			case r.errs <- err:
@@ -955,8 +955,7 @@ func (r *UDPReceiver) processPacketAt(ctx context.Context, conn *net.UDPConn, pa
 		}
 	}
 	if r.repairClient != nil {
-		// A leader-valid broadcast with a forged upstream signature is not an
-		// accepted shred and must not retire repair for the real packet.
+		// Only an accepted shred may retire its repair request.
 		r.repairClient.satisfyDataShred(shred)
 	}
 	r.noteFirstShred(shred.Slot)

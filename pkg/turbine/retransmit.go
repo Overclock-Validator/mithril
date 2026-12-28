@@ -2,7 +2,6 @@ package turbine
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/gossip"
 	"github.com/Overclock-Validator/mithril/pkg/identity"
-	narya "github.com/Overclock-Validator/narya-ed25519/ed25519"
 	"github.com/gagliardetto/solana-go"
 	"golang.org/x/net/ipv4"
 )
@@ -26,34 +24,17 @@ const (
 	retransmitNodesCacheCap     = 5
 	retransmitDedupResetCycle   = 5 * time.Minute
 	retransmitDedupCapacity     = 1 << 18
-	retransmitParentSigCacheCap = 4096
 	maxDuplicateShreds          = 2
 	commonShredHeaderSize       = shredFECSetIndexOffset + 4
 	maxRetransmitSendAttempts   = 3
 	retransmitDiagnosticPeriod  = 10 * time.Second
 )
 
-var ErrInvalidRetransmitterSignature = errors.New("invalid turbine retransmitter signature")
-
-const (
-	parentSourceDirectLeader = "direct_leader"
-	parentSourceRepairSocket = "repair_socket"
-	parentSourceUnexplained  = "unexplained"
-)
-
-type retransmitRepairPeerSource interface {
-	RepairPeers() []gossip.RepairPeer
-}
-
-type retransmitRepairPeerLookup interface {
-	RepairPeerForAddr(*net.UDPAddr) (gossip.Pubkey, bool)
-}
-
 // RetransmitConfig supplies the live gossip and epoch-stake view needed to
 // derive this validator's position in Agave's deterministic Turbine tree.
 type RetransmitConfig struct {
-	// Identity places this node in the Turbine tree and re-signs Alpenglow
-	// shreds; it is read per shred so a set-identity swap takes effect at once.
+	// Identity places this node in the Turbine tree; it is read per shred so a
+	// set-identity swap takes effect at once.
 	Identity     *identity.Holder
 	Peers        TVUPeerSource
 	Stakes       func(slot uint64) map[solana.PublicKey]uint64
@@ -96,18 +77,6 @@ type retransmitDeduper struct {
 	counts  map[ShredID]uint8
 }
 
-type retransmitParentSigKey struct {
-	parent    solana.PublicKey
-	root      solana.Hash
-	signature solana.Signature
-}
-
-type retransmitParentSigCache struct {
-	mu   sync.Mutex
-	cur  map[retransmitParentSigKey]bool
-	prev map[retransmitParentSigKey]bool
-}
-
 type packetBatchSender interface {
 	// Send borrows packet and peers only until it returns, including on errors
 	// or partial sends. Implementations must copy anything they retain.
@@ -130,8 +99,8 @@ type retransmitSendIssue struct {
 	err         error
 }
 
-// Retransmitter validates the previous Turbine hop, re-signs resigned Merkle
-// shreds, and asynchronously fans packets out to this node's downstream peers.
+// Retransmitter asynchronously fans leader-verified shreds out to this node's
+// downstream Turbine peers.
 type Retransmitter struct {
 	cfg  RetransmitConfig
 	self solana.PublicKey
@@ -148,94 +117,68 @@ type Retransmitter struct {
 	submitMu sync.RWMutex
 	stopped  bool
 
-	cacheMu        sync.Mutex
-	cache          map[uint64]cachedRetransmitNodes
-	deduper        retransmitDeduper
-	parentSigCache retransmitParentSigCache
-	diagnosticMu   sync.Mutex
-	lastSendDiag   string
-	lastParentDiag string
-	nextSendDiag   atomic.Int64
-	nextParentDiag atomic.Int64
+	cacheMu      sync.Mutex
+	cache        map[uint64]cachedRetransmitNodes
+	deduper      retransmitDeduper
+	diagnosticMu sync.Mutex
+	lastSendDiag string
+	nextSendDiag atomic.Int64
 
-	submitted                atomic.Uint64
-	sentShreds               atomic.Uint64
-	sentPackets              atomic.Uint64
-	targetPackets            atomic.Uint64
-	packetAttempts           atomic.Uint64
-	unsentPackets            atomic.Uint64
-	duplicateShreds          atomic.Uint64
-	repairShreds             atomic.Uint64
-	oldShreds                atomic.Uint64
-	queueDrops               atomic.Uint64
-	loopbacks                atomic.Uint64
-	noPeers                  atomic.Uint64
-	invalidParentSignatures  atomic.Uint64
-	parentSignaturesVerified atomic.Uint64
-	parentSignaturesSkipped  atomic.Uint64
-	parentSignatureCacheHits atomic.Uint64
-	resignedShreds           atomic.Uint64
-	sendErrors               atomic.Uint64
-	peerSelectionErrors      atomic.Uint64
-	sendSyscallErrors        atomic.Uint64
-	shortSendBatches         atomic.Uint64
-	retryBatches             atomic.Uint64
-	retryPackets             atomic.Uint64
-	retrySentPackets         atomic.Uint64
-	exhaustedSendBatches     atomic.Uint64
-	sendDiagnosticSamples    atomic.Uint64
-	parentDiagnosticSamples  atomic.Uint64
-	parentSignerFound        atomic.Uint64
-	parentSignerNotFound     atomic.Uint64
-	parentSourceDirectLeader atomic.Uint64
-	parentSourceRepairSocket atomic.Uint64
-	parentSourceUnexplained  atomic.Uint64
-	shredReceiverSent        atomic.Uint64
-	shredReceiverFailed      atomic.Uint64
-	rootDistance             [maxTurbineHops]atomic.Uint64
+	submitted             atomic.Uint64
+	sentShreds            atomic.Uint64
+	sentPackets           atomic.Uint64
+	targetPackets         atomic.Uint64
+	packetAttempts        atomic.Uint64
+	unsentPackets         atomic.Uint64
+	duplicateShreds       atomic.Uint64
+	repairShreds          atomic.Uint64
+	oldShreds             atomic.Uint64
+	queueDrops            atomic.Uint64
+	loopbacks             atomic.Uint64
+	noPeers               atomic.Uint64
+	sendErrors            atomic.Uint64
+	peerSelectionErrors   atomic.Uint64
+	sendSyscallErrors     atomic.Uint64
+	shortSendBatches      atomic.Uint64
+	retryBatches          atomic.Uint64
+	retryPackets          atomic.Uint64
+	retrySentPackets      atomic.Uint64
+	exhaustedSendBatches  atomic.Uint64
+	sendDiagnosticSamples atomic.Uint64
+	shredReceiverSent     atomic.Uint64
+	shredReceiverFailed   atomic.Uint64
+	rootDistance          [maxTurbineHops]atomic.Uint64
 }
 
 type RetransmitStats struct {
-	Submitted                uint64
-	SentShreds               uint64
-	SentPackets              uint64 // datagrams accepted by the local kernel
-	TargetPackets            uint64 // original downstream destinations
-	PacketAttempts           uint64 // target packets plus retry attempts
-	UnsentPackets            uint64 // destinations left after bounded retries
-	DuplicateShreds          uint64
-	RepairShreds             uint64
-	OldShreds                uint64
-	QueueDrops               uint64
-	Loopbacks                uint64
-	NoPeers                  uint64
-	InvalidParentSignatures  uint64
-	ParentSignaturesVerified uint64
-	ParentSignaturesSkipped  uint64
-	ParentSignatureCacheHits uint64
-	ResignedShreds           uint64
-	SendErrors               uint64 // shreds with any peer-selection/send issue
-	PeerSelectionErrors      uint64
-	SendSyscallErrors        uint64 // WriteBatch calls returning a non-nil error
-	ShortSendBatches         uint64 // WriteBatch calls accepting fewer than requested
-	RetryBatches             uint64
-	RetryPackets             uint64
-	RetrySentPackets         uint64
-	ExhaustedSendBatches     uint64
-	SendDiagnosticSamples    uint64
-	ParentDiagnosticSamples  uint64
-	ParentSignerFound        uint64
-	ParentSignerNotFound     uint64
-	ParentSourceDirectLeader uint64
-	ParentSourceRepairSocket uint64
-	ParentSourceUnexplained  uint64
-	SendBufferBytes          int
+	Submitted             uint64
+	SentShreds            uint64
+	SentPackets           uint64 // datagrams accepted by the local kernel
+	TargetPackets         uint64 // original downstream destinations
+	PacketAttempts        uint64 // target packets plus retry attempts
+	UnsentPackets         uint64 // destinations left after bounded retries
+	DuplicateShreds       uint64
+	RepairShreds          uint64
+	OldShreds             uint64
+	QueueDrops            uint64
+	Loopbacks             uint64
+	NoPeers               uint64
+	SendErrors            uint64 // shreds with any peer-selection/send issue
+	PeerSelectionErrors   uint64
+	SendSyscallErrors     uint64 // WriteBatch calls returning a non-nil error
+	ShortSendBatches      uint64 // WriteBatch calls accepting fewer than requested
+	RetryBatches          uint64
+	RetryPackets          uint64
+	RetrySentPackets      uint64
+	ExhaustedSendBatches  uint64
+	SendDiagnosticSamples uint64
+	SendBufferBytes       int
 	// ShredReceiverSent and ShredReceiverFailed count copies to the
 	// configured shred receivers.
-	ShredReceiverSent    uint64
-	ShredReceiverFailed  uint64
-	LastSendDiagnostic   string
-	LastParentDiagnostic string
-	RootDistance         [maxTurbineHops]uint64
+	ShredReceiverSent   uint64
+	ShredReceiverFailed uint64
+	LastSendDiagnostic  string
+	RootDistance        [maxTurbineHops]uint64
 }
 
 func NewRetransmitter(cfg RetransmitConfig) (*Retransmitter, error) {
@@ -360,16 +303,16 @@ func (r *Retransmitter) releasePacket(storage *retransmitPacket) {
 	}
 }
 
-// Submit authenticates and queues one broadcast shred. It returns an error
-// only when the packet must be discarded; duplicates, loopbacks, old shreds,
-// and local queue pressure merely suppress forwarding.
+// Submit queues one broadcast shred whose leader signature the caller has
+// verified. It returns an error only when the packet must be discarded;
+// duplicates, loopbacks, old shreds, and local queue pressure merely suppress
+// forwarding.
+//
+// Resigned Merkle shreds also carry a signature by the previous Turbine hop.
+// It is not checked: Agave never activated verify_retransmitter_signature, and
+// current Agave and Firedancer relay the field as zeros. It is forwarded as
+// zeros here too, so this node does not pass on bytes nobody has verified.
 func (r *Retransmitter) Submit(packet []byte, shred *Shred, leader solana.PublicKey, fromRepair bool) error {
-	return r.SubmitFrom(packet, shred, leader, fromRepair, nil)
-}
-
-// SubmitFrom is Submit with the UDP source retained for sampled invalid-hop
-// diagnostics. The source is observational only and never affects topology.
-func (r *Retransmitter) SubmitFrom(packet []byte, shred *Shred, leader solana.PublicKey, fromRepair bool, source *net.UDPAddr) error {
 	if r == nil || shred == nil {
 		return nil
 	}
@@ -387,10 +330,6 @@ func (r *Retransmitter) SubmitFrom(packet []byte, shred *Shred, leader solana.Pu
 	}
 
 	id := ShredID{Slot: shred.Slot, Index: shred.Index, Type: shred.Type}
-	root, err := r.verifyParentSignature(shred, leader, id, source)
-	if err != nil {
-		return err
-	}
 	if !r.deduper.accept(packet, id, time.Now()) {
 		r.duplicateShreds.Add(1)
 		return nil
@@ -400,23 +339,22 @@ func (r *Retransmitter) SubmitFrom(packet []byte, shred *Shred, leader solana.Pu
 	if packetSize == 0 || packetSize > len(packet) {
 		return fmt.Errorf("turbine retransmit: invalid canonical packet size %d/%d", packetSize, len(packet))
 	}
-	// Validate the signing range before borrowing storage, so all error exits
+	// Validate the cleared range before borrowing storage, so all error exits
 	// either precede ownership or release it through send/the queue-drop path.
-	offset := 0
-	if root != nil {
-		offset, err = shred.retransmitterSignatureOffset()
+	hopSignature := -1
+	if _, _, resigned, _ := merkleVariantInfo(shred.Variant); resigned {
+		offset, err := shred.retransmitterSignatureOffset()
 		if err != nil {
 			return fmt.Errorf("turbine retransmit: locate retransmitter signature: %w", err)
 		}
-		if offset+ed25519.SignatureSize > packetSize {
-			return fmt.Errorf("turbine retransmit: retransmitter signature slice %d:%d exceeds packet size %d", offset, offset+ed25519.SignatureSize, packetSize)
+		if offset+shredSignatureSize > packetSize {
+			return fmt.Errorf("turbine retransmit: retransmitter signature slice %d:%d exceeds packet size %d", offset, offset+shredSignatureSize, packetSize)
 		}
+		hopSignature = offset
 	}
 	out, storage := r.copyPacket(packet[:packetSize])
-	if root != nil {
-		signature := r.cfg.Identity.Current().Sign(root[:])
-		copy(out[offset:offset+ed25519.SignatureSize], signature)
-		r.resignedShreds.Add(1)
+	if hopSignature >= 0 {
+		clear(out[hopSignature : hopSignature+shredSignatureSize])
 	}
 
 	r.submitted.Add(1)
@@ -433,60 +371,6 @@ func (r *Retransmitter) SubmitFrom(packet []byte, shred *Shred, leader solana.Pu
 		r.releasePacket(storage)
 	}
 	return nil
-}
-
-// verifyParentSignature returns a Merkle root when the packet must be signed
-// for the next hop, and nil for ordinary non-resigned variants.
-func (r *Retransmitter) verifyParentSignature(shred *Shred, leader solana.PublicKey, id ShredID, source *net.UDPAddr) (*solana.Hash, error) {
-	_, _, resigned, ok := merkleVariantInfo(shred.Variant)
-	if !ok || !resigned {
-		return nil, nil
-	}
-	root, err := shred.MerkleRoot()
-	if err != nil {
-		return nil, err
-	}
-	nodes := r.clusterNodesForSlot(shred.Slot)
-	parent, hasParent, err := nodes.RetransmitParent(leader, id, dataPlaneFanout)
-	if errors.Is(err, ErrRetransmitLoopback) {
-		r.loopbacks.Add(1)
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !hasParent {
-		r.parentSignaturesSkipped.Add(1)
-		return &root, nil
-	}
-	signature, err := shred.RetransmitterSignature()
-	if err != nil {
-		r.invalidParentSignatures.Add(1)
-		return nil, fmt.Errorf("%w: slot %d shred %d parent %s: %v", ErrInvalidRetransmitterSignature, shred.Slot, shred.Index, parent, err)
-	}
-	valid, cached := r.parentSigCache.verify(parent, root, signature)
-	if cached {
-		r.parentSignatureCacheHits.Add(1)
-	}
-	if !valid {
-		r.invalidParentSignatures.Add(1)
-		sourceRole, sourceIdentity := r.classifyInvalidParentSource(nodes, leader, source)
-		switch sourceRole {
-		case parentSourceDirectLeader:
-			r.parentSourceDirectLeader.Add(1)
-		case parentSourceRepairSocket:
-			r.parentSourceRepairSocket.Add(1)
-		default:
-			r.parentSourceUnexplained.Add(1)
-		}
-		diagnostic := r.sampleInvalidParentSignature(nodes, id, parent, root, signature, source, sourceRole, sourceIdentity)
-		if diagnostic != "" {
-			return nil, fmt.Errorf("%w: %s", ErrInvalidRetransmitterSignature, diagnostic)
-		}
-		return nil, fmt.Errorf("%w: slot %d shred %d parent %s", ErrInvalidRetransmitterSignature, shred.Slot, shred.Index, parent)
-	}
-	r.parentSignaturesVerified.Add(1)
-	return &root, nil
 }
 
 func (r *Retransmitter) send(work retransmitWork, sender packetBatchSender, scratch []*net.UDPAddr) {
@@ -656,117 +540,6 @@ func (r *Retransmitter) sampleSendDiagnostic(issue *retransmitSendIssue) {
 	r.sendDiagnosticSamples.Add(1)
 }
 
-func (r *Retransmitter) sampleInvalidParentSignature(
-	nodes *ClusterNodes,
-	shred ShredID,
-	expected solana.PublicKey,
-	root solana.Hash,
-	signature solana.Signature,
-	source *net.UDPAddr,
-	sourceRole string,
-	sourceIdentity solana.PublicKey,
-) string {
-	if !claimDiagnosticSample(&r.nextParentDiag, time.Now()) {
-		return ""
-	}
-	actual := solana.PublicKey{}
-	for _, node := range nodes.nodes {
-		if node.pubkey == expected {
-			continue
-		}
-		if narya.VerifyStrict(node.pubkey[:], root[:], signature[:]) {
-			actual = node.pubkey
-			break
-		}
-	}
-	actualSigner := "unknown"
-	if actual != (solana.PublicKey{}) {
-		actualSigner = actual.String()
-		r.parentSignerFound.Add(1)
-	} else {
-		r.parentSignerNotFound.Add(1)
-	}
-	sourceAddr := "unknown"
-	if source != nil {
-		sourceAddr = source.String()
-	}
-	sourceNode := "unknown"
-	if sourceIdentity != (solana.PublicKey{}) {
-		sourceNode = sourceIdentity.String()
-	}
-	diagnostic := fmt.Sprintf("slot=%d shred=%d type=%s source=%s source_identity=%s source_role=%s expected_parent=%s actual_signer=%s candidates=%d",
-		shred.Slot, shred.Index, retransmitShredTypeName(shred.Type), sourceAddr, sourceNode, sourceRole, expected, actualSigner, len(nodes.nodes))
-	r.diagnosticMu.Lock()
-	r.lastParentDiag = diagnostic
-	r.diagnosticMu.Unlock()
-	r.parentDiagnosticSamples.Add(1)
-	return diagnostic
-}
-
-// classifyInvalidParentSource separates two valid non-tree ingress paths from
-// genuine topology disagreements. Leaders send a redundant copy directly to
-// the next leader, and serve-repair replies arrive from a peer's advertised
-// repair socket; neither packet is evidence that Mithril signed a bad hop.
-func (r *Retransmitter) classifyInvalidParentSource(nodes *ClusterNodes, leader solana.PublicKey, source *net.UDPAddr) (string, solana.PublicKey) {
-	if source == nil {
-		return parentSourceUnexplained, solana.PublicKey{}
-	}
-	if repairPeers, ok := r.cfg.Peers.(retransmitRepairPeerLookup); ok {
-		if peer, found := repairPeers.RepairPeerForAddr(source); found {
-			return parentSourceRepairSocket, solana.PublicKey(peer)
-		}
-	} else if repairPeers, ok := r.cfg.Peers.(retransmitRepairPeerSource); ok {
-		for _, peer := range repairPeers.RepairPeers() {
-			if sameUDPAddr(source, peer.Addr) {
-				return parentSourceRepairSocket, solana.PublicKey(peer.Pubkey)
-			}
-		}
-	}
-
-	var (
-		sourceIdentity solana.PublicKey
-		ambiguous      bool
-		exact          bool
-	)
-	for _, node := range nodes.nodes {
-		if node.tvuAddr == nil || !source.IP.Equal(node.tvuAddr.IP) {
-			continue
-		}
-		if node.pubkey == leader {
-			return parentSourceDirectLeader, leader
-		}
-		if sameUDPAddr(source, node.tvuAddr) {
-			sourceIdentity = node.pubkey
-			ambiguous = false
-			exact = true
-			continue
-		}
-		if exact {
-			continue
-		}
-		if sourceIdentity == (solana.PublicKey{}) {
-			sourceIdentity = node.pubkey
-		} else if sourceIdentity != node.pubkey {
-			ambiguous = true
-		}
-	}
-	if ambiguous {
-		sourceIdentity = solana.PublicKey{}
-	}
-	return parentSourceUnexplained, sourceIdentity
-}
-
-func sameUDPAddr(a, b *net.UDPAddr) bool {
-	return a != nil && b != nil && a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
-}
-
-func retransmitShredTypeName(shredType ShredType) string {
-	if shredType == ShredTypeCode {
-		return "code"
-	}
-	return "data"
-}
-
 func claimDiagnosticSample(next *atomic.Int64, now time.Time) bool {
 	deadline := next.Load()
 	if now.UnixNano() < deadline {
@@ -787,82 +560,38 @@ func (r *Retransmitter) Stats() RetransmitStats {
 		return RetransmitStats{}
 	}
 	stats := RetransmitStats{
-		Submitted:                r.submitted.Load(),
-		SentShreds:               r.sentShreds.Load(),
-		SentPackets:              r.sentPackets.Load(),
-		TargetPackets:            r.targetPackets.Load(),
-		PacketAttempts:           r.packetAttempts.Load(),
-		UnsentPackets:            r.unsentPackets.Load(),
-		DuplicateShreds:          r.duplicateShreds.Load(),
-		RepairShreds:             r.repairShreds.Load(),
-		OldShreds:                r.oldShreds.Load(),
-		QueueDrops:               r.queueDrops.Load(),
-		Loopbacks:                r.loopbacks.Load(),
-		NoPeers:                  r.noPeers.Load(),
-		InvalidParentSignatures:  r.invalidParentSignatures.Load(),
-		ParentSignaturesVerified: r.parentSignaturesVerified.Load(),
-		ParentSignaturesSkipped:  r.parentSignaturesSkipped.Load(),
-		ParentSignatureCacheHits: r.parentSignatureCacheHits.Load(),
-		ResignedShreds:           r.resignedShreds.Load(),
-		SendErrors:               r.sendErrors.Load(),
-		PeerSelectionErrors:      r.peerSelectionErrors.Load(),
-		SendSyscallErrors:        r.sendSyscallErrors.Load(),
-		ShortSendBatches:         r.shortSendBatches.Load(),
-		RetryBatches:             r.retryBatches.Load(),
-		RetryPackets:             r.retryPackets.Load(),
-		RetrySentPackets:         r.retrySentPackets.Load(),
-		ExhaustedSendBatches:     r.exhaustedSendBatches.Load(),
-		SendDiagnosticSamples:    r.sendDiagnosticSamples.Load(),
-		ParentDiagnosticSamples:  r.parentDiagnosticSamples.Load(),
-		ParentSignerFound:        r.parentSignerFound.Load(),
-		ParentSignerNotFound:     r.parentSignerNotFound.Load(),
-		ParentSourceDirectLeader: r.parentSourceDirectLeader.Load(),
-		ParentSourceRepairSocket: r.parentSourceRepairSocket.Load(),
-		ParentSourceUnexplained:  r.parentSourceUnexplained.Load(),
-		SendBufferBytes:          r.sendBufferBytes,
-		ShredReceiverSent:        r.shredReceiverSent.Load(),
-		ShredReceiverFailed:      r.shredReceiverFailed.Load(),
+		Submitted:             r.submitted.Load(),
+		SentShreds:            r.sentShreds.Load(),
+		SentPackets:           r.sentPackets.Load(),
+		TargetPackets:         r.targetPackets.Load(),
+		PacketAttempts:        r.packetAttempts.Load(),
+		UnsentPackets:         r.unsentPackets.Load(),
+		DuplicateShreds:       r.duplicateShreds.Load(),
+		RepairShreds:          r.repairShreds.Load(),
+		OldShreds:             r.oldShreds.Load(),
+		QueueDrops:            r.queueDrops.Load(),
+		Loopbacks:             r.loopbacks.Load(),
+		NoPeers:               r.noPeers.Load(),
+		SendErrors:            r.sendErrors.Load(),
+		PeerSelectionErrors:   r.peerSelectionErrors.Load(),
+		SendSyscallErrors:     r.sendSyscallErrors.Load(),
+		ShortSendBatches:      r.shortSendBatches.Load(),
+		RetryBatches:          r.retryBatches.Load(),
+		RetryPackets:          r.retryPackets.Load(),
+		RetrySentPackets:      r.retrySentPackets.Load(),
+		ExhaustedSendBatches:  r.exhaustedSendBatches.Load(),
+		SendDiagnosticSamples: r.sendDiagnosticSamples.Load(),
+		SendBufferBytes:       r.sendBufferBytes,
+		ShredReceiverSent:     r.shredReceiverSent.Load(),
+		ShredReceiverFailed:   r.shredReceiverFailed.Load(),
 	}
 	r.diagnosticMu.Lock()
 	stats.LastSendDiagnostic = r.lastSendDiag
-	stats.LastParentDiagnostic = r.lastParentDiag
 	r.diagnosticMu.Unlock()
 	for i := range stats.RootDistance {
 		stats.RootDistance[i] = r.rootDistance[i].Load()
 	}
 	return stats
-}
-
-func (c *retransmitParentSigCache) verify(parent solana.PublicKey, root solana.Hash, signature solana.Signature) (valid, cached bool) {
-	key := retransmitParentSigKey{parent: parent, root: root, signature: signature}
-	c.mu.Lock()
-	if valid, ok := c.cur[key]; ok {
-		c.mu.Unlock()
-		return valid, true
-	}
-	if valid, ok := c.prev[key]; ok {
-		c.addLocked(key, valid)
-		c.mu.Unlock()
-		return valid, true
-	}
-	c.mu.Unlock()
-
-	valid = narya.VerifyStrict(parent[:], root[:], signature[:])
-	c.mu.Lock()
-	c.addLocked(key, valid)
-	c.mu.Unlock()
-	return valid, false
-}
-
-func (c *retransmitParentSigCache) addLocked(key retransmitParentSigKey, valid bool) {
-	if c.cur == nil {
-		c.cur = make(map[retransmitParentSigKey]bool, retransmitParentSigCacheCap)
-	}
-	if len(c.cur) >= retransmitParentSigCacheCap {
-		c.prev = c.cur
-		c.cur = make(map[retransmitParentSigKey]bool, retransmitParentSigCacheCap)
-	}
-	c.cur[key] = valid
 }
 
 func (d *retransmitDeduper) accept(packet []byte, id ShredID, now time.Time) bool {

@@ -195,50 +195,6 @@ func (c *ClusterNodes) retransmitPeersInto(leader solana.PublicKey, shred ShredI
 	return turbineRootDistance(selfPos, fanout), peers, nil
 }
 
-// RetransmitParent returns the deterministic upstream node whose signature is
-// expected on a retransmitter-signed Merkle shred. Unstaked nodes have no
-// stable parent because their tree position depends on gossip convergence.
-func (c *ClusterNodes) RetransmitParent(leader solana.PublicKey, shred ShredID, fanout int) (solana.PublicKey, bool, error) {
-	if c == nil || fanout <= 0 {
-		return solana.PublicKey{}, false, nil
-	}
-	if leader == c.selfPubkey {
-		return solana.PublicKey{}, false, ErrRetransmitLoopback
-	}
-	if c.selfIndex < 0 || c.nodes[c.selfIndex].stake == 0 {
-		return solana.PublicKey{}, false, nil
-	}
-	shuffle := c.borrowRetransmitShuffle(leader)
-	defer c.releaseRetransmitShuffle(shuffle)
-	rng := newTurbineRNG(shred.Seed(leader), c.useChaCha8)
-	beforeSelf := make([]int, 0, len(c.nodes)/2)
-	for {
-		index, ok := shuffle.Next(rng)
-		if !ok {
-			return solana.PublicKey{}, false, nil
-		}
-		if c.nodes[index].pubkey == c.selfPubkey {
-			break
-		}
-		beforeSelf = append(beforeSelf, index)
-	}
-	selfPos := len(beforeSelf)
-	if selfPos <= 0 {
-		return solana.PublicKey{}, false, nil
-	}
-
-	offset := (selfPos - 1) % fanout
-	parentPos := (selfPos - 1) / fanout
-	if parentPos > 0 {
-		parentPos -= (parentPos - 1) % fanout
-		parentPos += offset
-	}
-	if parentPos < 0 || parentPos >= len(beforeSelf) {
-		return solana.PublicKey{}, false, nil
-	}
-	return c.nodes[beforeSelf[parentPos]].pubkey, true, nil
-}
-
 func (c *ClusterNodes) retransmitShuffle(leader solana.PublicKey, shred ShredID) []int {
 	shuffle := c.borrowRetransmitShuffle(leader)
 	defer c.releaseRetransmitShuffle(shuffle)
