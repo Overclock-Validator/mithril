@@ -84,18 +84,6 @@ func TestRetransmitterSendsToShredReceivers(t *testing.T) {
 			shuffle := nodes.retransmitShuffle(leaderPub, id)
 			self := nodes.nodes[shuffle[position]].pubkey
 			nodes.selfPubkey, nodes.selfIndex = self, shuffle[position]
-			parent, ok, err := nodes.RetransmitParent(leaderPub, id, dataPlaneFanout)
-			require.NoError(t, err)
-			require.True(t, ok)
-			if parent != leaderPub {
-				merkleRoot, err := shred.MerkleRoot()
-				require.NoError(t, err)
-				offset, err := shred.retransmitterSignatureOffset()
-				require.NoError(t, err)
-				copy(packet[offset:offset+ed25519.SignatureSize], ed25519.Sign(identities[parent], merkleRoot[:]))
-				shred, err = ParseShred(packet)
-				require.NoError(t, err)
-			}
 
 			receiver := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8003}
 			sender := newCaptureBatchSender()

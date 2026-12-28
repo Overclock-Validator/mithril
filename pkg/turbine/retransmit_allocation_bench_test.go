@@ -22,7 +22,7 @@ func (*discardRelaySender) Close() error                                     { r
 // Includes Submit's dedupe/copy, channel handoff, routing and sender dispatch.
 // The sender performs no syscalls; this isolates relay CPU/allocations rather
 // than claiming a network-throughput improvement. Authentication before Submit
-// and resigned-shred crypto are covered by functional tests, not this fixture.
+// is covered by functional tests, not this fixture.
 func BenchmarkRetransmitPipeline(b *testing.B) {
 	for _, count := range []int{90, 512} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
