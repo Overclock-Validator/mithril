@@ -102,7 +102,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*grpc.ClientConn, error) {
 	transport := insecure.NewCredentials()
 	if cfg.Endpoint.TLS {
 		if cfg.InsecureSkipVerify {
-			mlog.Log.Infof("WARNING: Harmonic endpoint %s: TLS certificate verification is disabled", cfg.Endpoint.Target)
+			mlog.Log.Infof("WARNING: endpoint %s: TLS certificate verification is disabled", cfg.Endpoint.Target)
 		}
 		transport = credentials.NewTLS(&tls.Config{
 			ServerName:         cfg.Endpoint.ServerName,

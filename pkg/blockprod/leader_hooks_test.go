@@ -89,6 +89,7 @@ func TestLeaderHooksSlotStartedBeforeBankIsPublished(t *testing.T) {
 		Now:           func() time.Time { return now },
 		Hooks:         hooks,
 		GateTPU:       true,
+		TPUBlocked:    txfixture.DestPubkey(),
 	})
 	loop.productionWindow = leaderProductionWindow{
 		active: true, startSlot: startSlot, endSlot: startSlot + 3, nextSlot: slot, readyAt: ready,
@@ -113,6 +114,7 @@ func TestLeaderHooksSlotStartedBeforeBankIsPublished(t *testing.T) {
 	assert.False(t, info.Bank.TPUAllowed(), "GateTPU opens the bank with TPU admission closed")
 	info.Bank.AllowTPU()
 	assert.True(t, info.Bank.TPUAllowed())
+	assert.Equal(t, txfixture.DestPubkey(), info.Bank.tpuBlocked)
 }
 
 func TestLeaderGateTPUIsIgnoredWithoutHooks(t *testing.T) {

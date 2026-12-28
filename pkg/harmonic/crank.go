@@ -136,7 +136,8 @@ func (c *TipCrank) TipDistributionAccount(epoch uint64) (solana.PublicKey, uint8
 
 // Build returns the crank for the slot whose bank is state, or no
 // transactions when the tip state is already right. memo is the 3-byte
-// strategy code recorded when the tip receiver changes.
+// strategy code recorded when the tip receiver changes; with an empty memo
+// nothing is recorded.
 func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Transaction, error) {
 	if fee.Pubkey.IsZero() {
 		return nil, errNoFeeInfo
@@ -166,11 +167,14 @@ func (c *TipCrank) Build(state TipState, fee FeeInfo, memo string) ([]*solana.Tr
 		instructions = append(instructions, []solana.Instruction{c.initTipDistributionAccount(tda, bump, payer)})
 	}
 	if needChange {
-		instructions = append(instructions, []solana.Instruction{
+		change := []solana.Instruction{
 			c.changeTipReceiver(config, tda, payer),
 			c.changeBlockBuilder(config, tda, fee, payer),
-			solana.NewInstruction(memoProgram, solana.AccountMetaSlice{}, []byte(memo)),
-		})
+		}
+		if memo != "" {
+			change = append(change, solana.NewInstruction(memoProgram, solana.AccountMetaSlice{}, []byte(memo)))
+		}
+		instructions = append(instructions, change)
 	}
 	key := solana.PrivateKey(signer.PrivateKey())
 	txs := make([]*solana.Transaction, 0, len(instructions))

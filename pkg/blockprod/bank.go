@@ -59,6 +59,7 @@ type WorkingBank struct {
 	// tpuAllowed admits TPU transactions. It only moves from false to true, so
 	// a TPU source that observed it set never races a later close.
 	tpuAllowed atomic.Bool
+	tpuBlocked solana.PublicKey
 }
 
 type BankConfig struct {
@@ -71,6 +72,9 @@ type BankConfig struct {
 	TransactionStatuses *replay.TransactionStatusView
 	// TPUGated opens the bank with TPU admission closed until AllowTPU.
 	TPUGated bool
+	// TPUBlocked: a TPU transaction that loads it, through a lookup table or
+	// not, is dropped with ForgeDroppedParse. The zero key blocks nothing.
+	TPUBlocked solana.PublicKey
 }
 
 func NewWorkingBank(cfg BankConfig) *WorkingBank {
@@ -105,6 +109,7 @@ func NewWorkingBank(cfg BankConfig) *WorkingBank {
 		ancestorStatuses: cfg.TransactionStatuses,
 		seenMessages:     make(map[[32]byte]struct{}),
 		borrowedAccounts: arena.New[sealevel.BorrowedAccount](64),
+		tpuBlocked:       cfg.TPUBlocked,
 	}
 	bank.tpuAllowed.Store(!cfg.TPUGated)
 	return bank
@@ -299,6 +304,12 @@ type forgeCandidate struct {
 	cost                     costmodel.TransactionCost
 }
 
+// loads reports whether the transaction loads key, through a lookup table or
+// not. The zero key is never loaded.
+func (c *forgeCandidate) loads(key solana.PublicKey) bool {
+	return !key.IsZero() && c.execTx.Message.AccountKeys.Contains(key)
+}
+
 // prepareForge does the lock-free part of forging tx: full-wire validation,
 // the message hash, the account lock rules, the ancestor status lookup,
 // address-table lookups and the cost estimate. Unless it returns
@@ -399,6 +410,10 @@ func (b *WorkingBank) forgeTransaction(tx *solana.Transaction, wireSize int, pre
 	if result != ForgeAccepted {
 		b.RebateSchedule(res)
 		return result, costmodel.ExceedNone
+	}
+	if policy == tpuForge && c.loads(b.tpuBlocked) {
+		b.RebateSchedule(res)
+		return ForgeDroppedParse, costmodel.ExceedNone
 	}
 	cost, serializedSize, messageHash := c.cost, c.serializedSize, c.messageHash
 	execTx, prepared := c.execTx, c.prepared

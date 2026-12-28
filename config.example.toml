@@ -443,6 +443,48 @@ name = "mithril"
     num_workers = 8
 
 # ============================================================================
+# [jito] - Jito Block Engine (optional, consensus.mode = "validator")
+# ============================================================================
+#
+# When enabled, the validator keeps an authenticated session with a Jito
+# Block Engine: its packets go into the TPU and its bundles run in this
+# validator's own leader slots beside the TPU, in the order they arrive, each
+# all or nothing. As each of those slots opens the tip crank points the tip
+# accounts at this validator's tip distribution account and names the block
+# builder the Block Engine reports (refreshed every 10 minutes), with or
+# without bundles; no bundle runs in a slot until it lands, and none starts in
+# the last 10ms before the slot's production cutoff. The identity pays for the
+# crank. Bundles and TPU transactions that load the tip payment program are
+# refused. Block Engine failures never stop the validator; it reconnects with
+# backoff. Cannot be enabled together with [harmonic], which runs its own
+# Block Engine session.
+# Every key has a flag: --jito-<key>, e.g. --jito-block-engine-url.
+
+[jito]
+    enabled = false
+    # Block Engine gRPC endpoint (http:// or https://), required when enabled.
+    block_engine_url = ""
+    # Optional TLS server name override for the Block Engine.
+    block_engine_tls_domain = ""
+    # Development only: false disables TLS certificate verification.
+    tls_cert_verify = true
+
+    # Tip programs, required when enabled, the running cluster's: with another
+    # cluster's every tip crank fails. Jito's mainnet programs:
+    #   tip_payment_program          = "T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt"
+    #   tip_distribution_program     = "4R3gSG8BpU4t19KYj8CfnbtRpnT8gtk4dvTHxVRwc2r7"
+    #   merkle_root_upload_authority = "8F4jGUmxF36vQ6yabnsxX6AQVXdKBhs8kGSUuRKSg8Xt"
+    # and testnet's, with block_engine_url = "https://testnet.block-engine.jito.wtf":
+    #   tip_payment_program          = "GJHtFqM9agxPmkeKjHny6qiRKrXZALvvFGiKf11QE7hy"
+    #   tip_distribution_program     = "DzvGET57TAgEDxvm3ERUM4GNcsAJdqjDLCne9sdfY4wf"
+    #   merkle_root_upload_authority = "7T4inmPmtNBX3MhLwJ9hFsSMnGJYYkKioVABSNTWVRuS"
+    tip_payment_program = ""
+    tip_distribution_program = ""
+    merkle_root_upload_authority = ""
+    # Validator commission on tips, in basis points (0-10000).
+    commission_bps = 0
+
+# ============================================================================
 # [consensus] - Alpenglow Consensus
 # ============================================================================
 #

@@ -28,6 +28,7 @@ type TestEnvConfig struct {
 	Sink                BatchSink
 	TransactionStatuses *replay.TransactionStatusView
 	TPUGated            bool
+	TPUBlocked          solana.PublicKey
 }
 
 func NewTestEnv(cfg TestEnvConfig) *TestEnv {
@@ -80,6 +81,7 @@ func NewTestEnv(cfg TestEnvConfig) *TestEnv {
 		Sink:                cfg.Sink,
 		TransactionStatuses: statuses,
 		TPUGated:            cfg.TPUGated,
+		TPUBlocked:          cfg.TPUBlocked,
 	})
 	controller := NewController()
 	controller.SetWorkingBank(bank)

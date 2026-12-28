@@ -137,3 +137,46 @@ func assertForgeLookupDropped(t *testing.T, env *TestEnv, tx *solana.Transaction
 	assert.Zero(t, env.Bank.TxFeeAccumulator().TotalFees)
 	assert.False(t, tx.Message.IsResolved(), "the scheduler's transaction must stay unresolved")
 }
+
+// A program can call one that a lookup table loaded, so a blocked key counts
+// wherever it comes from.
+func TestForgeBundleRefusesABlockedAccount(t *testing.T) {
+	blocked := txfixture.DestPubkey()
+	env := NewTestEnv(TestEnvConfig{})
+	defer env.Close()
+	withLookupSlotHashes(t, env)
+	addLookupTable(t, env, ActiveLookupTable(lookupTestTableKey, blocked))
+	static, err := solana.TransactionFromBytes(txfixture.MustSignedTransferWire(1))
+	require.NoError(t, err)
+	lookup, _ := lookupTransfer(t, 2)
+
+	for name, tx := range map[string]*solana.Transaction{"static key": static, "lookup table": lookup} {
+		r := env.Bank.ForgeBundle(BundleInput{Transactions: []*solana.Transaction{tx}, Blocked: blocked})
+		assert.Equal(t, ForgeDroppedParse, r.Result, name)
+		assert.Equal(t, 0, r.Index, name)
+	}
+	assert.Empty(t, env.Bank.ForgedTransactions())
+
+	r := env.Bank.ForgeBundle(BundleInput{Transactions: []*solana.Transaction{static, lookup}})
+	assert.Equal(t, ForgeAccepted, r.Result, "the zero key blocks nothing")
+}
+
+// No TPU path may land a transaction that loads the blocked key.
+func TestTPUForgeRefusesABlockedAccount(t *testing.T) {
+	blocked := txfixture.DestPubkey()
+	env := NewTestEnv(TestEnvConfig{TPUBlocked: blocked})
+	defer env.Close()
+	withLookupSlotHashes(t, env)
+	addLookupTable(t, env, ActiveLookupTable(lookupTestTableKey, blocked))
+	static := txfixture.MustSignedTransferWire(1)
+	lookup, wire := lookupTransfer(t, 2)
+
+	result, _ := env.Bank.Forge(static)
+	assert.Equal(t, ForgeDroppedParse, result, "static key")
+	res, _ := env.Bank.PrepareSchedule(len(wire))
+	require.NotZero(t, env.Bank.EntryBytes())
+	result, _ = env.Bank.ForgeScheduledTransaction(lookup, len(wire), nil, res)
+	assert.Equal(t, ForgeDroppedParse, result, "lookup table")
+	assert.Zero(t, env.Bank.EntryBytes(), "the reservation is released")
+	assert.Empty(t, env.Bank.ForgedTransactions())
+}

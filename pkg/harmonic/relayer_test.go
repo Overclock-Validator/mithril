@@ -61,7 +61,7 @@ func TestParseTPUConfig(t *testing.T) {
 
 func TestJitteredBackoffStaysWithinBound(t *testing.T) {
 	for range 1000 {
-		d := jitteredBackoff(5 * time.Second)
+		d := JitteredBackoff(5 * time.Second)
 		require.GreaterOrEqual(t, d, 2500*time.Millisecond)
 		require.LessOrEqual(t, d, 5*time.Second)
 	}

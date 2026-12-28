@@ -377,3 +377,19 @@ func TestExecutorRunsTheTipCrankFromTheSlotsBank(t *testing.T) {
 		assert.True(t, env.Bank.TPUAllowed())
 	})
 }
+
+func TestTipCrankWithoutMemo(t *testing.T) {
+	crank, state := majorCrank(t, newIdentity(t))
+	fee := FeeInfo{Pubkey: majorOldReceiver, Commission: 5}
+	with, err := crank.Build(state, fee, "FBA")
+	require.NoError(t, err)
+	without, err := crank.Build(state, fee, "")
+	require.NoError(t, err)
+	require.Len(t, without, 1)
+	require.Len(t, without[0].Message.Instructions, 2)
+	for i, ix := range without[0].Message.Instructions {
+		want := with[0].Message.Instructions[i]
+		assert.Equal(t, want.Data, ix.Data)
+		assert.Equal(t, instructionKeys(with[0], want), instructionKeys(without[0], ix))
+	}
+}

@@ -111,6 +111,7 @@ type LeaderLoop struct {
 	hooks                 LeaderHooks
 	holder                SlotHolder
 	gateTPU               bool
+	tpuBlocked            solana.PublicKey
 
 	currentSlot   func() uint64
 	leaderForSlot func(uint64) (solana.PublicKey, bool)
@@ -181,6 +182,8 @@ type LeaderLoopConfig struct {
 	// GateTPU opens each working bank with TPU admission closed; Hooks must
 	// call WorkingBank.AllowTPU to open it. Ignored without Hooks.
 	GateTPU bool
+	// TPUBlocked is each working bank's BankConfig.TPUBlocked.
+	TPUBlocked solana.PublicKey
 }
 
 func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
@@ -224,6 +227,7 @@ func NewLeaderLoop(cfg LeaderLoopConfig) *LeaderLoop {
 		hooks:                 cfg.Hooks,
 		holder:                holder,
 		gateTPU:               cfg.GateTPU && cfg.Hooks != nil,
+		tpuBlocked:            cfg.TPUBlocked,
 		finishedLeaderSlots:   make(map[uint64]struct{}),
 		pendingFailures:       make(map[uint64]leaderSlotFailure),
 	}
@@ -1491,6 +1495,7 @@ func (l *LeaderLoop) startSlotLocked(slot uint64) error {
 		Sink:                sink,
 		TransactionStatuses: parentCtx.TransactionStatuses,
 		TPUGated:            l.gateTPU,
+		TPUBlocked:          l.tpuBlocked,
 	})
 	if slot > 0 && !sameReplayParentSnapshot(parentCtx, l.parentContext(slot)) {
 		bank.Close()

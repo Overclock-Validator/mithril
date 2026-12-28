@@ -116,6 +116,7 @@ var (
 	validatorCompletionReserveMs     int
 	validatorMaxBufferedTransactions int
 	harmonicConfig                   harmonicSettings
+	jitoConfig                       jitoSettings
 
 	// Mode thresholds
 	blockNearTipThreshold        int // Enter near-tip when gap <= this
@@ -585,6 +586,9 @@ func init() {
 
 	// [harmonic] section flags
 	registerHarmonicFlags(Run.Flags())
+
+	// [jito] section flags
+	registerJitoFlags(Run.Flags())
 
 	// [tuning] section flags
 	Run.Flags().Uint64Var(&paramArenaSizeMB, "param-arena-size-mb", 512, "Size in MB for serialized parameter arena (0 to disable)")
@@ -1143,6 +1147,17 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	}
 	if harmonicConfig.enabled && consensusMode != "validator" {
 		return fmt.Errorf("harmonic.enabled=true requires consensus.mode=validator")
+	}
+
+	// [jito] section — optional Block Engine bundles beside the TPU.
+	if jitoConfig, err = loadJitoSettings(optionGetters{getString: getString, getInt64: getInt64, getBool: getBool}); err != nil {
+		return err
+	}
+	if jitoConfig.enabled && consensusMode != "validator" {
+		return fmt.Errorf("jito.enabled=true requires consensus.mode=validator")
+	}
+	if jitoConfig.enabled && harmonicConfig.enabled {
+		return fmt.Errorf("jito.enabled=true and harmonic.enabled=true are exclusive: Harmonic runs its own Block Engine session")
 	}
 
 	blockMaxRPS = getInt("block-max-rps", "block.max_rps")
@@ -2837,6 +2852,15 @@ postBootstrap:
 			defer stopHarmonic()
 			leaderHooks = hooks
 		}
+		if jitoConfig.enabled {
+			hooks, stopJito, err := startJito(ctx, jitoConfig, validatorIdentity, validatorVoteAccount, tpuService, tpuCfg.Pipeline.TxV1Enabled)
+			if err != nil {
+				klog.Fatalf("start Jito: %v", err)
+			}
+			// Like Harmonic, it stops after the leader loop and before the TPU.
+			defer stopJito()
+			leaderHooks = hooks
+		}
 
 		// Bind and validate local transports before consuming the durable clean
 		// voting marker. Startup configuration failures must not force recovery.
@@ -2954,6 +2978,8 @@ postBootstrap:
 			RewardCerts:   rewardPipeline,
 			Hooks:         leaderHooks,
 			GateTPU:       leaderHooks != nil,
+			// Only the tip crank may move the tips; zero without Jito.
+			TPUBlocked: jitoConfig.tips.TipPaymentProgram,
 			OnBlock: func(produced *block.Block) {
 				select {
 				case localBlocks <- produced:

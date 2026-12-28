@@ -21,6 +21,10 @@ type BundleInput struct {
 	// as for Harmonic block bundles, instead of before it against requested
 	// units.
 	AdmitOnActual bool
+	// Blocked: a bundle with a transaction that loads it, through a lookup
+	// table or not, is dropped with ForgeDroppedParse. The zero key blocks
+	// nothing.
+	Blocked solana.PublicKey
 }
 
 // BundleResult reports a bundle forge. Unless Result is ForgeAccepted,
@@ -45,6 +49,12 @@ func (b *WorkingBank) ForgeBundle(in BundleInput) BundleResult {
 	if prepared.Result != ForgeAccepted {
 		b.RebateSchedule(in.Reservation)
 		return prepared
+	}
+	for i := range p.candidates {
+		if p.candidates[i].loads(in.Blocked) {
+			b.RebateSchedule(in.Reservation)
+			return BundleResult{Result: ForgeDroppedParse, Index: i}
+		}
 	}
 
 	b.mu.Lock()
