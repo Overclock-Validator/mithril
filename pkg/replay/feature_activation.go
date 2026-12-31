@@ -56,7 +56,10 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 			continue
 		}
 
-		featureAcct := features.UnmarshalFeatureAcct(acct.Data)
+		featureAcct, err := features.UnmarshalFeatureAcct(acct.Data)
+		if err != nil {
+			continue
+		}
 
 		// feature already activated. set it as activated on new features object.
 		if featureAcct.ActivatedAt != nil && slot >= *featureAcct.ActivatedAt {
@@ -77,7 +80,8 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 
 			// The AccountsDB may retain this account in its parent-state cache.
 			activatedAcct := *acct
-			activatedAcct.Data = newFeatureAcctBytes
+			activatedAcct.Data = slices.Clone(acct.Data)
+			copy(activatedAcct.Data, newFeatureAcctBytes)
 			modifiedAccts = append(modifiedAccts, &activatedAcct)
 			f.EnableFeature(featureGate, slot)
 

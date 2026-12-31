@@ -62,7 +62,8 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	require.Equal(t, address, writes[0].Key)
 	require.Equal(t, a.FeatureAddr, writes[0].Owner)
 	require.Equal(t, pending.Lamports, writes[0].Lamports)
-	state := features.UnmarshalFeatureAcct(writes[0].Data)
+	state, err := features.UnmarshalFeatureAcct(writes[0].Data)
+	require.NoError(t, err)
 	require.NotNil(t, state.ActivatedAt)
 	require.Equal(t, slot, *state.ActivatedAt)
 
@@ -71,6 +72,63 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	require.True(t, resumed.IsActive(gate))
 	require.Empty(t, writes)
 	require.Empty(t, parents)
+}
+
+// Agave reads a feature account only if the feature program owns it, it holds
+// at least nine bytes, and its first byte is 0 or 1. Any other account leaves
+// the feature inactive, even at an epoch boundary.
+func TestInvalidFeatureAccountStaysInactive(t *testing.T) {
+	const slot = uint64(479520000)
+	gate := features.DisableSbpfV0V1V2Deployment
+	pending := make([]byte, 9)
+	for _, test := range []struct {
+		name  string
+		owner solana.PublicKey
+		data  []byte
+	}{
+		{"no data", a.FeatureAddr, nil},
+		{"one byte", a.FeatureAddr, pending[:1]},
+		{"one byte short", a.FeatureAddr, pending[:8]},
+		{"active but cut short", a.FeatureAddr, []byte{1, 0, 0, 0}},
+		{"bad option byte", a.FeatureAddr, []byte{2, 1, 0, 0, 0, 0, 0, 0, 0}},
+		{"wrong owner", a.SystemProgramAddr, pending},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := newFeatureTestDb(t)
+			seedDurableAccounts(t, db, []*accounts.Account{{Key: gate.Address, Owner: test.owner, Lamports: 1, Data: test.data}}, slot-1)
+			enabled, writes, parents := scanAndEnableFeatures(db, &ReplayCtx{}, slot, true)
+			require.False(t, enabled.IsActive(gate))
+			require.Empty(t, writes)
+			require.Empty(t, parents)
+		})
+	}
+}
+
+// Agave writes the activation slot into the account's own data, so an account
+// longer than nine bytes keeps its length and its other bytes.
+func TestFeatureActivationKeepsAccountLength(t *testing.T) {
+	const slot = uint64(0x0102)
+	gate := features.DisableSbpfV0V1V2Deployment
+	db := newFeatureTestDb(t)
+	data := []byte{0, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7}
+	seedDurableAccounts(t, db, []*accounts.Account{{Key: gate.Address, Owner: a.FeatureAddr, Lamports: 1, Data: data}}, slot-1)
+	enabled, writes, parents := scanAndEnableFeatures(db, &ReplayCtx{}, slot, true)
+	require.True(t, enabled.IsActive(gate))
+	require.Len(t, writes, 1)
+	require.Equal(t, []byte{1, 2, 1, 0, 0, 0, 0, 0, 0, 7, 7}, writes[0].Data)
+	require.Equal(t, data, parents[0].Data)
+}
+
+func newFeatureTestDb(t *testing.T) *accountsdb.AccountsDb {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+	db, err := accountsdb.OpenDb(dir)
+	require.NoError(t, err)
+	t.Cleanup(db.CloseDb)
+	db.InitCaches()
+	return db
 }
 
 func TestRentReductionActivatesInBoundaryBank(t *testing.T) {

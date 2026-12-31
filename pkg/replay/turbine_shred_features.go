@@ -10,7 +10,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
-	bin "github.com/gagliardetto/binary"
 )
 
 type shredFeatureSlots struct {
@@ -69,11 +68,9 @@ func firstShredFeatureSlot(reader sealevel.AccountReader, schedule *sealevel.Sys
 	if account.Lamports == 0 || account.Owner != addresses.FeatureAddr {
 		return 0, nil
 	}
-	var activation features.FeatureAcct
-	if err := activation.UnmarshalWithDecoder(bin.NewBinDecoder(account.Data)); err != nil {
-		return 0, fmt.Errorf("decode %s at rooted slot %d: %w", gate.Name, root, err)
-	}
-	if activation.ActivatedAt == nil || *activation.ActivatedAt > root {
+	// As in the bank, an account that can't be read is an inactive feature.
+	activation, err := features.UnmarshalFeatureAcct(account.Data)
+	if err != nil || activation.ActivatedAt == nil || *activation.ActivatedAt > root {
 		return 0, nil
 	}
 	// Like Agave's shred filter, enforce the gate starting in the epoch after
