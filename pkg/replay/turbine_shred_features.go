@@ -10,12 +10,12 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
-	bin "github.com/gagliardetto/binary"
 )
 
 type shredFeatureSlots struct {
-	fixedFECSet      uint64
-	correctProofSize uint64
+	fixedFECSet            uint64
+	correctProofSize       uint64
+	unexpectedDataComplete uint64
 }
 
 // Replay publishes an immutable policy for the receiver whenever the durable
@@ -30,8 +30,9 @@ func (f *rootedShredFeatures) atSlot(slot uint64) turbine.ShredFeatures {
 		return turbine.ShredFeatures{}
 	}
 	return turbine.ShredFeatures{
-		EnforceFixedFECSet:      policy.fixedFECSet != 0 && slot >= policy.fixedFECSet,
-		EnforceCorrectProofSize: policy.correctProofSize != 0 && slot >= policy.correctProofSize,
+		EnforceFixedFECSet:            policy.fixedFECSet != 0 && slot >= policy.fixedFECSet,
+		EnforceCorrectProofSize:       policy.correctProofSize != 0 && slot >= policy.correctProofSize,
+		DiscardUnexpectedDataComplete: policy.unexpectedDataComplete != 0 && slot >= policy.unexpectedDataComplete,
 	}
 }
 
@@ -44,7 +45,15 @@ func (f *rootedShredFeatures) refresh(reader sealevel.AccountReader, schedule *s
 	if err != nil {
 		return err
 	}
-	f.slots.Store(&shredFeatureSlots{fixedFECSet: fixedFECSet, correctProofSize: correctProofSize})
+	unexpectedDataComplete, err := firstShredFeatureSlot(reader, schedule, root, features.DiscardUnexpectedDataCompleteShreds)
+	if err != nil {
+		return err
+	}
+	f.slots.Store(&shredFeatureSlots{
+		fixedFECSet:            fixedFECSet,
+		correctProofSize:       correctProofSize,
+		unexpectedDataComplete: unexpectedDataComplete,
+	})
 	return nil
 }
 
@@ -59,11 +68,9 @@ func firstShredFeatureSlot(reader sealevel.AccountReader, schedule *sealevel.Sys
 	if account.Lamports == 0 || account.Owner != addresses.FeatureAddr {
 		return 0, nil
 	}
-	var activation features.FeatureAcct
-	if err := activation.UnmarshalWithDecoder(bin.NewBinDecoder(account.Data)); err != nil {
-		return 0, fmt.Errorf("decode %s at rooted slot %d: %w", gate.Name, root, err)
-	}
-	if activation.ActivatedAt == nil || *activation.ActivatedAt > root {
+	// As in the bank, an account that can't be read is an inactive feature.
+	activation, err := features.UnmarshalFeatureAcct(account.Data)
+	if err != nil || activation.ActivatedAt == nil || *activation.ActivatedAt > root {
 		return 0, nil
 	}
 	// Like Agave's shred filter, enforce the gate starting in the epoch after

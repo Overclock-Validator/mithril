@@ -56,7 +56,10 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 			continue
 		}
 
-		featureAcct := features.UnmarshalFeatureAcct(acct.Data)
+		featureAcct, err := features.UnmarshalFeatureAcct(acct.Data)
+		if err != nil {
+			continue
+		}
 
 		// feature already activated. set it as activated on new features object.
 		if featureAcct.ActivatedAt != nil && slot >= *featureAcct.ActivatedAt {
@@ -77,7 +80,8 @@ func scanAndEnableFeatures(acctsDb *accountsdb.AccountsDb, replayCtx *ReplayCtx,
 
 			// The AccountsDB may retain this account in its parent-state cache.
 			activatedAcct := *acct
-			activatedAcct.Data = newFeatureAcctBytes
+			activatedAcct.Data = slices.Clone(acct.Data)
+			copy(activatedAcct.Data, newFeatureAcctBytes)
 			modifiedAccts = append(modifiedAccts, &activatedAcct)
 			f.EnableFeature(featureGate, slot)
 
@@ -160,6 +164,8 @@ func applyRentFeatureActivations(acctsDb *accountsdb.AccountsDb, replayCtx *Repl
 		{features.SetLamportsPerByteTo2575, 2575},
 		{features.SetLamportsPerByteTo1322, 1322},
 		{features.SetLamportsPerByteTo696, 696},
+		// SIMD-0438, the way back to the old rent, overrides every reduction.
+		{features.SetLamportsPerByteTo6960, 6960},
 	}
 	var activatedRates []uint64
 	for _, step := range steps {

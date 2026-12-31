@@ -62,7 +62,8 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	require.Equal(t, address, writes[0].Key)
 	require.Equal(t, a.FeatureAddr, writes[0].Owner)
 	require.Equal(t, pending.Lamports, writes[0].Lamports)
-	state := features.UnmarshalFeatureAcct(writes[0].Data)
+	state, err := features.UnmarshalFeatureAcct(writes[0].Data)
+	require.NoError(t, err)
 	require.NotNil(t, state.ActivatedAt)
 	require.Equal(t, slot, *state.ActivatedAt)
 
@@ -73,10 +74,67 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 	require.Empty(t, parents)
 }
 
+// Agave reads a feature account only if the feature program owns it, it holds
+// at least nine bytes, and its first byte is 0 or 1. Any other account leaves
+// the feature inactive, even at an epoch boundary.
+func TestInvalidFeatureAccountStaysInactive(t *testing.T) {
+	const slot = uint64(479520000)
+	gate := features.DisableSbpfV0V1V2Deployment
+	pending := make([]byte, 9)
+	for _, test := range []struct {
+		name  string
+		owner solana.PublicKey
+		data  []byte
+	}{
+		{"no data", a.FeatureAddr, nil},
+		{"one byte", a.FeatureAddr, pending[:1]},
+		{"one byte short", a.FeatureAddr, pending[:8]},
+		{"active but cut short", a.FeatureAddr, []byte{1, 0, 0, 0}},
+		{"bad option byte", a.FeatureAddr, []byte{2, 1, 0, 0, 0, 0, 0, 0, 0}},
+		{"wrong owner", a.SystemProgramAddr, pending},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := newFeatureTestDb(t)
+			seedDurableAccounts(t, db, []*accounts.Account{{Key: gate.Address, Owner: test.owner, Lamports: 1, Data: test.data}}, slot-1)
+			enabled, writes, parents := scanAndEnableFeatures(db, &ReplayCtx{}, slot, true)
+			require.False(t, enabled.IsActive(gate))
+			require.Empty(t, writes)
+			require.Empty(t, parents)
+		})
+	}
+}
+
+// Agave writes the activation slot into the account's own data, so an account
+// longer than nine bytes keeps its length and its other bytes.
+func TestFeatureActivationKeepsAccountLength(t *testing.T) {
+	const slot = uint64(0x0102)
+	gate := features.DisableSbpfV0V1V2Deployment
+	db := newFeatureTestDb(t)
+	data := []byte{0, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7}
+	seedDurableAccounts(t, db, []*accounts.Account{{Key: gate.Address, Owner: a.FeatureAddr, Lamports: 1, Data: data}}, slot-1)
+	enabled, writes, parents := scanAndEnableFeatures(db, &ReplayCtx{}, slot, true)
+	require.True(t, enabled.IsActive(gate))
+	require.Len(t, writes, 1)
+	require.Equal(t, []byte{1, 2, 1, 0, 0, 0, 0, 0, 0, 7, 7}, writes[0].Data)
+	require.Equal(t, data, parents[0].Data)
+}
+
+func newFeatureTestDb(t *testing.T) *accountsdb.AccountsDb {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "accounts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "largest_file_id"), make([]byte, 8), 0o644))
+	db, err := accountsdb.OpenDb(dir)
+	require.NoError(t, err)
+	t.Cleanup(db.CloseDb)
+	db.InitCaches()
+	return db
+}
+
 func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 	const slot = uint64(479520000)
 	const capitalization = uint64(1_000_000_000)
-	for _, test := range []struct {
+	type rentCase struct {
 		name         string
 		parentRate   uint64
 		parentFunds  uint64
@@ -84,7 +142,8 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 		pending      []features.FeatureGate
 		wantRate     uint64
 		wantFunds    uint64
-	}{
+	}
+	tests := []rentCase{
 		{
 			name: "mainnet step three", parentRate: 5080, parentFunds: 1009200,
 			previousGate: features.SetLamportsPerByteTo5080,
@@ -104,7 +163,40 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			pending:      []features.FeatureGate{features.SetLamportsPerByteTo1322},
 			wantRate:     1322, wantFunds: 191690,
 		},
+		{
+			name: "restore the old rent", parentRate: 2575, parentFunds: 1009200,
+			previousGate: features.SetLamportsPerByteTo2575,
+			pending:      []features.FeatureGate{features.SetLamportsPerByteTo6960},
+			wantRate:     6960, wantFunds: 1009200,
+		},
+		{
+			name: "restore overrides a reduction", parentRate: 5080, parentFunds: 736600,
+			previousGate: features.SetLamportsPerByteTo5080,
+			pending: []features.FeatureGate{
+				features.SetLamportsPerByteTo6960, features.SetLamportsPerByteTo696,
+			},
+			wantRate: 6960, wantFunds: 1009200,
+		},
+	}
+	// Each gate on its own, with the Rent account funded for the new rate.
+	for _, step := range []struct {
+		gate features.FeatureGate
+		rate uint64
+	}{
+		{features.SetLamportsPerByteTo6333, 6333},
+		{features.SetLamportsPerByteTo5080, 5080},
+		{features.SetLamportsPerByteTo2575, 2575},
+		{features.SetLamportsPerByteTo1322, 1322},
+		{features.SetLamportsPerByteTo696, 696},
+		{features.SetLamportsPerByteTo6960, 6960},
 	} {
+		tests = append(tests, rentCase{
+			name: "only " + step.gate.Name, parentRate: 3480, parentFunds: 1,
+			pending:  []features.FeatureGate{step.gate},
+			wantRate: step.rate, wantFunds: step.rate * (128 + 17),
+		})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			oldRent := sealevel.SysvarCache.Rent
 			t.Cleanup(func() { sealevel.SysvarCache.Rent = oldRent })
@@ -172,6 +264,9 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			childRent, ok := child.Rent()
 			require.True(t, ok)
 			require.Equal(t, rent, childRent)
+			for _, size := range []uint64{0, 200, 4096} {
+				require.Equal(t, (size+128)*test.wantRate, childRent.MinimumBalance(size))
+			}
 			parentRent, ok := parent.Rent()
 			require.True(t, ok)
 			require.Equal(t, test.parentRate, parentRent.LamportsPerUint8Year)

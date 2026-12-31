@@ -3,31 +3,40 @@ package sealevel
 import (
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 )
 
+// errAborted has the text Agave gives SyscallError::Abort.
+var errAborted = errors.New("SBF program panicked")
+
+// SyscallAbortImpl is the implementation for the abort syscall. As in Agave,
+// it charges nothing of its own.
 func SyscallAbortImpl(_ sbpf.VM) (uint64, error) {
-	err := errors.New("aborted")
-	return syscallErr(err)
+	return syscallErr(errAborted)
 }
 
 var SyscallAbort = sbpf.SyscallFunc0(SyscallAbortImpl)
 
 // SyscallPanicImpl is the implementation for the panic (sol_panic_) syscall.
-// The Labs client implementation does CU accounting, checks for NULL
-// termination, validates the utf8 string, etc, but we don't actually
-// need to do this because this syscall returns an error and aborts the
-// transaction either way, and the exact error returned does not matter for
-// consensus.
+// The transaction fails whatever happens here, but the compute units it used
+// are reported and count toward block cost limits. Like Agave, charge one unit
+// for each byte of the file name before reading it.
 func SyscallPanicImpl(vm sbpf.VM, fileNameAddr, len, line, column uint64) (uint64, error) {
-	filenameData, err := vm.Translate(fileNameAddr, len, false)
+	if err := executionCtx(vm).ComputeMeter.Consume(len); err != nil {
+		return syscallCuErr()
+	}
+
+	fileName, err := vm.Translate(fileNameAddr, len, false)
 	if err != nil {
 		return syscallErr(err)
 	}
+	if !utf8.Valid(fileName) {
+		return syscallErr(SyscallErrInvalidString)
+	}
 
-	err = fmt.Errorf("SBF program Panicked in %s at %d:%d", string(filenameData), line, column)
-	return syscallErr(err)
+	return syscallErr(fmt.Errorf("SBF program Panicked in %s at %d:%d", fileName, line, column))
 }
 
 var SyscallPanic = sbpf.SyscallFunc4(SyscallPanicImpl)

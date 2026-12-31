@@ -244,7 +244,7 @@ func TestVoteWithdrawReservesDelegatorRewards(t *testing.T) {
 	}
 }
 
-// Keep the gate keyed by the deployed address, not the former placeholder.
+// Keep the gate keyed by the address Agave watches, not a former placeholder.
 func TestVoteRewardsFeatureAddress(t *testing.T) {
-	require.Equal(t, solana.MustPublicKeyFromBase58("7MYx95UBiJufqnumyN7HfskJ9vKdcGMmhreVguqrE97K"), solana.PublicKey(features.BlockRevenueSharing.Address))
+	require.Equal(t, solana.MustPublicKeyFromBase58("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX"), solana.PublicKey(features.BlockRevenueSharing.Address))
 }

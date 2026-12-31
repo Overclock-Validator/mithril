@@ -64,9 +64,6 @@ var directStateReads = map[string]string{
 	"sealevel/execution_ctx.go ParentAccountReadOnly getAccountFromAccountsDbReadOnly":               "1 parent",
 	"sealevel/execution_ctx.go getAccountFromAccountsDbReadOnly getProgramAccountSource":             "1 parent",
 	"sealevel/execution_ctx.go getProgramAccountSource GetAccountFromAccountsDb":                     "1 parent",
-	"sealevel/loader_v4.go LoaderV4Execute GetAccountFromAccountsDb":                                 "1 parent",
-	"sealevel/loader_v4.go LoaderV4ProcessDeploy AccountsDb.AddProgramToCache":                       "1 publish",
-	"sealevel/loader_v4.go LoaderV4ProcessRetract AccountsDb.RemoveProgramFromCache":                 "1 publish",
 	"sealevel/vote_migration.go voteAlpenglowMigrationSucceeded GetParentAccount":                    "1 parent",
 }
 
