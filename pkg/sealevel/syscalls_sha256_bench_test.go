@@ -8,11 +8,13 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/cu"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/stretchr/testify/require"
+	"math"
 	"math/rand"
 	"testing"
 )
 
-// Frozen syscall implementation from bd17683a; keep independent for differential tests.
+// Frozen syscall implementation from bd17683a, plus the length limit that Agave puts on a
+// slice; keep independent for differential tests.
 func sha256BaselineReference(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint64, error) {
 	if valsLen > cu.CUSha256MaxSlices {
 		return syscallErr(SyscallErrTooManySlices)
@@ -53,6 +55,9 @@ func sha256BaselineReference(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) 
 				return syscallErr(err)
 			}
 
+			if vec.Len > math.MaxInt64 {
+				return syscallErr(SyscallErrInvalidLength)
+			}
 			data, err = vm.Translate(vec.Addr, vec.Len, false)
 			if err != nil {
 				return syscallErr(err)

@@ -2,7 +2,6 @@ package sealevel
 
 import (
 	"encoding/binary"
-	"errors"
 
 	"github.com/Overclock-Validator/mithril/pkg/cu"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
@@ -13,17 +12,13 @@ const MaxSeeds = 16
 const MaxSeedLen = 32
 
 func translateAndValidateSeedsInto(vm sbpf.VM, seedsAddr, seedsLen uint64, buf *[MaxSeeds][]byte) ([][]byte, error) {
-	if seedsLen > MaxSeeds {
-		return nil, SyscallErrMaxSeedLengthExceeded
-	}
-
-	if syscallAddressRequiresAlignment(executionCtx(vm), seedsAddr, 8) {
-		return nil, errors.New("SyscallError::UnalignedPointer")
-	}
-
-	seedsData, err := vm.Translate(seedsAddr, seedsLen*16, false)
+	// As in Agave, the list has to be mapped before its length is checked.
+	seedsData, err := translateSlice(vm, seedsAddr, seedsLen, 16, 8, false)
 	if err != nil {
 		return nil, err
+	}
+	if seedsLen > MaxSeeds {
+		return nil, SyscallErrMaxSeedLengthExceeded
 	}
 
 	seedsRet := buf[:0]
@@ -116,19 +111,13 @@ func SyscallTryFindProgramAddressImpl(vm sbpf.VM, seedsAddr, seedsLen, programId
 		return syscallCuErr()
 	}
 	if found {
-		bumpSeedOut, err := vm.Translate(bumpSeedAddr, 1, true)
+		var out [2][]byte
+		err = translateOutputs(vm, []vmRange{{bumpSeedAddr, 1, 1}, {addressAddr, 32, 1}}, out[:])
 		if err != nil {
 			return syscallErr(err)
 		}
-		addressOut, err := vm.Translate(addressAddr, 32, true)
-		if err != nil {
-			return syscallErr(err)
-		}
-		if !isNonOverlapping(bumpSeedAddr, 1, addressAddr, 32) {
-			return syscallErr(SyscallErrCopyOverlapping)
-		}
-		bumpSeedOut[0] = bumpSeed
-		copy(addressOut, newAddress[:])
+		out[0][0] = bumpSeed
+		copy(out[1], newAddress[:])
 		return syscallSuccess(0)
 	}
 

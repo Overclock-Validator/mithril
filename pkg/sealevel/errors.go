@@ -157,6 +157,7 @@ var (
 	SyscallErrMaxInstructionAccountInfosExceeded = errors.New("SyscallErrMaxInstructionAccountInfosExceeded")
 	SyscallErrTooManyAccounts                    = errors.New("SyscallErrTooManyAccounts")
 	SyscallErrInvalidPointer                     = errors.New("SyscallError::InvalidPointer")
+	SyscallErrUnalignedPointer                   = errors.New("SyscallError::UnalignedPointer")
 )
 
 // transaction errors
