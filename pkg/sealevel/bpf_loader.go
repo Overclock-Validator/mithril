@@ -1612,7 +1612,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 	// Agave depletes the remaining transaction compute budget when the VM
 	// itself fails, including an access violation. A syscall error already
 	// accounts for its own compute use and must keep the remaining balance.
-	if runErr != nil && !errors.Is(runErr, sbpf.ErrCancelled) {
+	if runErr != nil && !errors.Is(runErr, sbpf.ErrCancelled) && execCtx.Features.IsActive(features.DepleteCuMeterOnVmFailure) {
 		var syscallErr sbpf.ExcSyscallError
 		if !errors.As(runErr, &syscallErr) {
 			_ = execCtx.ComputeMeter.Consume(execCtx.ComputeMeter.Remaining())

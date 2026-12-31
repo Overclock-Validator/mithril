@@ -3,6 +3,7 @@ package sealevel
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"testing"
 
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
@@ -151,17 +152,26 @@ func TestAgaveSBFAccountDataWritePermissions(t *testing.T) {
 func TestAgaveSBFAccountAccessViolationDepletesComputeMeter(t *testing.T) {
 	program := agaveSBFProgram(t, agaveSBFSlot(sbpf.OpStb, 1, 0, 96, 0xa5))
 	for _, mapping := range agaveSBFMappings[1:] {
-		t.Run(mapping.name, func(t *testing.T) {
-			ctx := agaveSBFContext(t, mapping, []byte{0})
-			ctx.ComputeMeter = cu.NewComputeMeter(10_000)
-			instr, err := ctx.TransactionContext.CurrentInstructionCtx()
-			require.NoError(t, err)
-			instr.InstructionAccounts[0].IsWritable = false
-			err = executeLoadedProgram(ctx, program, executionSyscalls(ctx))
-			require.ErrorIs(t, err, InstrErrReadonlyDataModified)
-			require.Zero(t, ctx.ComputeMeter.Remaining())
-			require.Equal(t, []byte{0}, ctx.TransactionContext.Accounts.Accounts[1].Data)
-		})
+		for _, deplete := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deplete=%t", mapping.name, deplete), func(t *testing.T) {
+				ctx := agaveSBFContext(t, mapping, []byte{0})
+				ctx.ComputeMeter = cu.NewComputeMeter(10_000)
+				if deplete {
+					ctx.Features.EnableFeature(features.DepleteCuMeterOnVmFailure, 0)
+				}
+				instr, err := ctx.TransactionContext.CurrentInstructionCtx()
+				require.NoError(t, err)
+				instr.InstructionAccounts[0].IsWritable = false
+				err = executeLoadedProgram(ctx, program, executionSyscalls(ctx))
+				require.ErrorIs(t, err, InstrErrReadonlyDataModified)
+				if deplete {
+					require.Zero(t, ctx.ComputeMeter.Remaining())
+				} else {
+					require.Equal(t, uint64(10_000-1), ctx.ComputeMeter.Remaining())
+				}
+				require.Equal(t, []byte{0}, ctx.TransactionContext.Accounts.Accounts[1].Data)
+			})
+		}
 	}
 }
 

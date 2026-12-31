@@ -49,6 +49,7 @@ var EnableGetEpochStakeSyscall = newGate("EnableGetEpochStakeSyscall", "FKe75t4L
 var ReserveMinimalCUsForBuiltinInstructions = newGate("ReserveMinimalCUsForBuiltinInstructions", "C9oAhLxDBm3ssWtJx1yBGzPY55r2rArHmN1pbQn6HogH")
 var RelaxIntraBatchAccountLocks = newGate("RelaxIntraBatchAccountLocks", "4WeHX6QoXCCwqbSFgi6dxnB6QsPo6YApaNTH7P4MLQ99")
 var MaskOutRentEpochInVmSerialization = newGate("MaskOutRentEpochInVmSerialization", "RENtePQcDLrAbxAsP3k8dwVcnNYQ466hi2uKvALjnXx")
+var DepleteCuMeterOnVmFailure = newGate("DepleteCuMeterOnVmFailure", "B7H2caeia4ZFcpE3QcgMqbiWiBtWrdBRBSJ1DY6Ktxbq")
 var RemoveAccountsExecutableFlagChecks = newGate("RemoveAccountsExecutableFlagchecks", "FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM")
 var AccountsLtHash = newGate("AccountsLtHash", "LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq")
 var RemoveAccountsDeltaHash = newGate("RemoveAccountsDeltaHash", "LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz")
@@ -135,6 +136,7 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	AddNewReservedAccountKeys, EnableSecp256r1Precompile, FixAltBn128MultiplicationInputLength, EnableTowerSyncIx, SkipRentRewrites,
 	FullInflationVote, FullInflationEnable, FullInflationDevnetAndTestnet, PicoInflation, DisableAccountLoaderSpecialCase, EnableGetEpochStakeSyscall,
 	ReserveMinimalCUsForBuiltinInstructions, RelaxIntraBatchAccountLocks, MaskOutRentEpochInVmSerialization, RemoveAccountsExecutableFlagChecks,
+	DepleteCuMeterOnVmFailure,
 	AccountsLtHash, RemoveAccountsDeltaHash, EnableSbpfV1DeploymentAndExecution, EnableSbpfV2DeploymentAndExecution,
 	EnableSbpfV3DeploymentAndExecution, DisableSbpfV0V1V2Deployment, DisableSbpfV0Execution, ReenableSbpfV0Execution, FormalizeLoadedTransactionDataSize,
 	EnableTxV1, DefineLtdsFeeOnlySemantics, RelaxPostExecMinBalanceCheck, RelaxFeePayerConstraint, RaiseBlockLimitsTo100m, Alpenglow, AlpenglowDevContext,

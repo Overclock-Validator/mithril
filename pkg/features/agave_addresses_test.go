@@ -62,6 +62,7 @@ var agaveGates = []pinnedGate{
 	{ReserveMinimalCUsForBuiltinInstructions, "reserve_minimal_cus_for_builtin_instructions", "C9oAhLxDBm3ssWtJx1yBGzPY55r2rArHmN1pbQn6HogH"},
 	{RelaxIntraBatchAccountLocks, "relax_intrabatch_account_locks", "4WeHX6QoXCCwqbSFgi6dxnB6QsPo6YApaNTH7P4MLQ99"},
 	{MaskOutRentEpochInVmSerialization, "mask_out_rent_epoch_in_vm_serialization", "RENtePQcDLrAbxAsP3k8dwVcnNYQ466hi2uKvALjnXx"},
+	{DepleteCuMeterOnVmFailure, "deplete_cu_meter_on_vm_failure", "B7H2caeia4ZFcpE3QcgMqbiWiBtWrdBRBSJ1DY6Ktxbq"},
 	{RemoveAccountsExecutableFlagChecks, "remove_accounts_executable_flag_checks", "FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM"},
 	{AccountsLtHash, "accounts_lt_hash", "LTHasHQX6661DaDD4S6A2TFi6QBuiwXKv66fB1obfHq"},
 	{RemoveAccountsDeltaHash, "remove_accounts_delta_hash", "LTdLt9Ycbyoipz5fLysCi1NnDnASsZfmJLJXts5ZxZz"},
