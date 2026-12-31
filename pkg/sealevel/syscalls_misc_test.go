@@ -36,6 +36,8 @@ func TestSyscallPanicChargesFileName(t *testing.T) {
 		{"one short", 61, 0, 62, is(InstrErrComputationalBudgetExceeded), 0},
 		{"empty name", 10, 0, 0, panicked("SBF program Panicked in  at 12:34"), 10},
 		{"invalid utf8", 1000, 100, 4, is(SyscallErrInvalidString), 996},
+		{"overlong utf8", 3, 104, 3, is(SyscallErrInvalidString), 0},
+		{"no budget, empty name", 0, 0, 0, panicked("SBF program Panicked in  at 12:34"), 0},
 		{"unreadable, charged", 1000, memSize - 4, 8, badAccess, 992},
 		{"unreadable, one short", 7, memSize - 4, 8, is(InstrErrComputationalBudgetExceeded), 0},
 	} {
@@ -44,6 +46,7 @@ func TestSyscallPanicChargesFileName(t *testing.T) {
 			vm.ctx.ComputeMeter = cu.NewComputeMeter(tc.budget)
 			copy(vm.mem, name)
 			vm.mem[101] = 0xff
+			copy(vm.mem[104:], "\xe0\x80\x80")
 			_, err := SyscallPanicImpl(vm, tc.addr, tc.len, 12, 34)
 			tc.check(t, err)
 			require.Equal(t, tc.remaining, vm.ComputeMeter().Remaining())
