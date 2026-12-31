@@ -76,7 +76,7 @@ func testFeatureActivatesInBoundaryBank(t *testing.T, gate features.FeatureGate,
 func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 	const slot = uint64(479520000)
 	const capitalization = uint64(1_000_000_000)
-	for _, test := range []struct {
+	type rentCase struct {
 		name         string
 		parentRate   uint64
 		parentFunds  uint64
@@ -84,7 +84,8 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 		pending      []features.FeatureGate
 		wantRate     uint64
 		wantFunds    uint64
-	}{
+	}
+	tests := []rentCase{
 		{
 			name: "mainnet step three", parentRate: 5080, parentFunds: 1009200,
 			previousGate: features.SetLamportsPerByteTo5080,
@@ -104,7 +105,40 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			pending:      []features.FeatureGate{features.SetLamportsPerByteTo1322},
 			wantRate:     1322, wantFunds: 191690,
 		},
+		{
+			name: "restore the old rent", parentRate: 2575, parentFunds: 1009200,
+			previousGate: features.SetLamportsPerByteTo2575,
+			pending:      []features.FeatureGate{features.SetLamportsPerByteTo6960},
+			wantRate:     6960, wantFunds: 1009200,
+		},
+		{
+			name: "restore overrides a reduction", parentRate: 5080, parentFunds: 736600,
+			previousGate: features.SetLamportsPerByteTo5080,
+			pending: []features.FeatureGate{
+				features.SetLamportsPerByteTo6960, features.SetLamportsPerByteTo696,
+			},
+			wantRate: 6960, wantFunds: 1009200,
+		},
+	}
+	// Each gate on its own, with the Rent account funded for the new rate.
+	for _, step := range []struct {
+		gate features.FeatureGate
+		rate uint64
+	}{
+		{features.SetLamportsPerByteTo6333, 6333},
+		{features.SetLamportsPerByteTo5080, 5080},
+		{features.SetLamportsPerByteTo2575, 2575},
+		{features.SetLamportsPerByteTo1322, 1322},
+		{features.SetLamportsPerByteTo696, 696},
+		{features.SetLamportsPerByteTo6960, 6960},
 	} {
+		tests = append(tests, rentCase{
+			name: "only " + step.gate.Name, parentRate: 3480, parentFunds: 1,
+			pending:  []features.FeatureGate{step.gate},
+			wantRate: step.rate, wantFunds: step.rate * (128 + 17),
+		})
+	}
+	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			oldRent := sealevel.SysvarCache.Rent
 			t.Cleanup(func() { sealevel.SysvarCache.Rent = oldRent })
@@ -172,6 +206,9 @@ func TestRentReductionActivatesInBoundaryBank(t *testing.T) {
 			childRent, ok := child.Rent()
 			require.True(t, ok)
 			require.Equal(t, rent, childRent)
+			for _, size := range []uint64{0, 200, 4096} {
+				require.Equal(t, (size+128)*test.wantRate, childRent.MinimumBalance(size))
+			}
 			parentRent, ok := parent.Rent()
 			require.True(t, ok)
 			require.Equal(t, test.parentRate, parentRent.LamportsPerUint8Year)

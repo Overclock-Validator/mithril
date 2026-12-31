@@ -93,6 +93,7 @@ var agaveGates = []pinnedGate{
 	{SetLamportsPerByteTo2575, "set_lamports_per_byte_to_2575", "rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D"},
 	{SetLamportsPerByteTo1322, "set_lamports_per_byte_to_1322", "4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6"},
 	{SetLamportsPerByteTo696, "set_lamports_per_byte_to_696", "4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME"},
+	{SetLamportsPerByteTo6960, "set_lamports_per_byte_to_6960", "FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM"},
 	{ProvideInstructionDataOffsetInVmR2, "provide_instruction_data_offset_in_vm_r2", "5xXZc66h4UdB6Yq7FzdBxBiRAFMMScMLwHxk2QZDaNZL"},
 	{SyscallParameterAddressRestrictions, "syscall_parameter_address_restrictions", "EDGMC5kxFxGk4ixsNkGt8bW7QL5hDMXnbwaZvYMwNfzF"},
 	{VirtualAddressSpaceAdjustments, "virtual_address_space_adjustments", "7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz"},

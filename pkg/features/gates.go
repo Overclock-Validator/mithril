@@ -87,6 +87,7 @@ var SetLamportsPerByteTo5080 = newGate("SetLamportsPerByteTo5080", "61BtM7BkDEE8
 var SetLamportsPerByteTo2575 = newGate("SetLamportsPerByteTo2575", "rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D")
 var SetLamportsPerByteTo1322 = newGate("SetLamportsPerByteTo1322", "4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6")
 var SetLamportsPerByteTo696 = newGate("SetLamportsPerByteTo696", "4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME")
+var SetLamportsPerByteTo6960 = newGate("SetLamportsPerByteTo6960", "FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM")
 var ProvideInstructionDataOffsetInVmR2 = newGate("ProvideInstructionDataOffsetInVmR2", "5xXZc66h4UdB6Yq7FzdBxBiRAFMMScMLwHxk2QZDaNZL")
 var SyscallParameterAddressRestrictions = newGate("SyscallParameterAddressRestrictions", "EDGMC5kxFxGk4ixsNkGt8bW7QL5hDMXnbwaZvYMwNfzF")
 var VirtualAddressSpaceAdjustments = newGate("VirtualAddressSpaceAdjustments", "7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz")
@@ -140,6 +141,7 @@ var AllFeatureGates = []FeatureGate{StopTruncatingStringsInSyscalls, EnableParti
 	ValidatorAdmissionTicket, ReduceSlotTimeTo350ms, ReduceSlotTimeTo300ms, ReduceSlotTimeTo250ms, ReduceSlotTimeTo200ms, IncreaseCpiAccountInfoLimit,
 	StaticInstructionLimit, PoseidonEnforcePadding, FixAltBn128PairingLengthCheck, DeprecateRentExemptionThreshold,
 	SetLamportsPerByteTo6333, SetLamportsPerByteTo5080, SetLamportsPerByteTo2575, SetLamportsPerByteTo1322, SetLamportsPerByteTo696,
+	SetLamportsPerByteTo6960,
 	ProvideInstructionDataOffsetInVmR2, SyscallParameterAddressRestrictions, VirtualAddressSpaceAdjustments, AccountDataDirectMapping,
 	DirectAccountPointersInProgramInput,
 	VoteStateV4, BlsPubkeyManagementInVoteAccount, CommissionRateInBasisPoints, CustomCommissionCollector, BlockRevenueSharing, VoteAccountInitializeV2,
