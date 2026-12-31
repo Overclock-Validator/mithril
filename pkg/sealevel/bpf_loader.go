@@ -1981,6 +1981,10 @@ func BpfLoaderProgramExecute(execCtx *ExecutionCtx) error {
 			}
 		}
 
+		if programDataAcct.Owner != a.BpfLoaderUpgradeableAddr {
+			return InstrErrUnsupportedProgramId
+		}
+
 		start = time.Now()
 		pdata := programDataAcct.Data
 		var programDataSlot uint64

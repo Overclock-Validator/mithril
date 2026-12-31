@@ -132,6 +132,23 @@ func TestReadOnlyProgramLoading(t *testing.T) {
 	}
 }
 
+func TestProgramDataNeedsLoaderAsOwner(t *testing.T) {
+	w := expandedProgramWorkloads(t)[0]
+	_, data := upgradeableReadFixture(t, w)
+	source := &programReadSource{}
+	source.account.Store(data)
+	run := upgradeableReadRunner(t, w, false, source, nil)
+	_, err := run()
+	require.NoError(t, err)
+
+	// The program is cached by now, but its data belongs to someone else.
+	other := data.Clone()
+	other.Owner = solana.PublicKey{0xee}
+	source.account.Store(other)
+	_, err = run()
+	require.ErrorIs(t, err, InstrErrUnsupportedProgramId)
+}
+
 func TestReadOnlyProgramWarmCacheRevalidatesSource(t *testing.T) {
 	w := expandedProgramWorkloads(t)[0]
 	for _, kind := range []string{"same-slot-fork", "current-slot-deployment", "closed", "missing"} {
