@@ -4,27 +4,23 @@
 
 Always use `Ctrl+C` to stop Mithril cleanly rather than killing the terminal or closing the SSH session. This allows Mithril to flush data and exit gracefully, preventing data corruption and ensuring file handles are properly released.
 
-## Zombie Processes and Phantom Disk Usage
+## Startup reports another Mithril process
 
-If Mithril processes are terminated abruptly (e.g., by closing SSH or killing the terminal), they may become zombie processes that hold deleted files open. This can cause "phantom" disk usage where `df` shows the disk as full but `du` shows less data than expected.
+A live `mithril run` checks visible processes named `mithril` without
+signaling them. It allows a recognized monitor (such as `mithril mcp`) and
+ignores a confirmed exit. It refuses to start if it finds another `run` or
+cannot identify a candidate. Check the reported PID, its owner, and its
+service. Stop only a confirmed competing node using its service manager or
+`Ctrl+C`, then retry. If the candidate is unreadable, check the service's
+process visibility; do not terminate it based on its name alone.
 
-**Symptoms:**
-- `df -h` shows disk at 100% usage
-- `du -sh /path/to/data` shows significantly less data than expected
-- SIGBUS errors during AccountsDB flush operations
+## Disk usage differs between df and du
 
-**Prevention:**
-- Mithril automatically detects and kills existing mithril processes at startup
-- Always use `Ctrl+C` to stop Mithril cleanly
-
-**Recovery:**
-1. Check for zombie mithril processes: `ps aux | grep mithril`
-2. Kill any stopped/zombie processes: `pkill -9 -f mithril`
-3. Unmount and remount the affected disk to release file handles:
-   ```bash
-   sudo umount -l /mnt/mithril-accounts
-   sudo mount /dev/nvme1n1p1 /mnt/mithril-accounts
-   ```
+A running process can hold a deleted file open: `df` still counts its blocks
+but `du` no longer sees the file. On Linux, `lsof +L1` lists open, unlinked
+files visible to your account. Check the filesystem and the owning process
+before arranging a graceful close. A zombie is already exited and has no
+open files; its parent must reap it, not signal it.
 
 ## Slow Snapshot Downloads
 

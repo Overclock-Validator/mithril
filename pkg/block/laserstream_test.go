@@ -332,6 +332,7 @@ func TestFromLaserStreamConvertsValidBlock(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, uint64(42), got.Slot)
 	require.Equal(t, int64(123), got.UnixTimestamp)
+	require.NotNil(t, got.Rewards, "the source reported an empty rewards list")
 	require.Len(t, got.Transactions, 1)
 	require.Len(t, got.TxMetas, 1)
 }

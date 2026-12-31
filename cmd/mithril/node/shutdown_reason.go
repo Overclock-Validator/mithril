@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Overclock-Validator/mithril/pkg/replay"
+	"github.com/Overclock-Validator/mithril/pkg/rpcclient"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 )
 
@@ -34,6 +35,6 @@ func replayShutdownReason(result *replay.ReplayResult) string {
 		return state.ShutdownReasonLeaderSchedule
 	default:
 		// In particular, "rooting stalled" is not a block-fetch failure.
-		return fmt.Sprintf("%s: %v", state.ShutdownReasonError, result.Error)
+		return fmt.Sprintf("%s: %s", state.ShutdownReasonError, rpcclient.SanitizeErrorForDisplay(result.Error))
 	}
 }
