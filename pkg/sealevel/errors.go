@@ -145,7 +145,6 @@ var (
 	SyscallErrInvalidString                      = errors.New("SyscallErrInvalidString")
 	SyscallErrMaxSeedLengthExceeded              = errors.New("SyscallErrMaxSeedLengthExceeded")
 	SyscallErrReturnDataTooLarge                 = errors.New("SyscallErrReturnDataTooLarge")
-	SyscallErrInvalidArgument                    = errors.New("SyscallErrInvalidArgument")
 	SyscallErrNotEnoughAccountKeys               = errors.New("SyscallErrNotEnoughAccountKeys")
 	SyscallErrTooManySigners                     = errors.New("SyscallErrTooManySigners")
 	SyscallErrTooManyBytesConsumed               = errors.New("SyscallErrTooManyBytesConsumed")

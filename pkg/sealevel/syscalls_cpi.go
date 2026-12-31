@@ -26,6 +26,7 @@ const (
 	AccountInfoByteSize        = 80
 
 	solAccountInfoCDataLenOffset    = 16
+	solRcRefCellValueOffset         = 24 // two reference counts and the borrow flag
 	solAccountInfoRustDataLenOffset = 32
 )
 
@@ -47,8 +48,31 @@ func checkInstructionSize(execCtx *ExecutionCtx, numAccounts uint64, dataLen uin
 	return nil
 }
 
+// consumeCpiInstructionCost charges for copying the instruction data and the
+// account metas. The metas cost 34 bytes each in both ABIs.
+func consumeCpiInstructionCost(execCtx *ExecutionCtx, numAccounts, dataLen uint64) error {
+	if !execCtx.Features.IsActive(features.LoosenCpiSizeRestriction) {
+		return nil
+	}
+	cost := dataLen / cu.CUCpiBytesPerUnit
+	if execCtx.Features.IsActive(features.IncreaseCpiAccountInfoLimit) {
+		metasCost := safemath.SaturatingMulU64(numAccounts, AccountMetaSize) / cu.CUCpiBytesPerUnit
+		cost = safemath.SaturatingAddU64(cost, metasCost)
+	}
+	if err := execCtx.ComputeMeter.Consume(cost); err != nil {
+		return InstrErrComputationalBudgetExceeded
+	}
+	return nil
+}
+
+// translateInstructionC follows Agave's translate_instruction_common. The
+// checks run in its order, because the first one that fails decides the error:
+// everything is mapped, then the sizes are checked, then the copy is paid for,
+// and only then the account metas are read.
 func translateInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
-	ixData, err := vm.Translate(addr, SolInstructionCStructSize, false)
+	execCtx := executionCtx(vm)
+
+	ixData, err := translateType(vm, addr, SolInstructionCStructSize, 8, false)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -56,78 +80,61 @@ func translateInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 	var ix SolInstructionC
 	ix.decode(ixData)
 
-	err = checkInstructionSize(executionCtx(vm), ix.AccountsLen, ix.DataLen)
-	if err != nil {
-		return Instruction{}, err
-	}
-
 	pkData, err := vm.Translate(ix.ProgramIdAddr, solana.PublicKeyLength, false)
 	if err != nil {
 		return Instruction{}, err
 	}
 	programId := solana.PublicKeyFromBytes(pkData)
 
-	accountMetasData, err := vm.Translate(ix.AccountsAddr, SolAccountMetaCSize*ix.AccountsLen, false)
+	accountMetasData, err := translateSlice(vm, ix.AccountsAddr, ix.AccountsLen, SolAccountMetaCSize, 8, false)
 	if err != nil {
 		return Instruction{}, err
 	}
 
-	accountMetas := make([]SolAccountMetaC, ix.AccountsLen)
-	for i := range accountMetas {
-		accountMetas[i].decode(accountMetasData[i*SolAccountMetaCSize:])
-	}
-
-	data, err := vm.Translate(ix.DataAddr, ix.DataLen, false)
+	data, err := translateSlice(vm, ix.DataAddr, ix.DataLen, 1, 1, false)
 	if err != nil {
 		return Instruction{}, err
 	}
 
-	execCtx := executionCtx(vm)
-	if execCtx.Features.IsActive(features.LoosenCpiSizeRestriction) {
-		totalCuTranslationCost := ix.DataLen / cu.CUCpiBytesPerUnit
-
-		if execCtx.Features.IsActive(features.IncreaseCpiAccountInfoLimit) {
-			acctMetaTranslationCost := safemath.SaturatingMulU64(ix.AccountsLen, AccountMetaSize) / cu.CUCpiBytesPerUnit
-			totalCuTranslationCost = safemath.SaturatingAddU64(totalCuTranslationCost, acctMetaTranslationCost)
-		}
-
-		err = execCtx.ComputeMeter.Consume(totalCuTranslationCost)
-		if err != nil {
-			return Instruction{}, err
-		}
+	err = checkInstructionSize(execCtx, ix.AccountsLen, ix.DataLen)
+	if err != nil {
+		return Instruction{}, err
 	}
 
-	accounts := make([]AccountMeta, 0, len(accountMetas))
-	for _, accountMeta := range accountMetas {
+	err = consumeCpiInstructionCost(execCtx, ix.AccountsLen, ix.DataLen)
+	if err != nil {
+		return Instruction{}, err
+	}
+
+	accounts := make([]AccountMeta, ix.AccountsLen)
+	for i := range accounts {
+		var accountMeta SolAccountMetaC
+		accountMeta.decode(accountMetasData[i*SolAccountMetaCSize:])
 		if accountMeta.IsSigner > 1 || accountMeta.IsWritable > 1 {
-			return Instruction{}, SyscallErrInvalidArgument
+			return Instruction{}, InstrErrInvalidArgument
 		}
 
 		pubkeyData, err := vm.Translate(accountMeta.PubkeyAddr, solana.PublicKeyLength, false)
 		if err != nil {
 			return Instruction{}, err
 		}
-		pubkey := solana.PublicKeyFromBytes(pubkeyData)
-
-		var isSigner bool
-		var isWritable bool
-		if accountMeta.IsSigner == 1 {
-			isSigner = true
+		accounts[i] = AccountMeta{
+			Pubkey:     solana.PublicKeyFromBytes(pubkeyData),
+			IsSigner:   accountMeta.IsSigner == 1,
+			IsWritable: accountMeta.IsWritable == 1,
 		}
-		if accountMeta.IsWritable == 1 {
-			isWritable = true
-		}
-
-		newAccountMeta := AccountMeta{Pubkey: pubkey, IsSigner: isSigner, IsWritable: isWritable}
-		accounts = append(accounts, newAccountMeta)
 	}
 
 	// The instruction trace must retain the data even if the caller reuses its buffer.
 	return Instruction{Accounts: accounts, Data: bytes.Clone(data), ProgramId: programId}, nil
 }
 
+// translateInstructionRust follows Agave's translate_instruction_rust, in the
+// same order as translateInstructionC.
 func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
-	ixData, err := vm.Translate(addr, SolInstructionRustStructSize, false)
+	execCtx := executionCtx(vm)
+
+	ixData, err := translateType(vm, addr, SolInstructionRustStructSize, 8, false)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -135,12 +142,22 @@ func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 	var ix SolInstructionRust
 	ix.decode(ixData)
 
-	err = checkInstructionSize(executionCtx(vm), ix.Accounts.Len, ix.Data.Len)
+	accountMetasData, err := translateSlice(vm, ix.Accounts.Addr, ix.Accounts.Len, AccountMetaSize, 1, false)
 	if err != nil {
 		return Instruction{}, err
 	}
 
-	accountMetasData, err := vm.Translate(ix.Accounts.Addr, AccountMetaSize*ix.Accounts.Len, false)
+	data, err := translateSlice(vm, ix.Data.Addr, ix.Data.Len, 1, 1, false)
+	if err != nil {
+		return Instruction{}, err
+	}
+
+	err = checkInstructionSize(execCtx, ix.Accounts.Len, ix.Data.Len)
+	if err != nil {
+		return Instruction{}, err
+	}
+
+	err = consumeCpiInstructionCost(execCtx, ix.Accounts.Len, ix.Data.Len)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -152,71 +169,45 @@ func translateInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 		}
 	}
 
-	data, err := vm.Translate(ix.Data.Addr, ix.Data.Len, false)
-	if err != nil {
-		return Instruction{}, err
-	}
-
-	execCtx := executionCtx(vm)
-	if execCtx.Features.IsActive(features.LoosenCpiSizeRestriction) {
-		totalCuTranslationCost := ix.Data.Len / cu.CUCpiBytesPerUnit
-
-		if execCtx.Features.IsActive(features.IncreaseCpiAccountInfoLimit) {
-			acctMetaTranslationCost := safemath.SaturatingMulU64(ix.Accounts.Len, AccountMetaSize) / cu.CUCpiBytesPerUnit
-			totalCuTranslationCost = safemath.SaturatingAddU64(totalCuTranslationCost, acctMetaTranslationCost)
-		}
-
-		err = execCtx.ComputeMeter.Consume(totalCuTranslationCost)
-		if err != nil {
-			return Instruction{}, err
-		}
-	}
-
 	// The instruction trace must retain the data even if the caller reuses its buffer.
 	return Instruction{Accounts: accountMetas, Data: bytes.Clone(data), ProgramId: ix.Pubkey}, nil
 }
 
 func translateSigners(vm sbpf.VM, programId solana.PublicKey, signersSeedsAddr, signersSeedsLen uint64) ([]solana.PublicKey, error) {
-
 	if signersSeedsLen == 0 {
 		return nil, nil
 	}
 
-	if signersSeedsLen > MaxSigners {
-		return nil, SyscallErrTooManySigners
-	}
-
-	ssLen := safemath.SaturatingMulU64(signersSeedsLen, SolSignerSeedsCSize)
-	signerSeedsMem, err := vm.Translate(signersSeedsAddr, ssLen, false)
+	// As in Agave, a list has to be mapped before its length is checked.
+	signerSeedsMem, err := translateSlice(vm, signersSeedsAddr, signersSeedsLen, SolSignerSeedsCSize, 8, false)
 	if err != nil {
 		return nil, err
 	}
-
-	var signerSeedsBuf [MaxSigners]VectorDescrC
-	signerSeeds := signerSeedsBuf[:signersSeedsLen]
-	for count := uint64(0); count < signersSeedsLen; count++ {
-		signerSeeds[count].decode(signerSeedsMem[count*SolSignerSeedsCSize:])
+	if signersSeedsLen > MaxSigners {
+		return nil, SyscallErrTooManySigners
 	}
 
 	pdas := make([]solana.PublicKey, 0, signersSeedsLen)
 	var seedBytesBuf [MaxSeeds][]byte
 
-	for _, signerSeed := range signerSeeds {
-		if signerSeed.Len > MaxSeeds {
-			return nil, SyscallErrMaxSeedLengthExceeded
-		}
+	for count := uint64(0); count < signersSeedsLen; count++ {
+		var signerSeed VectorDescrC
+		signerSeed.decode(signerSeedsMem[count*SolSignerSeedsCSize:])
 
-		sz := safemath.SaturatingMulU64(signerSeed.Len, SolSignerSeedsCSize)
-		mem, err := vm.Translate(signerSeed.Addr, sz, false)
+		mem, err := translateSlice(vm, signerSeed.Addr, signerSeed.Len, SolSignerSeedsCSize, 8, false)
 		if err != nil {
 			return nil, err
+		}
+		if signerSeed.Len > MaxSeeds {
+			// An instruction error in Agave, so the caller sees it as such.
+			return nil, InstrErrMaxSeedLengthExceeded
 		}
 
 		seedBytes := seedBytesBuf[:0]
 		for i := uint64(0); i < signerSeed.Len; i++ {
 			var seed VectorDescrC
 			seed.decode(mem[i*SolSignerSeedsCSize:])
-			seedFragmentMem, err := vm.Translate(seed.Addr, seed.Len, false)
+			seedFragmentMem, err := translateSlice(vm, seed.Addr, seed.Len, 1, 1, false)
 			if err != nil {
 				return nil, err
 			}
@@ -251,11 +242,9 @@ func isBpfLoaderUpgradebleCloseInstr(data []byte) bool {
 }
 
 func isPrecompile(programId solana.PublicKey) bool {
-	if programId == a.Secp256kPrecompileAddr || programId == a.Ed25519PrecompileAddr {
-		return true
-	} else {
-		return false
-	}
+	return programId == a.Secp256kPrecompileAddr ||
+		programId == a.Ed25519PrecompileAddr ||
+		programId == a.Secp256r1PrecompileAddr
 }
 
 func checkAuthorizedProgram(execCtx *ExecutionCtx, programId solana.PublicKey, instructionData []byte) error {
@@ -381,6 +370,36 @@ func translateSerializedAccountData(vm sbpf.VM, execCtx *ExecutionCtx, addr, siz
 	return vm.Translate(addr, size, true)
 }
 
+// consumeCpiAccountDataEarly charges for an account's data at the point where
+// Agave did before syscall_parameter_address_restrictions: before the data is
+// mapped. With the restrictions, translateCallerAccountData charges afterwards.
+func consumeCpiAccountDataEarly(execCtx *ExecutionCtx, dataLen uint64) error {
+	if cpiAccountInfoValidationActive(execCtx) {
+		return nil
+	}
+	if err := execCtx.ComputeMeter.Consume(dataLen / cu.CUCpiBytesPerUnit); err != nil {
+		return InstrErrComputationalBudgetExceeded
+	}
+	return nil
+}
+
+func translateCallerAccountData(vm sbpf.VM, execCtx *ExecutionCtx, addr, dataLen, originalDataLen uint64, isLoaderDeprecated bool) ([]byte, error) {
+	err := checkCpiDataLength(execCtx, dataLen, originalDataLen, isLoaderDeprecated)
+	if err != nil {
+		return nil, err
+	}
+	data, err := translateSerializedAccountData(vm, execCtx, addr, dataLen)
+	if err != nil {
+		return nil, err
+	}
+	if cpiAccountInfoValidationActive(execCtx) {
+		if err := execCtx.ComputeMeter.Consume(dataLen / cu.CUCpiBytesPerUnit); err != nil {
+			return nil, InstrErrComputationalBudgetExceeded
+		}
+	}
+	return data, nil
+}
+
 func translateAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64) ([]SolAccountInfoC, []solana.PublicKey, error) {
 	return translateAccountInfosCInto(vm, accountInfosAddr, accountInfosLen, nil, nil)
 }
@@ -392,12 +411,17 @@ func translateAccountInfosCInto(vm sbpf.VM, accountInfosAddr, accountInfosLen ui
 		return nil, nil, SyscallErrInvalidPointer
 	}
 
-	accountInfosData, err := vm.Translate(accountInfosAddr, size, false)
+	accountInfosData, err := translateSlice(vm, accountInfosAddr, accountInfosLen, SolAccountInfoCSize, 8, false)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Translate returned exactly accountInfosLen complete records.
+	err = checkAccountInfos(execCtx, accountInfosLen)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// translateSlice returned exactly accountInfosLen complete records.
 	var accountInfos []SolAccountInfoC
 	if cap(infosBuf) > 0 && uint64(cap(infosBuf)) >= accountInfosLen {
 		accountInfos = infosBuf[:accountInfosLen]
@@ -408,16 +432,11 @@ func translateAccountInfosCInto(vm sbpf.VM, accountInfosAddr, accountInfosLen ui
 		accountInfos[i].decode(accountInfosData[i*SolAccountInfoCSize:])
 	}
 
-	err = checkAccountInfos(execCtx, uint64(len(accountInfos)))
-	if err != nil {
-		return nil, nil, err
-	}
-
 	if execCtx.Features.IsActive(features.IncreaseCpiAccountInfoLimit) {
 		acctInfosBytes := safemath.SaturatingMulU64(uint64(len(accountInfos)), AccountInfoByteSize)
 		err = execCtx.ComputeMeter.Consume(acctInfosBytes / cu.CUCpiBytesPerUnit)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, InstrErrComputationalBudgetExceeded
 		}
 	}
 
@@ -449,12 +468,17 @@ func translateAccountInfosRustInto(vm sbpf.VM, accountInfosAddr, accountInfosLen
 		return nil, nil, SyscallErrInvalidPointer
 	}
 
-	accountInfosData, err := vm.Translate(accountInfosAddr, size, false)
+	accountInfosData, err := translateSlice(vm, accountInfosAddr, accountInfosLen, SolAccountInfoRustSize, 8, false)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Translate returned exactly accountInfosLen complete records.
+	err = checkAccountInfos(execCtx, accountInfosLen)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// translateSlice returned exactly accountInfosLen complete records.
 	var accountInfos []SolAccountInfoRust
 	if cap(infosBuf) > 0 && uint64(cap(infosBuf)) >= accountInfosLen {
 		accountInfos = infosBuf[:accountInfosLen]
@@ -465,16 +489,11 @@ func translateAccountInfosRustInto(vm sbpf.VM, accountInfosAddr, accountInfosLen
 		accountInfos[i].decode(accountInfosData[i*SolAccountInfoRustSize:])
 	}
 
-	err = checkAccountInfos(execCtx, uint64(len(accountInfos)))
-	if err != nil {
-		return nil, nil, err
-	}
-
 	if execCtx.Features.IsActive(features.IncreaseCpiAccountInfoLimit) {
 		acctInfosBytes := safemath.SaturatingMulU64(uint64(len(accountInfos)), AccountInfoByteSize)
 		err = execCtx.ComputeMeter.Consume(acctInfosBytes / cu.CUCpiBytesPerUnit)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, InstrErrComputationalBudgetExceeded
 		}
 	}
 
@@ -523,13 +542,17 @@ func callerAccountFromAccountInfoC(vm sbpf.VM, execCtx *ExecutionCtx, indexInCal
 		}
 	}
 
-	lamports, err := vm.Translate(accountInfo.LamportsAddr, 8, true)
+	lamports, err := translateType(vm, accountInfo.LamportsAddr, 8, 8, true)
 	if err != nil {
 		return CallerAccount{}, err
 	}
 
 	owner, err := vm.Translate(accountInfo.OwnerAddr, solana.PublicKeyLength, true)
 	if err != nil {
+		return CallerAccount{}, err
+	}
+
+	if err = consumeCpiAccountDataEarly(execCtx, accountInfo.DataLen); err != nil {
 		return CallerAccount{}, err
 	}
 
@@ -544,18 +567,7 @@ func callerAccountFromAccountInfoC(vm sbpf.VM, execCtx *ExecutionCtx, indexInCal
 	}
 
 	dataLen := accountDataLenForCpi(execCtx, refToLenInVm, accountInfo.DataLen)
-	err = checkCpiDataLength(execCtx, dataLen, originalDataLen, isLoaderDeprecated)
-	if err != nil {
-		return CallerAccount{}, err
-	}
-
-	cost := dataLen / cu.CUCpiBytesPerUnit
-	err = execCtx.ComputeMeter.Consume(cost)
-	if err != nil {
-		return CallerAccount{}, err
-	}
-
-	serializedData, err := translateSerializedAccountData(vm, execCtx, accountInfo.DataAddr, dataLen)
+	serializedData, err := translateCallerAccountData(vm, execCtx, accountInfo.DataAddr, dataLen, originalDataLen, isLoaderDeprecated)
 	if err != nil {
 		return CallerAccount{}, err
 	}
@@ -584,26 +596,26 @@ func callerAccountFromAccountInfoRust(vm sbpf.VM, execCtx *ExecutionCtx, indexIn
 		if err = checkAccountInfoPointer(accountInfo.OwnerAddr, accountMetadata.vmOwnerAddr); err != nil {
 			return CallerAccount{}, err
 		}
-		if cpiInputAddressRestricted(execCtx, accountInfo.LamportsBoxAddr) {
-			return CallerAccount{}, SyscallErrInvalidPointer
-		}
 	}
 
-	lamportsBoxData, err := vm.Translate(accountInfo.LamportsBoxAddr, RefCellRustSize, false)
+	// Only the pointer inside the Rc<RefCell<&mut u64>> has to be mapped, not
+	// its reference counts.
+	lamportsPtrAddr := accountInfo.LamportsBoxAddr + solRcRefCellValueOffset
+	lamportsPtr, err := translateType(vm, lamportsPtrAddr, 8, 8, false)
 	if err != nil {
 		return CallerAccount{}, err
 	}
-
-	var lamportsBox RefCellRust
-	lamportsBox.decode(lamportsBoxData)
-
+	lamportsAddr := binary.LittleEndian.Uint64(lamportsPtr)
+	if cpiInputAddressRestricted(execCtx, lamportsPtrAddr) {
+		return CallerAccount{}, SyscallErrInvalidPointer
+	}
 	if cpiAccountInfoValidationActive(execCtx) {
-		if err = checkAccountInfoPointer(lamportsBox.Addr, accountMetadata.vmLamportsAddr); err != nil {
+		if err = checkAccountInfoPointer(lamportsAddr, accountMetadata.vmLamportsAddr); err != nil {
 			return CallerAccount{}, err
 		}
 	}
 
-	lamports, err := vm.Translate(lamportsBox.Addr, 8, true)
+	lamports, err := translateType(vm, lamportsAddr, 8, 8, true)
 	if err != nil {
 		return CallerAccount{}, err
 	}
@@ -613,29 +625,33 @@ func callerAccountFromAccountInfoRust(vm sbpf.VM, execCtx *ExecutionCtx, indexIn
 		return CallerAccount{}, err
 	}
 
-	if cpiInputAddressRestricted(execCtx, accountInfo.DataBoxAddr) {
+	dataSliceAddr := accountInfo.DataBoxAddr + solRcRefCellValueOffset
+	if cpiInputAddressRestricted(execCtx, dataSliceAddr) {
 		return CallerAccount{}, SyscallErrInvalidPointer
 	}
 
-	dataBoxBytes, err := vm.Translate(accountInfo.DataBoxAddr, RefCellVecRustSize, false)
+	dataSliceBytes, err := translateType(vm, dataSliceAddr, SolSignerSeedsCSize, 8, false)
 	if err != nil {
 		return CallerAccount{}, err
 	}
 
-	var dataBox RefCellVecRust
-	dataBox.decode(dataBoxBytes)
+	var dataSlice VectorDescrC
+	dataSlice.decode(dataSliceBytes)
 
-	originalDataLen := dataBox.Len
+	originalDataLen := dataSlice.Len
 	if usesSerializedAccountMetadata {
 		originalDataLen = accountMetadata.originalDataLen
 	}
 	if cpiAccountInfoValidationActive(execCtx) {
-		if err = checkAccountInfoPointer(dataBox.Addr, accountMetadata.vmDataAddr); err != nil {
+		if err = checkAccountInfoPointer(dataSlice.Addr, accountMetadata.vmDataAddr); err != nil {
 			return CallerAccount{}, err
 		}
 	}
+	if err = consumeCpiAccountDataEarly(execCtx, dataSlice.Len); err != nil {
+		return CallerAccount{}, err
+	}
 
-	dataLenVmAddr := safemath.SaturatingAddU64(accountInfo.DataBoxAddr, solAccountInfoRustDataLenOffset)
+	dataLenVmAddr := accountInfo.DataBoxAddr + solAccountInfoRustDataLenOffset
 	if cpiInputAddressRestricted(execCtx, dataLenVmAddr) {
 		return CallerAccount{}, SyscallErrInvalidPointer
 	}
@@ -645,25 +661,14 @@ func callerAccountFromAccountInfoRust(vm sbpf.VM, execCtx *ExecutionCtx, indexIn
 		return CallerAccount{}, err
 	}
 
-	dataLen := accountDataLenForCpi(execCtx, refToLenInVm, dataBox.Len)
-	err = checkCpiDataLength(execCtx, dataLen, originalDataLen, isLoaderDeprecated)
-	if err != nil {
-		return CallerAccount{}, err
-	}
-
-	cost := dataLen / cu.CUCpiBytesPerUnit
-	err = execCtx.ComputeMeter.Consume(cost)
-	if err != nil {
-		return CallerAccount{}, err
-	}
-
-	serializedData, err := translateSerializedAccountData(vm, execCtx, dataBox.Addr, dataLen)
+	dataLen := accountDataLenForCpi(execCtx, refToLenInVm, dataSlice.Len)
+	serializedData, err := translateCallerAccountData(vm, execCtx, dataSlice.Addr, dataLen, originalDataLen, isLoaderDeprecated)
 	if err != nil {
 		return CallerAccount{}, err
 	}
 
 	callerAcct := CallerAccount{Lamports: lamports, Owner: owner, OriginalDataLen: originalDataLen,
-		SerializedData: serializedData, VmDataAddr: dataBox.Addr, RefToLenInVm: refToLenInVm}
+		SerializedData: serializedData, VmDataAddr: dataSlice.Addr, RefToLenInVm: refToLenInVm}
 
 	return callerAcct, nil
 }
@@ -1174,12 +1179,12 @@ func SyscallInvokeSignedCImpl(vm sbpf.VM, instructionAddr, accountInfosAddr, acc
 	}
 	lastProgramAcct.Drop()
 
-	instructionAccts, programIndices, err := execCtx.PrepareInstruction(ix, signers)
+	err = checkAuthorizedProgram(execCtx, ix.ProgramId, ix.Data)
 	if err != nil {
 		return syscallErr(err)
 	}
 
-	err = checkAuthorizedProgram(execCtx, ix.ProgramId, ix.Data)
+	instructionAccts, programIndices, err := execCtx.PrepareInstruction(ix, signers)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -1270,12 +1275,12 @@ func SyscallInvokeSignedRustImpl(vm sbpf.VM, instructionAddr, accountInfosAddr, 
 	}
 	lastProgramAcct.Drop()
 
-	instructionAccts, programIndices, err := execCtx.PrepareInstruction(ix, signers)
+	err = checkAuthorizedProgram(execCtx, ix.ProgramId, ix.Data)
 	if err != nil {
 		return syscallErr(err)
 	}
 
-	err = checkAuthorizedProgram(execCtx, ix.ProgramId, ix.Data)
+	instructionAccts, programIndices, err := execCtx.PrepareInstruction(ix, signers)
 	if err != nil {
 		return syscallErr(err)
 	}

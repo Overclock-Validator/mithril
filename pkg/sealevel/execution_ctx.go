@@ -238,14 +238,9 @@ func (execCtx *ExecutionCtx) PrepareInstruction(ix Instruction, signers []solana
 			dedupInstructionAccounts[duplicateIndex].IsSigner = dedupInstructionAccounts[duplicateIndex].IsSigner || accountMeta.IsSigner
 			dedupInstructionAccounts[duplicateIndex].IsWritable = dedupInstructionAccounts[duplicateIndex].IsWritable || accountMeta.IsWritable
 		} else {
-			indexInCaller, err := ixCtx.IndexOfInstructionAccount(txCtx, accountMeta.Pubkey)
-			if err != nil {
-				return nil, nil, err // InstructionError::MissingAccount
-			}
 			duplicateIndices = append(duplicateIndices, uint64(len(dedupInstructionAccounts)))
 
 			instrAcct := InstructionAccount{IndexInTransaction: indexInTx,
-				IndexInCaller: indexInCaller,
 				IndexInCallee: uint64(instructionAcctIndex),
 				IsSigner:      accountMeta.IsSigner,
 				IsWritable:    accountMeta.IsWritable}
@@ -254,7 +249,19 @@ func (execCtx *ExecutionCtx) PrepareInstruction(ix Instruction, signers []solana
 		}
 	}
 
-	for _, instructionAcct := range dedupInstructionAccounts {
+	// Agave looks for the program in the transaction before it compares the
+	// accounts with the caller's, and in the caller's accounts after that.
+	calleeProgramId := ix.ProgramId
+	if _, err = txCtx.IndexOfAccount(calleeProgramId); err != nil {
+		return nil, nil, err
+	}
+
+	for i := range dedupInstructionAccounts {
+		instructionAcct := &dedupInstructionAccounts[i]
+		instructionAcct.IndexInCaller, err = ixCtx.IndexOfInstructionAccount(txCtx, txCtx.AccountKeys[instructionAcct.IndexInTransaction])
+		if err != nil {
+			return nil, nil, err // InstructionError::MissingAccount
+		}
 		borrowedAcct, err := ixCtx.BorrowInstructionAccount(txCtx, instructionAcct.IndexInCaller)
 		if err != nil {
 			return nil, nil, err
@@ -293,7 +300,6 @@ func (execCtx *ExecutionCtx) PrepareInstruction(ix Instruction, signers []solana
 	}
 
 	// "Find and validate executables / program accounts"
-	calleeProgramId := ix.ProgramId
 	programAcctIdx, err := ixCtx.IndexOfInstructionAccount(txCtx, calleeProgramId)
 	if err != nil {
 		return nil, nil, err
@@ -305,7 +311,7 @@ func (execCtx *ExecutionCtx) PrepareInstruction(ix Instruction, signers []solana
 	}
 	defer borrowedProgramAcct.Drop()
 
-	if !borrowedProgramAcct.IsExecutable() {
+	if !execCtx.Features.IsActive(features.RemoveAccountsExecutableFlagChecks) && !borrowedProgramAcct.IsExecutable() {
 		return nil, nil, InstrErrAccountNotExecutable
 	}
 
