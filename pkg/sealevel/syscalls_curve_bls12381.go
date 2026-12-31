@@ -129,7 +129,9 @@ func bls12_381DecodeG1Point(input []byte, littleEndian bool, subgroupCheck bool)
 	if err := point.Y.SetBytesCanonical(buf[Bls12_381FqLen:Bls12_381G1Len]); err != nil {
 		return nil, err
 	}
-	if !point.IsOnCurve() {
+	// gnark takes (0, 0) for the point at infinity, which has to be encoded with
+	// its flag here. (0, 0) itself is not on the curve.
+	if point.IsInfinity() || !point.IsOnCurve() {
 		return nil, fmt.Errorf("invalid G1 point")
 	}
 	if subgroupCheck && !point.IsInSubGroup() {
@@ -171,7 +173,9 @@ func bls12_381DecodeG2Point(input []byte, littleEndian bool, subgroupCheck bool)
 	if err := point.Y.A0.SetBytesCanonical(buf[Bls12_381Fq2Len+Bls12_381FqLen : Bls12_381G2Len]); err != nil {
 		return nil, err
 	}
-	if !point.IsOnCurve() {
+	// gnark takes (0, 0) for the point at infinity, which has to be encoded with
+	// its flag here. (0, 0) itself is not on the curve.
+	if point.IsInfinity() || !point.IsOnCurve() {
 		return nil, fmt.Errorf("invalid G2 point")
 	}
 	if subgroupCheck && !point.IsInSubGroup() {
@@ -395,7 +399,6 @@ func handleBls12_381G1GroupOps(vm sbpf.VM, littleEndian bool, groupOp, leftInput
 
 	var cost uint64
 	var result []byte
-	var err error
 
 	switch groupOp {
 	case CurveOpAdd:
@@ -408,37 +411,32 @@ func handleBls12_381G1GroupOps(vm sbpf.VM, littleEndian bool, groupOp, leftInput
 		return syscallErrCustom("SyscallError::InvalidAttribute")
 	}
 
-	if err = execCtx.ComputeMeter.Consume(cost); err != nil {
+	if err := execCtx.ComputeMeter.Consume(cost); err != nil {
 		return syscallCuErr()
+	}
+
+	leftInputLen := uint64(Bls12_381G1Len)
+	if groupOp == CurveOpMul {
+		leftInputLen = Bls12_381ScalarLen
+	}
+	leftInput, err := vm.Translate(leftInputAddr, leftInputLen, false)
+	if err != nil {
+		return syscallErr(err)
+	}
+	rightInput, err := vm.Translate(rightInputAddr, Bls12_381G1Len, false)
+	if err != nil {
+		return syscallErr(err)
 	}
 
 	switch groupOp {
 	case CurveOpAdd, CurveOpSub:
-		leftInput, err := vm.Translate(leftInputAddr, Bls12_381G1Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-		rightInput, err := vm.Translate(rightInputAddr, Bls12_381G1Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-
 		if groupOp == CurveOpAdd {
 			result, err = bls12_381G1AdditionWithEndianness(leftInput, rightInput, littleEndian)
 		} else {
 			result, err = bls12_381G1SubtractionWithEndianness(leftInput, rightInput, littleEndian)
 		}
 	case CurveOpMul:
-		scalarInput, err := vm.Translate(leftInputAddr, Bls12_381ScalarLen, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-		pointInput, err := vm.Translate(rightInputAddr, Bls12_381G1Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-
-		result, err = bls12_381G1MultiplicationWithEndianness(pointInput, scalarInput, littleEndian)
+		result, err = bls12_381G1MultiplicationWithEndianness(rightInput, leftInput, littleEndian)
 	}
 
 	if err != nil {
@@ -459,7 +457,6 @@ func handleBls12_381G2GroupOps(vm sbpf.VM, littleEndian bool, groupOp, leftInput
 
 	var cost uint64
 	var result []byte
-	var err error
 
 	switch groupOp {
 	case CurveOpAdd:
@@ -472,37 +469,32 @@ func handleBls12_381G2GroupOps(vm sbpf.VM, littleEndian bool, groupOp, leftInput
 		return syscallErrCustom("SyscallError::InvalidAttribute")
 	}
 
-	if err = execCtx.ComputeMeter.Consume(cost); err != nil {
+	if err := execCtx.ComputeMeter.Consume(cost); err != nil {
 		return syscallCuErr()
+	}
+
+	leftInputLen := uint64(Bls12_381G2Len)
+	if groupOp == CurveOpMul {
+		leftInputLen = Bls12_381ScalarLen
+	}
+	leftInput, err := vm.Translate(leftInputAddr, leftInputLen, false)
+	if err != nil {
+		return syscallErr(err)
+	}
+	rightInput, err := vm.Translate(rightInputAddr, Bls12_381G2Len, false)
+	if err != nil {
+		return syscallErr(err)
 	}
 
 	switch groupOp {
 	case CurveOpAdd, CurveOpSub:
-		leftInput, err := vm.Translate(leftInputAddr, Bls12_381G2Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-		rightInput, err := vm.Translate(rightInputAddr, Bls12_381G2Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-
 		if groupOp == CurveOpAdd {
 			result, err = bls12_381G2AdditionWithEndianness(leftInput, rightInput, littleEndian)
 		} else {
 			result, err = bls12_381G2SubtractionWithEndianness(leftInput, rightInput, littleEndian)
 		}
 	case CurveOpMul:
-		scalarInput, err := vm.Translate(leftInputAddr, Bls12_381ScalarLen, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-		pointInput, err := vm.Translate(rightInputAddr, Bls12_381G2Len, false)
-		if err != nil {
-			return syscallErr(err)
-		}
-
-		result, err = bls12_381G2MultiplicationWithEndianness(pointInput, scalarInput, littleEndian)
+		result, err = bls12_381G2MultiplicationWithEndianness(rightInput, leftInput, littleEndian)
 	}
 
 	if err != nil {
@@ -531,16 +523,17 @@ func SyscallCurveDecompressImpl(vm sbpf.VM, curveId, pointAddr, resultAddr uint6
 		if err != nil {
 			return syscallErr(err)
 		}
-		resultPoint, err := vm.Translate(resultAddr, Bls12_381G1Len, true)
-		if err != nil {
-			return syscallErr(err)
-		}
 
 		decompressedPoint, err := bls12_381G1DecompressWithEndianness(compressedPoint, curveId == Bls12_381G1LE)
 		if err != nil {
 			return syscallSuccess(1)
 		}
 
+		// The result has to be mapped only when there is one.
+		resultPoint, err := vm.Translate(resultAddr, Bls12_381G1Len, true)
+		if err != nil {
+			return syscallErr(err)
+		}
 		copy(resultPoint, decompressedPoint)
 		return syscallSuccess(0)
 
@@ -553,16 +546,17 @@ func SyscallCurveDecompressImpl(vm sbpf.VM, curveId, pointAddr, resultAddr uint6
 		if err != nil {
 			return syscallErr(err)
 		}
-		resultPoint, err := vm.Translate(resultAddr, Bls12_381G2Len, true)
-		if err != nil {
-			return syscallErr(err)
-		}
 
 		decompressedPoint, err := bls12_381G2DecompressWithEndianness(compressedPoint, curveId == Bls12_381G2LE)
 		if err != nil {
 			return syscallSuccess(1)
 		}
 
+		// The result has to be mapped only when there is one.
+		resultPoint, err := vm.Translate(resultAddr, Bls12_381G2Len, true)
+		if err != nil {
+			return syscallErr(err)
+		}
 		copy(resultPoint, decompressedPoint)
 		return syscallSuccess(0)
 
@@ -595,16 +589,17 @@ func SyscallCurvePairingMapImpl(vm sbpf.VM, curveId, numPairs, g1PointsAddr, g2P
 		if err != nil {
 			return syscallErr(err)
 		}
-		resultPoint, err := vm.Translate(resultAddr, Bls12_381GtLen, true)
-		if err != nil {
-			return syscallErr(err)
-		}
 
 		result, err := bls12_381PairingMapWithEndianness(g1Points, g2Points, curveId == Bls12_381LE)
 		if err != nil {
 			return syscallSuccess(1)
 		}
 
+		// The result has to be mapped only when there is one.
+		resultPoint, err := vm.Translate(resultAddr, Bls12_381GtLen, true)
+		if err != nil {
+			return syscallErr(err)
+		}
 		copy(resultPoint, result)
 		return syscallSuccess(0)
 

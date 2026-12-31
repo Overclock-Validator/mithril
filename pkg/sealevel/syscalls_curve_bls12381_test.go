@@ -434,3 +434,50 @@ func TestSyscalls_RegisterBls12_381Surface(t *testing.T) {
 	_, ok = Syscalls(ft, false, sbpf.SymbolHash("sol_curve_validate_point"))
 	assert.True(t, ok)
 }
+
+// Agave writes the point at infinity with a flag. All zeroes is a point off the
+// curve, though gnark takes it for infinity.
+func TestSyscall_Bls12_381RejectsUnflaggedInfinity(t *testing.T) {
+	vm := newBls12_381SyscallTestVM(4096, features.EnableBls12_381Syscall)
+	for _, curveId := range []uint64{Bls12_381G1BE, Bls12_381G1LE, Bls12_381G2BE, Bls12_381G2LE} {
+		ret, err := SyscallCurveValidatePointImpl(vm, curveId, 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, ret)
+
+		flag := 0
+		if curveId&bls12_381BigEndianFlag == 0 {
+			flag = Bls12_381FqLen - 1
+			if curveId == Bls12_381G2LE {
+				flag = Bls12_381Fq2Len - 1
+			}
+		}
+		vm.mem[flag] = 0x40
+		ret, err = SyscallCurveValidatePointImpl(vm, curveId, 0)
+		require.NoError(t, err)
+		require.Zero(t, ret)
+		vm.mem[flag] = 0
+	}
+	ret, err := SyscallCurvePairingMapImpl(vm, Bls12_381BE, 1, 0, 0, 1024)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, ret)
+}
+
+// A point that does not decode gives 1 and no result, so the result's address
+// does not matter.
+func TestSyscall_Bls12_381InvalidPointGivesOne(t *testing.T) {
+	const unmapped = 1 << 32
+	vm := newBls12_381SyscallTestVM(4096, features.EnableBls12_381Syscall)
+	for _, curveId := range []uint64{Bls12_381G1BE, Bls12_381G1LE, Bls12_381G2BE, Bls12_381G2LE} {
+		for _, op := range []uint64{CurveOpAdd, CurveOpSub, CurveOpMul} {
+			ret, err := SyscallCurveGroupOpsImpl(vm, curveId, op, 0, 0, unmapped)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, ret)
+		}
+		ret, err := SyscallCurveDecompressImpl(vm, curveId, 0, unmapped)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, ret)
+	}
+	ret, err := SyscallCurvePairingMapImpl(vm, Bls12_381LE, 1, 0, 0, unmapped)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, ret)
+}
