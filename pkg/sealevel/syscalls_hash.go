@@ -44,8 +44,7 @@ func SyscallSha256Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 		// The data at 'valsAddr' consists of an array of 'slice references', which consists
 		// of: [ptr (u64)] [size (u64)], hence 16 bytes for each of the slice references that
 		// refers to an input value to hash.
-		// Safety: valsLen*16 cannot overflow because of the check versus CUSha256MaxSlices above
-		vals, err = vm.Translate(valsAddr, valsLen*16, false)
+		vals, err = translateSlice(vm, valsAddr, valsLen, 16, 8, false)
 		if err != nil {
 			return syscallErr(err)
 		}
@@ -61,7 +60,7 @@ func SyscallSha256Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 
 			data, err = vm.Translate(vec.Addr, vec.Len, false)
 			if err != nil {
-				return syscallErr(err)
+				return syscallErr(translateBytesErr(err, vec.Len))
 			}
 
 			cost := max(vec.Len/2, cu.CUMemOpBaseCost)
@@ -102,8 +101,7 @@ func SyscallSha512Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 
 	hasher := sha512.New()
 	if valsLen > 0 {
-		// Safety: valsLen*16 cannot overflow because of the check versus CUSha256MaxSlices above
-		vals, err := vm.Translate(valsAddr, valsLen*16, false)
+		vals, err := translateSlice(vm, valsAddr, valsLen, 16, 8, false)
 		if err != nil {
 			return syscallErr(err)
 		}
@@ -114,7 +112,7 @@ func SyscallSha512Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 
 			data, err := vm.Translate(vec.Addr, vec.Len, false)
 			if err != nil {
-				return syscallErr(err)
+				return syscallErr(translateBytesErr(err, vec.Len))
 			}
 
 			cost := max(vec.Len/2, cu.CUMemOpBaseCost)
@@ -159,8 +157,7 @@ func SyscallKeccak256Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (ui
 		// The data at 'valsAddr' consists of an array of 'slice references', which consists
 		// of: [ptr (u64)] [size (u64)], hence 16 bytes for each of the slice references that
 		// refers to an input value to hash.
-		// Safety: valsLen*16 cannot overflow because of the check versus CUSha256MaxSlices above
-		vals, err = vm.Translate(valsAddr, valsLen*16, false)
+		vals, err = translateSlice(vm, valsAddr, valsLen, 16, 8, false)
 		if err != nil {
 			return syscallErr(err)
 		}
@@ -177,7 +174,7 @@ func SyscallKeccak256Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (ui
 
 			data, err = vm.Translate(vec.Addr, vec.Len, false)
 			if err != nil {
-				return syscallErr(err)
+				return syscallErr(translateBytesErr(err, vec.Len))
 			}
 
 			cost := max(cu.CUMemOpBaseCost, vec.Len/2)
@@ -221,8 +218,7 @@ func SyscallBlake3Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 		// The data at 'valsAddr' consists of an array of 'slice references', which consists
 		// of: [ptr (u64)] [size (u64)], hence 16 bytes for each of the slice references that
 		// refers to an input value to hash.
-		// Safety: valsLen*16 cannot overflow because of the check versus CUSha256MaxSlices above
-		vals, err = vm.Translate(valsAddr, valsLen*16, false)
+		vals, err = translateSlice(vm, valsAddr, valsLen, 16, 8, false)
 		if err != nil {
 			return syscallErr(err)
 		}
@@ -239,7 +235,7 @@ func SyscallBlake3Impl(vm sbpf.VM, valsAddr, valsLen, resultsAddr uint64) (uint6
 
 			data, err = vm.Translate(vec.Addr, vec.Len, false)
 			if err != nil {
-				return syscallErr(err)
+				return syscallErr(translateBytesErr(err, vec.Len))
 			}
 
 			cost := max(vec.Len/2, cu.CUMemOpBaseCost)
@@ -267,17 +263,17 @@ func SyscallSecp256k1RecoverImpl(vm sbpf.VM, hashAddr, recoveryIdVal, signatureA
 		return syscallCuErr()
 	}
 
+	recoverResult, err := vm.Translate(resultAddr, 64, true)
+	if err != nil {
+		return syscallErr(err)
+	}
+
 	hash, err := vm.Translate(hashAddr, 32, false)
 	if err != nil {
 		return syscallErr(err)
 	}
 
 	signature, err := vm.Translate(signatureAddr, 64, false)
-	if err != nil {
-		return syscallErr(err)
-	}
-
-	recoverResult, err := vm.Translate(resultAddr, 64, true)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -382,7 +378,7 @@ func SyscallPoseidonImpl(vm sbpf.VM, parameters, endianness, valsAddr, valsLen, 
 
 	if valsLen > 12 {
 		//mlog.Log.Debugf("Poseidon hashing %d sequences is not supported", valsLen)
-		return syscallErrCustom("PoseidonSyscallError::InvalidLength")
+		return syscallErr(SyscallErrInvalidLength)
 	}
 
 	// no need to use saturating math here; this can't overflow anyway, as per the valsLen check above
@@ -401,7 +397,7 @@ func SyscallPoseidonImpl(vm sbpf.VM, parameters, endianness, valsAddr, valsLen, 
 		return syscallSuccess(1)
 	}
 
-	inputBytes, err := vm.Translate(valsAddr, valsLen*16, false)
+	inputBytes, err := translateSlice(vm, valsAddr, valsLen, 16, 8, false)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -416,7 +412,7 @@ func SyscallPoseidonImpl(vm sbpf.VM, parameters, endianness, valsAddr, valsLen, 
 			return syscallErr(err)
 		}
 
-		inputSlice, err := vm.Translate(vec.Addr, vec.Len, false)
+		inputSlice, err := translateSlice(vm, vec.Addr, vec.Len, 1, 1, false)
 		if err != nil {
 			return syscallErr(err)
 		}

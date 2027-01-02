@@ -1,7 +1,6 @@
 package sealevel
 
 import (
-	"bytes"
 	"encoding/base64"
 	"fmt"
 	"unicode/utf8"
@@ -108,12 +107,7 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 		return syscallCuErr()
 	}
 
-	size, err := safemath.CheckedMulU64(len, 16)
-	if err != nil {
-		return syscallErr(err)
-	}
-
-	mem, err := vm.Translate(addr, size, false)
+	mem, err := translateSlice(vm, addr, len, SolSignerSeedsCSize, 8, false)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -123,27 +117,28 @@ func SyscallLogDataImpl(vm sbpf.VM, addr uint64, len uint64) (uint64, error) {
 		return syscallCuErr()
 	}
 
-	// Every charge and translation below happens whether or not the line is
-	// kept; only its encoding is skipped.
+	// All the data is paid for before any of it is mapped.
+	fields := func(i uint64) (field VectorDescrC) {
+		field.decode(mem[i*SolSignerSeedsCSize:])
+		return field
+	}
+	var dataLen uint64
+	for i := range len {
+		dataLen = safemath.SaturatingAddU64(dataLen, fields(i).Len)
+	}
+	err = execCtx.ComputeMeter.Consume(dataLen)
+	if err != nil {
+		return syscallCuErr()
+	}
+
+	// Every translation below happens whether or not the line is kept; only
+	// its encoding is skipped.
 	discard := execCtx.logsDiscarded()
 	msg := ""
 
-	var data []byte
-	reader := bytes.NewReader(mem)
-
-	for count := uint64(0); count < len; count++ {
-		var vec VectorDescrC
-		err = vec.Unmarshal(reader)
-		if err != nil {
-			return syscallErr(err)
-		}
-
-		err = execCtx.ComputeMeter.Consume(vec.Len)
-		if err != nil {
-			return syscallCuErr()
-		}
-
-		data, err = vm.Translate(vec.Addr, vec.Len, false)
+	for i := range len {
+		field := fields(i)
+		data, err := translateSlice(vm, field.Addr, field.Len, 1, 1, false)
 		if err != nil {
 			return syscallErr(err)
 		}

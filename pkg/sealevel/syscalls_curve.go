@@ -3,11 +3,8 @@ package sealevel
 import (
 	"bytes"
 	"fmt"
-	"math/big"
 
 	"filippo.io/edwards25519"
-	"github.com/Overclock-Validator/bgls/curves"
-	"github.com/Overclock-Validator/gnark-crypto/ecc/bn254"
 	"github.com/Overclock-Validator/mithril/pkg/cu"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -16,7 +13,6 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/Overclock-Validator/mithril/pkg/sbpf"
 	"github.com/gtank/ristretto255"
-	bn256 "github.com/smcio/go-ethereum/crypto/bn256/cloudflare"
 )
 
 // curve types
@@ -438,7 +434,7 @@ func handleEdwardsCurveGroupOps(vm sbpf.VM, groupOp, leftInputAddr, rightInputAd
 		{
 			err := execCtx.ComputeMeter.Consume(cu.CUCurve25519EdwardsSubCost)
 			if err != nil {
-				return syscallErr(err)
+				return syscallCuErr()
 			}
 
 			leftPointBytes, err := vm.Translate(leftInputAddr, CurvePointBytesLen, false)
@@ -476,7 +472,7 @@ func handleEdwardsCurveGroupOps(vm sbpf.VM, groupOp, leftInputAddr, rightInputAd
 		{
 			err := execCtx.ComputeMeter.Consume(cu.CUCurve25519EdwardsMulCost)
 			if err != nil {
-				return syscallErr(err)
+				return syscallCuErr()
 			}
 
 			scalarBytes, err := vm.Translate(leftInputAddr, CurveScalarBytesLen, false)
@@ -696,10 +692,6 @@ func SyscallCurveGroupOpsImpl(vm sbpf.VM, curveId, groupOp, leftInputAddr, right
 
 var SyscallCurveGroupOps = sbpf.SyscallFunc5(SyscallCurveGroupOpsImpl)
 
-var empty32Bytes [32]byte
-var empty64Bytes [64]byte
-var empty128Bytes [128]byte
-
 func altbn128ReverseBytes(input []byte, chunkSize int) []byte {
 	output := make([]byte, len(input))
 
@@ -741,118 +733,6 @@ func isAltBn128G2GroupOp(groupOp uint64) bool {
 	default:
 		return false
 	}
-}
-
-func g1CompressWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != Bn128G1Len {
-		return nil, fmt.Errorf("wrong input length")
-	}
-
-	if littleEndian {
-		input = altbn128ReverseBytes(input, 32)
-	}
-
-	altbn128 := curves.Altbn128
-	point, success := altbn128.UnmarshalG1(input, false)
-	if !success {
-		return nil, fmt.Errorf("error unmarshaling G1 point")
-	}
-
-	compressedPointBytes := point.Marshal()
-	if littleEndian {
-		compressedPointBytes = altbn128ReverseBytes(compressedPointBytes, 32)
-	}
-	return compressedPointBytes, nil
-}
-
-func g1Compress(input []byte) ([]byte, error) {
-	return g1CompressWithEndianness(input, false)
-}
-
-func g1DecompressWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != Bn128G1CompressedLen {
-		return nil, fmt.Errorf("wrong input length")
-	}
-
-	if bytes.Equal(input, empty32Bytes[:]) {
-		return empty64Bytes[:], nil
-	}
-
-	if littleEndian {
-		input = altbn128ReverseBytes(input, 32)
-	}
-
-	var g1 bn254.G1Affine
-	err := g1.Unmarshal(input)
-	if err != nil {
-		return nil, err
-	}
-
-	decompressedPointBytes := g1.RawBytes()
-	if littleEndian {
-		return altbn128ReverseBytes(decompressedPointBytes[:], 32), nil
-	}
-	return decompressedPointBytes[:], nil
-}
-
-func g1Decompress(input []byte) ([]byte, error) {
-	return g1DecompressWithEndianness(input, false)
-}
-
-func g2CompressWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != Bn128G2Len {
-		return nil, fmt.Errorf("wrong input length")
-	}
-
-	if littleEndian {
-		input = altbn128ReverseBytes(input, 64)
-	}
-
-	altbn128 := curves.Altbn128
-	point, success := altbn128.UnmarshalG2(input, false)
-	if !success {
-		return nil, fmt.Errorf("error unmarshaling G2 point")
-	}
-
-	compressedPointBytes := point.Marshal()
-	if littleEndian {
-		compressedPointBytes = altbn128ReverseBytes(compressedPointBytes, 64)
-	}
-	return compressedPointBytes, nil
-}
-
-func g2Compress(input []byte) ([]byte, error) {
-	return g2CompressWithEndianness(input, false)
-}
-
-func g2DecompressWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != Bn128G2CompressedLen {
-		return nil, fmt.Errorf("wrong input length")
-	}
-
-	if bytes.Equal(input, empty64Bytes[:]) {
-		return empty128Bytes[:], nil
-	}
-
-	if littleEndian {
-		input = altbn128ReverseBytes(input, 64)
-	}
-
-	var g2 bn254.G2Affine
-	err := g2.Unmarshal(input)
-	if err != nil {
-		return nil, err
-	}
-
-	decompressedBytes := g2.RawBytes()
-	if littleEndian {
-		return altbn128ReverseBytes(decompressedBytes[:], 64), nil
-	}
-	return decompressedBytes[:], nil
-}
-
-func g2Decompress(input []byte) ([]byte, error) {
-	return g2DecompressWithEndianness(input, false)
 }
 
 func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultAddr uint64) (uint64, error) {
@@ -901,12 +781,12 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 		return syscallCuErr()
 	}
 
-	inputSlice, err := vm.Translate(inputAddr, inputLen, false)
+	callResult, err := vm.Translate(resultAddr, outputLen, true)
 	if err != nil {
 		return syscallErr(err)
 	}
 
-	callResult, err := vm.Translate(resultAddr, outputLen, true)
+	inputSlice, err := vm.Translate(inputAddr, inputLen, false)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -914,7 +794,7 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 	switch op {
 	case AltBn128G1Compress, AltBn128G1CompressLE:
 		{
-			compressedPointBytes, err := g1CompressWithEndianness(inputSlice, op == AltBn128G1CompressLE)
+			compressedPointBytes, err := altBn128G1Compress(inputSlice, op == AltBn128G1CompressLE)
 			if err != nil {
 				return syscallSuccess(1)
 			}
@@ -925,7 +805,7 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 
 	case AltBn128G1Decompress, AltBn128G1DecompressLE:
 		{
-			decompressedPointBytes, err := g1DecompressWithEndianness(inputSlice, op == AltBn128G1DecompressLE)
+			decompressedPointBytes, err := altBn128G1Decompress(inputSlice, op == AltBn128G1DecompressLE)
 			if err != nil {
 				return syscallSuccess(1)
 			}
@@ -936,7 +816,7 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 
 	case AltBn128G2Compress, AltBn128G2CompressLE:
 		{
-			compressedPointBytes, err := g2CompressWithEndianness(inputSlice, op == AltBn128G2CompressLE)
+			compressedPointBytes, err := altBn128G2Compress(inputSlice, op == AltBn128G2CompressLE)
 			if err != nil {
 				return syscallSuccess(1)
 			}
@@ -947,7 +827,7 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 
 	case AltBn128G2Decompress, AltBn128G2DecompressLE:
 		{
-			decompressedPointBytes, err := g2DecompressWithEndianness(inputSlice, op == AltBn128G2DecompressLE)
+			decompressedPointBytes, err := altBn128G2Decompress(inputSlice, op == AltBn128G2DecompressLE)
 			if err != nil {
 				return syscallSuccess(1)
 			}
@@ -964,220 +844,6 @@ func SyscallAltBn128CompressionImpl(vm sbpf.VM, op, inputAddr, inputLen, resultA
 }
 
 var SyscallAltBn128Compression = sbpf.SyscallFunc4(SyscallAltBn128CompressionImpl)
-
-func altbn128AdditionWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if littleEndian {
-		if len(input) != AltBn128AdditionInputLen {
-			return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-		}
-		input = altbn128ReverseBytes(input, 32)
-	} else {
-		if len(input) > AltBn128AdditionInputLen {
-			return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-		}
-
-		paddedInput := make([]byte, AltBn128AdditionInputLen)
-		copy(paddedInput, input)
-		input = paddedInput
-	}
-
-	point1 := new(bn256.G1)
-	point2 := new(bn256.G1)
-
-	_, err := point1.Unmarshal(input[:64])
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = point2.Unmarshal(input[64:AltBn128AdditionInputLen])
-	if err != nil {
-		return nil, err
-	}
-
-	resultPoint := new(bn256.G1)
-	resultPoint.Add(point1, point2)
-	resultBytes := resultPoint.Marshal()
-	if littleEndian {
-		resultBytes = altbn128ReverseBytes(resultBytes, 32)
-	}
-
-	return resultBytes, nil
-}
-
-func altbn128Addition(input []byte) ([]byte, error) {
-	return altbn128AdditionWithEndianness(input, false)
-}
-
-func altbn128G2AdditionWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != AltBn128G2AdditionInputLen {
-		return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-	}
-
-	point1Input := input[:Bn128G2Len]
-	point2Input := input[Bn128G2Len:AltBn128G2AdditionInputLen]
-	if littleEndian {
-		point1Input = altbn128ReverseBytes(point1Input, 64)
-		point2Input = altbn128ReverseBytes(point2Input, 64)
-	}
-
-	point1 := new(bn256.G2)
-	point2 := new(bn256.G2)
-
-	_, err := point1.Unmarshal(point1Input)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = point2.Unmarshal(point2Input)
-	if err != nil {
-		return nil, err
-	}
-
-	resultPoint := new(bn256.G2)
-	resultPoint.Add(point1, point2)
-	resultBytes := resultPoint.Marshal()
-	if littleEndian {
-		resultBytes = altbn128ReverseBytes(resultBytes, 64)
-	}
-
-	return resultBytes, nil
-}
-
-func altbn128G2Addition(input []byte) ([]byte, error) {
-	return altbn128G2AdditionWithEndianness(input, false)
-}
-
-func altbn128MultiplicationWithEndianness(input []byte, expectedLen uint64, littleEndian bool) ([]byte, error) {
-	if littleEndian {
-		if uint64(len(input)) != expectedLen {
-			return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-		}
-		input = altbn128ReverseBytes(input, 32)
-	} else {
-		if uint64(len(input)) > expectedLen {
-			return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-		}
-	}
-
-	paddedInput := make([]byte, 96)
-	copy(paddedInput, input)
-
-	point := new(bn256.G1)
-	_, err := point.Unmarshal(paddedInput[:64])
-	if err != nil {
-		return nil, err
-	}
-
-	scalar := new(big.Int).SetBytes(paddedInput[64:96])
-	resultPoint := new(bn256.G1)
-	resultPoint.ScalarMult(point, scalar)
-	resultBytes := resultPoint.Marshal()
-	if littleEndian {
-		resultBytes = altbn128ReverseBytes(resultBytes, 32)
-	}
-
-	return resultBytes, nil
-}
-
-func altbn128Multiplication(input []byte, expectedLen uint64) ([]byte, error) {
-	return altbn128MultiplicationWithEndianness(input, expectedLen, false)
-}
-
-func altbn128G2MultiplicationWithEndianness(input []byte, littleEndian bool) ([]byte, error) {
-	if len(input) != AltBn128G2MultiplicationInputLen {
-		return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-	}
-
-	pointInput := input[:Bn128G2Len]
-	scalarInput := input[Bn128G2Len:AltBn128G2MultiplicationInputLen]
-	if littleEndian {
-		pointInput = altbn128ReverseBytes(pointInput, 64)
-		scalarInput = altbn128ReverseBytes(scalarInput, 32)
-	}
-
-	point := new(bn256.G2)
-	_, err := point.Unmarshal(pointInput)
-	if err != nil {
-		return nil, err
-	}
-
-	scalar := new(big.Int).SetBytes(scalarInput)
-	resultPoint := new(bn256.G2)
-	resultPoint.ScalarMult(point, scalar)
-	resultBytes := resultPoint.Marshal()
-	if littleEndian {
-		resultBytes = altbn128ReverseBytes(resultBytes, 64)
-	}
-
-	return resultBytes, nil
-}
-
-func altbn128G2Multiplication(input []byte) ([]byte, error) {
-	return altbn128G2MultiplicationWithEndianness(input, false)
-}
-
-func altbn128PairingWithEndianness(input []byte, enforceSimd0334LenCheck bool, littleEndian bool) ([]byte, error) {
-	if enforceSimd0334LenCheck {
-		if len(input)%AltBn128PairingElementLen != 0 {
-			return nil, fmt.Errorf("AltBn128Error::InvalidInputData")
-		}
-	}
-
-	elementsLen := uint64(len(input)) / AltBn128PairingElementLen
-	g1Vals := make([]*bn256.G1, 0)
-	g2Vals := make([]*bn256.G2, 0)
-
-	for count := uint64(0); count < elementsLen; count++ {
-		point1 := new(bn256.G1)
-		point2 := new(bn256.G2)
-
-		g1Input := input[count*192 : (count*192)+64]
-		if littleEndian {
-			g1Input = altbn128ReverseBytes(g1Input, 32)
-		}
-
-		_, err := point1.Unmarshal(g1Input)
-		if err != nil {
-			return nil, err
-		}
-
-		g2Input := input[(count*192)+64 : (count*192)+64+128]
-		if littleEndian {
-			g2Input = altbn128ReverseBytes(g2Input, 64)
-		}
-
-		_, err = point2.Unmarshal(g2Input)
-		if err != nil {
-			return nil, err
-		}
-
-		g1Vals = append(g1Vals, point1)
-		g2Vals = append(g2Vals, point2)
-	}
-
-	var isPaired bool
-	if len(g1Vals) != 0 {
-		isPaired = bn256.PairingCheck(g1Vals, g2Vals)
-	}
-
-	var callResult [32]byte
-
-	if isPaired || len(g1Vals) == 0 {
-		if littleEndian {
-			callResult[0] = 1
-		} else {
-			callResult[31] = 1
-		}
-	} else {
-		mlog.Log.Debugf("PairingCheck fail\n")
-	}
-
-	return callResult[:], nil
-}
-
-func altbn128Pairing(input []byte, enforceSimd0334LenCheck bool) ([]byte, error) {
-	return altbn128PairingWithEndianness(input, enforceSimd0334LenCheck, false)
-}
 
 func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
@@ -1237,12 +903,12 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 		return syscallCuErr()
 	}
 
-	inputSlice, err := vm.Translate(inputAddr, inputLen, false)
+	callResult, err := vm.Translate(resultAddr, outputLen, true)
 	if err != nil {
 		return syscallErr(err)
 	}
 
-	callResult, err := vm.Translate(resultAddr, outputLen, true)
+	inputSlice, err := vm.Translate(inputAddr, inputLen, false)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -1250,7 +916,7 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 	switch groupOp {
 	case AltBn128Add, AltBn128AddLE:
 		{
-			result, err := altbn128AdditionWithEndianness(inputSlice, groupOp == AltBn128AddLE)
+			result, err := altBn128G1Add(inputSlice, groupOp == AltBn128AddLE)
 			if err != nil {
 				mlog.Log.Debugf("altbn128 addition err: %s", err)
 				return syscallSuccess(1)
@@ -1262,14 +928,14 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 
 	case AltBn128Mul, AltBn128MulLE:
 		{
-			var expectedSize uint64
+			var expectedSize int
 			if groupOp == AltBn128MulLE || execCtx.Features.IsActive(features.FixAltBn128MultiplicationInputLength) {
 				expectedSize = 96
 			} else {
 				expectedSize = 128
 			}
 
-			result, err := altbn128MultiplicationWithEndianness(inputSlice, expectedSize, groupOp == AltBn128MulLE)
+			result, err := altBn128G1Mul(inputSlice, expectedSize, groupOp == AltBn128MulLE)
 			if err != nil {
 				mlog.Log.Debugf("altbn128 multiplication err: %s", err)
 				return syscallSuccess(1)
@@ -1281,7 +947,7 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 
 	case AltBn128G2Add, AltBn128G2AddLE:
 		{
-			result, err := altbn128G2AdditionWithEndianness(inputSlice, groupOp == AltBn128G2AddLE)
+			result, err := altBn128G2Add(inputSlice, groupOp == AltBn128G2AddLE)
 			if err != nil {
 				mlog.Log.Debugf("altbn128 G2 addition err: %s", err)
 				return syscallSuccess(1)
@@ -1293,7 +959,7 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 
 	case AltBn128G2Mul, AltBn128G2MulLE:
 		{
-			result, err := altbn128G2MultiplicationWithEndianness(inputSlice, groupOp == AltBn128G2MulLE)
+			result, err := altBn128G2Mul(inputSlice, groupOp == AltBn128G2MulLE)
 			if err != nil {
 				mlog.Log.Debugf("altbn128 G2 multiplication err: %s", err)
 				return syscallSuccess(1)
@@ -1310,7 +976,7 @@ func SyscallAltBn128Impl(vm sbpf.VM, groupOp, inputAddr, inputLen, resultAddr ui
 				enforceSimd0334LenCheck = true
 			}
 
-			result, err := altbn128PairingWithEndianness(inputSlice, enforceSimd0334LenCheck, groupOp == AltBn128PairingLE)
+			result, err := altBn128PairingCheck(inputSlice, enforceSimd0334LenCheck, groupOp == AltBn128PairingLE)
 			if err != nil {
 				mlog.Log.Debugf("altbn128 pairing err: %s", err)
 				return syscallSuccess(1)

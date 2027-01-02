@@ -46,7 +46,7 @@ func SyscallMemcpyImpl(vm sbpf.VM, dst, src, n uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
 	err := MemOpConsume(execCtx, n)
 	if err != nil {
-		return syscallErr(err)
+		return syscallCuErr()
 	}
 
 	// memcpy when src and dst are overlapping results in undefined behaviour,
@@ -131,7 +131,7 @@ func SyscallMemcmpImpl(vm sbpf.VM, addr1, addr2, n, resultAddr uint64) (uint64, 
 
 	cmpResult := memcmpResult(slice1, slice2)
 
-	resultSlice, err := vm.Translate(resultAddr, 4, true)
+	resultSlice, err := translateType(vm, resultAddr, 4, 4, true)
 	if err != nil {
 		return syscallErr(err)
 	}

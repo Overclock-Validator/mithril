@@ -15,6 +15,19 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
+// translateSysvarResult maps the memory for a sysvar's native struct. Agave
+// refuses these syscalls to programs of the deprecated loader.
+func translateSysvarResult(vm sbpf.VM, addr, size, alignment uint64) ([]byte, error) {
+	execCtx := executionCtx(vm)
+	if !syscallCheckAligned(execCtx) {
+		return nil, SyscallErrUnalignedPointer
+	}
+	if syscallParameterAddressRestricted(execCtx, addr) {
+		return nil, SyscallErrInvalidPointer
+	}
+	return translateType(vm, addr, size, alignment, true)
+}
+
 // SyscallGetClockSysvarImpl is an implementation of the sol_get_clock_sysvar syscall
 func SyscallGetClockSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 	execCtx := executionCtx(vm)
@@ -24,15 +37,8 @@ func SyscallGetClockSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 	if err != nil {
 		return syscallCuErr()
 	}
-	if !syscallAddressIsAligned(execCtx, addr, 8) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
-	}
-	if syscallParameterAddressRestricted(execCtx, addr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
-	}
 
-	var clockDst []byte
-	clockDst, err = vm.Translate(addr, SysvarClockStructLen, true)
+	clockDst, err := translateSysvarResult(vm, addr, SysvarClockStructLen, 8)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -63,14 +69,8 @@ func SyscallGetRentSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 	if err != nil {
 		return syscallCuErr()
 	}
-	if !syscallAddressIsAligned(execCtx, addr, 8) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
-	}
-	if syscallParameterAddressRestricted(execCtx, addr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
-	}
 
-	rentDst, err := vm.Translate(addr, SysvarRentStructLen, true)
+	rentDst, err := translateSysvarResult(vm, addr, SysvarRentStructLen, 8)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -80,6 +80,7 @@ func SyscallGetRentSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 		return syscallErr(err)
 	}
 
+	clear(rentDst) // the struct's padding is written as zeros
 	binary.LittleEndian.PutUint64(rentDst[0:8], rent.LamportsPerUint8Year)
 	binary.LittleEndian.PutUint64(rentDst[8:16], math.Float64bits(rent.ExemptionThreshold))
 	rentDst[16] = rent.BurnPercent
@@ -98,14 +99,8 @@ func SyscallGetEpochScheduleSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) 
 	if err != nil {
 		return syscallCuErr()
 	}
-	if !syscallAddressIsAligned(execCtx, addr, 8) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
-	}
-	if syscallParameterAddressRestricted(execCtx, addr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
-	}
 
-	epochScheduleDst, err := vm.Translate(addr, SysvarEpochScheduleStructLen, true)
+	epochScheduleDst, err := translateSysvarResult(vm, addr, SysvarEpochScheduleStructLen, 8)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -150,14 +145,8 @@ func SyscallGetEpochRewardsSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 	if err != nil {
 		return syscallCuErr()
 	}
-	if !syscallAddressIsAligned(execCtx, addr, 16) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
-	}
-	if syscallParameterAddressRestricted(execCtx, addr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
-	}
 
-	epochRewardsDst, err := vm.Translate(addr, SysvarEpochRewardsStructLen, true)
+	epochRewardsDst, err := translateSysvarResult(vm, addr, SysvarEpochRewardsStructLen, 16)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -167,6 +156,7 @@ func SyscallGetEpochRewardsSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 		return syscallErr(err)
 	}
 
+	clear(epochRewardsDst) // the struct's padding is written as zeros
 	binary.LittleEndian.PutUint64(epochRewardsDst[:8], epochRewards.DistributionStartingBlockHeight)
 	binary.LittleEndian.PutUint64(epochRewardsDst[8:16], epochRewards.NumPartitions)
 	copy(epochRewardsDst[16:48], epochRewards.ParentBlockhash[:])
@@ -180,8 +170,6 @@ func SyscallGetEpochRewardsSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error) {
 
 	if epochRewards.Active {
 		epochRewardsDst[80] = 1
-	} else {
-		epochRewardsDst[80] = 0
 	}
 
 	return syscallSuccess(0)
@@ -198,14 +186,8 @@ func SyscallGetLastRestartSlotSysvarImpl(vm sbpf.VM, addr uint64) (uint64, error
 	if err != nil {
 		return syscallCuErr()
 	}
-	if !syscallAddressIsAligned(execCtx, addr, 8) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
-	}
-	if syscallParameterAddressRestricted(execCtx, addr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
-	}
 
-	lastRestartSlotDst, err := vm.Translate(addr, SysvarLastRestartSlotStructLen, true)
+	lastRestartSlotDst, err := translateSysvarResult(vm, addr, SysvarLastRestartSlotStructLen, 8)
 	if err != nil {
 		return syscallErr(err)
 	}
@@ -286,10 +268,10 @@ func SyscallGetSysvarImpl(vm sbpf.VM, sysvarIdAddr uint64, varAddr uint64, offse
 		return syscallCuErr()
 	}
 	if !syscallCheckAligned(execCtx) {
-		return syscallErrCustom("SyscallError::UnalignedPointer")
+		return syscallErr(SyscallErrUnalignedPointer)
 	}
 	if syscallParameterAddressRestricted(execCtx, varAddr) {
-		return syscallErrCustom("SyscallError::InvalidPointer")
+		return syscallErr(SyscallErrInvalidPointer)
 	}
 
 	varBuf, err := vm.Translate(varAddr, length, true)

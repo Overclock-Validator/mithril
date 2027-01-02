@@ -46,29 +46,15 @@ func SyscallGetReturnDataImpl(vm sbpf.VM, returnDataAddr, length, programIdAddr 
 			return syscallCuErr()
 		}
 
-		var returnDataResult []byte
-		returnDataResult, err = vm.Translate(returnDataAddr, length, true)
+		// Both ranges have to be good before anything is written.
+		var out [2][]byte
+		err = translateOutputs(vm, []vmRange{{returnDataAddr, length, 1}, {programIdAddr, solana.PublicKeyLength, 1}}, out[:])
 		if err != nil {
 			return syscallErr(err)
 		}
 
-		if int(length) != len(returnDataResult) {
-			return syscallErr(SyscallErrInvalidLength)
-		}
-
-		copy(returnDataResult, returnData[:length])
-
-		var programIdResult []byte
-		programIdResult, err = vm.Translate(programIdAddr, solana.PublicKeyLength, true)
-		if err != nil {
-			return syscallErr(err)
-		}
-
-		if !isNonOverlapping(returnDataAddr, length, programIdAddr, solana.PublicKeyLength) {
-			return syscallErr(SyscallErrCopyOverlapping)
-		}
-
-		copy(programIdResult, programId[:])
+		copy(out[0], returnData[:length])
+		copy(out[1], programId[:])
 	}
 
 	return syscallSuccess(uint64(len(returnData)))
@@ -165,7 +151,7 @@ func SyscallGetProcessedSiblingInstructionImpl(vm sbpf.VM, index, metaAddr, prog
 	}
 
 	if instrCtxFound != nil {
-		resultsHeaderBytes, err := vm.Translate(metaAddr, ProcessedSiblingInstructionSize, true)
+		resultsHeaderBytes, err := translateType(vm, metaAddr, ProcessedSiblingInstructionSize, 8, true)
 		if err != nil {
 			return syscallErr(err)
 		}
@@ -181,30 +167,18 @@ func SyscallGetProcessedSiblingInstructionImpl(vm sbpf.VM, index, metaAddr, prog
 		if resultHeader.DataLen == uint64(len(instrCtxFound.Data)) &&
 			resultHeader.AccountsLen == instrCtxFound.NumberOfInstructionAccounts() {
 
-			programIdBytes, err := vm.Translate(programIdAddr, solana.PublicKeyLength, true)
+			var out [4][]byte
+			err = translateOutputs(vm, []vmRange{
+				{programIdAddr, solana.PublicKeyLength, 1},
+				{dataAddr, resultHeader.DataLen, 1},
+				{accountsAddr, safemath.SaturatingMulU64(resultHeader.AccountsLen, AccountMetaSize), 1},
+				{metaAddr, ProcessedSiblingInstructionSize, 8},
+			}, out[:])
 			if err != nil {
 				return syscallErr(err)
 			}
-
-			data, err := vm.Translate(dataAddr, resultHeader.DataLen, true)
-			if err != nil {
-				return syscallErr(err)
-			}
-
-			accountMetaDataSize := safemath.SaturatingMulU64(resultHeader.AccountsLen, AccountMetaSize)
-			accountMetaSliceBytes, err := vm.Translate(accountsAddr, accountMetaDataSize, true)
-			if err != nil {
-				return syscallErr(err)
-			}
-
-			if !isNonOverlapping(metaAddr, ProcessedSiblingInstructionSize, programIdAddr, solana.PublicKeyLength) ||
-				!isNonOverlapping(metaAddr, ProcessedSiblingInstructionSize, accountsAddr, accountMetaDataSize) ||
-				!isNonOverlapping(metaAddr, ProcessedSiblingInstructionSize, dataAddr, resultHeader.DataLen) ||
-				!isNonOverlapping(programIdAddr, solana.PublicKeyLength, dataAddr, resultHeader.DataLen) ||
-				!isNonOverlapping(programIdAddr, solana.PublicKeyLength, accountsAddr, accountMetaDataSize) ||
-				!isNonOverlapping(dataAddr, resultHeader.DataLen, accountsAddr, accountMetaDataSize) {
-				return syscallErr(SyscallErrCopyOverlapping)
-			}
+			programIdBytes, data, accountMetaSliceBytes := out[0], out[1], out[2]
+			resultsHeaderBytes = out[3]
 
 			pk, err := instrCtxFound.LastProgramKey(transactionCtx(vm))
 			if err != nil {

@@ -61,6 +61,13 @@ func TestCPIInstructionOwnsData(t *testing.T) {
 	}
 }
 
+func referenceTranslate(vm sbpf.VM, addr, size uint64) ([]byte, error) {
+	if size == 0 { // an empty slice is valid at any address
+		return nil, nil
+	}
+	return vm.Translate(addr, size, false)
+}
+
 // Reference translators keep the earlier per-record io.Reader loop, so the
 // differential test below checks that decoding from the translated slice keeps
 // the output, error precedence, CU consumption and VM access order.
@@ -71,7 +78,7 @@ func referenceAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64
 		return nil, nil, SyscallErrInvalidPointer
 	}
 
-	accountInfosData, err := vm.Translate(accountInfosAddr, size, false)
+	accountInfosData, err := referenceTranslate(vm, accountInfosAddr, size)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -97,7 +104,7 @@ func referenceAccountInfosC(vm sbpf.VM, accountInfosAddr, accountInfosLen uint64
 		acctInfosBytes := safemath.SaturatingMulU64(uint64(len(accountInfos)), AccountInfoByteSize)
 		err = execCtx.ComputeMeter.Consume(acctInfosBytes / cu.CUCpiBytesPerUnit)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, InstrErrComputationalBudgetExceeded
 		}
 	}
 
@@ -121,7 +128,7 @@ func referenceAccountInfosRust(vm sbpf.VM, accountInfosAddr, accountInfosLen uin
 		return nil, nil, SyscallErrInvalidPointer
 	}
 
-	accountInfosData, err := vm.Translate(accountInfosAddr, size, false)
+	accountInfosData, err := referenceTranslate(vm, accountInfosAddr, size)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -147,7 +154,7 @@ func referenceAccountInfosRust(vm sbpf.VM, accountInfosAddr, accountInfosLen uin
 		acctInfosBytes := safemath.SaturatingMulU64(uint64(len(accountInfos)), AccountInfoByteSize)
 		err = execCtx.ComputeMeter.Consume(acctInfosBytes / cu.CUCpiBytesPerUnit)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, InstrErrComputationalBudgetExceeded
 		}
 	}
 

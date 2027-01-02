@@ -14,6 +14,8 @@ import (
 	"testing"
 )
 
+// The reference translators decode with an io.Reader per record. Their checks
+// run in Agave's order, which translateInstructionC describes.
 func previousCPIInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 	ixData, err := vm.Translate(addr, SolInstructionCStructSize, false)
 	if err != nil {
@@ -28,35 +30,23 @@ func previousCPIInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 		return Instruction{}, err
 	}
 
-	err = checkInstructionSize(executionCtx(vm), ix.AccountsLen, ix.DataLen)
-	if err != nil {
-		return Instruction{}, err
-	}
-
 	pkData, err := vm.Translate(ix.ProgramIdAddr, solana.PublicKeyLength, false)
 	if err != nil {
 		return Instruction{}, err
 	}
 	programId := solana.PublicKeyFromBytes(pkData)
 
-	accountMetasData, err := vm.Translate(ix.AccountsAddr, SolAccountMetaCSize*ix.AccountsLen, false)
+	accountMetasData, err := referenceTranslate(vm, ix.AccountsAddr, SolAccountMetaCSize*ix.AccountsLen)
 	if err != nil {
 		return Instruction{}, err
 	}
 
-	accountMetaReader := bytes.NewReader(accountMetasData)
-
-	accountMetas := make([]SolAccountMetaC, 0, ix.AccountsLen)
-	for count := uint64(0); count < ix.AccountsLen; count++ {
-		var am SolAccountMetaC
-		err = am.localOriginalUnmarshal(accountMetaReader)
-		if err != nil {
-			return Instruction{}, err
-		}
-		accountMetas = append(accountMetas, am)
+	data, err := referenceTranslate(vm, ix.DataAddr, ix.DataLen)
+	if err != nil {
+		return Instruction{}, err
 	}
 
-	data, err := vm.Translate(ix.DataAddr, ix.DataLen, false)
+	err = checkInstructionSize(executionCtx(vm), ix.AccountsLen, ix.DataLen)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -72,14 +62,26 @@ func previousCPIInstructionC(vm sbpf.VM, addr uint64) (Instruction, error) {
 
 		err = execCtx.ComputeMeter.Consume(totalCuTranslationCost)
 		if err != nil {
+			return Instruction{}, InstrErrComputationalBudgetExceeded
+		}
+	}
+
+	accountMetaReader := bytes.NewReader(accountMetasData)
+
+	accountMetas := make([]SolAccountMetaC, 0, ix.AccountsLen)
+	for count := uint64(0); count < ix.AccountsLen; count++ {
+		var am SolAccountMetaC
+		err = am.localOriginalUnmarshal(accountMetaReader)
+		if err != nil {
 			return Instruction{}, err
 		}
+		accountMetas = append(accountMetas, am)
 	}
 
 	accounts := make([]AccountMeta, 0, len(accountMetas))
 	for _, accountMeta := range accountMetas {
 		if accountMeta.IsSigner > 1 || accountMeta.IsWritable > 1 {
-			return Instruction{}, SyscallErrInvalidArgument
+			return Instruction{}, InstrErrInvalidArgument
 		}
 
 		pubkeyData, err := vm.Translate(accountMeta.PubkeyAddr, solana.PublicKeyLength, false)
@@ -118,29 +120,17 @@ func previousCPIInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 		return Instruction{}, err
 	}
 
+	accountMetasData, err := referenceTranslate(vm, ix.Accounts.Addr, AccountMetaSize*ix.Accounts.Len)
+	if err != nil {
+		return Instruction{}, err
+	}
+
+	data, err := referenceTranslate(vm, ix.Data.Addr, ix.Data.Len)
+	if err != nil {
+		return Instruction{}, err
+	}
+
 	err = checkInstructionSize(executionCtx(vm), ix.Accounts.Len, ix.Data.Len)
-	if err != nil {
-		return Instruction{}, err
-	}
-
-	accountMetasData, err := vm.Translate(ix.Accounts.Addr, AccountMetaSize*ix.Accounts.Len, false)
-	if err != nil {
-		return Instruction{}, err
-	}
-
-	byteReader.Reset(accountMetasData)
-	accountMetas := make([]AccountMeta, 0, ix.Accounts.Len)
-
-	for i := uint64(0); i < ix.Accounts.Len; i++ {
-		var accountMeta AccountMeta
-		err = accountMeta.localOriginalUnmarshal(byteReader)
-		if err != nil {
-			return Instruction{}, err
-		}
-		accountMetas = append(accountMetas, accountMeta)
-	}
-
-	data, err := vm.Translate(ix.Data.Addr, ix.Data.Len, false)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -156,8 +146,20 @@ func previousCPIInstructionRust(vm sbpf.VM, addr uint64) (Instruction, error) {
 
 		err = execCtx.ComputeMeter.Consume(totalCuTranslationCost)
 		if err != nil {
+			return Instruction{}, InstrErrComputationalBudgetExceeded
+		}
+	}
+
+	byteReader.Reset(accountMetasData)
+	accountMetas := make([]AccountMeta, 0, ix.Accounts.Len)
+
+	for i := uint64(0); i < ix.Accounts.Len; i++ {
+		var accountMeta AccountMeta
+		err = accountMeta.localOriginalUnmarshal(byteReader)
+		if err != nil {
 			return Instruction{}, err
 		}
+		accountMetas = append(accountMetas, accountMeta)
 	}
 
 	return Instruction{Accounts: accountMetas, Data: data, ProgramId: ix.Pubkey}, nil

@@ -6,7 +6,6 @@ replace github.com/gagliardetto/binary => github.com/palmerlao/binary v0.0.0-202
 
 require (
 	filippo.io/edwards25519 v1.2.0
-	github.com/Overclock-Validator/bgls v0.0.0-20250309141600-b7db1bfbf3fa
 	github.com/Overclock-Validator/gnark-crypto v0.0.0-20250309203346-2a67ed08a105
 	github.com/Overclock-Validator/narya-ed25519 v0.0.0-20260730051143-c265ee966713
 	github.com/Overclock-Validator/solana-snapshot-finder-go v0.0.0-20260223201452-d8363b514fc0
@@ -44,7 +43,6 @@ require (
 	github.com/quic-go/quic-go v0.59.1
 	github.com/rpcpool/yellowstone-grpc/examples/golang v0.0.0-20250409203454-bb3a44a2f723
 	github.com/samber/lo v1.49.1
-	github.com/smcio/go-ethereum v1.15.12-0.20250621134551-8b739407bb93
 	github.com/spf13/cobra v1.9.1
 	github.com/spf13/pflag v1.0.10
 	github.com/spf13/viper v1.21.0
@@ -68,7 +66,6 @@ require (
 
 require (
 	github.com/DataDog/zstd v1.5.7 // indirect
-	github.com/Overclock-Validator/crypto v0.0.0-20250307094320-aaf52fac5261 // indirect
 	github.com/RaduBerinde/axisds v0.1.0 // indirect
 	github.com/RaduBerinde/btreemap v0.0.0-20250419174037-3d62b7205d54 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
@@ -91,7 +88,6 @@ require (
 	github.com/cockroachdb/tokenbucket v0.0.0-20230807174530-cc333fc44b06 // indirect
 	github.com/consensys/bavard v0.1.31-0.20250406004941-2db259e4b582 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
-	github.com/dchest/blake2b v1.0.0 // indirect
 	github.com/decred/dcrd/crypto/blake256 v1.0.1 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.0.1 // indirect
 	github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f // indirect
